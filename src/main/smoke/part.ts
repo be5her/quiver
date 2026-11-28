@@ -3,7 +3,7 @@ import { createServer as createTcpServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow } from 'electron';
-import type { AutoRunKind, Environment, WorkspaceInfo } from '@quiver/core';
+import type { AutoRunKind, Environment, PendingApproval, WorkspaceInfo } from '@quiver/core';
 import type { Host } from '../host';
 import type { Fixtures } from './fixtures';
 
@@ -189,6 +189,34 @@ export async function outcomeOf(t: SmokeContext, id: string, input: unknown, cal
     return out.ok ? { ok: true, result: out.result } : { ok: false, code: out.error.code, message: out.error.message, reason: (out.error.details as { reason?: unknown } | undefined)?.reason };
   } finally {
     if (allowMutations) await t.run('config.update', { patch: { mcp: before } }, null);
+  }
+}
+
+/**
+ * An agent's call with the permissions set to ask about every change: what it answered, and whether the user was asked
+ * at all (a prompt that shows up is denied, so the call ends). For a refusal that must come before the prompt.
+ */
+export async function askedOutcome(t: SmokeContext, id: string, input: unknown, workspaceId: string = t.ws.id): Promise<Outcome & { asked: boolean }> {
+  const before = structuredClone(t.host.config.get().mcp);
+  await t.run('config.update', { patch: { mcp: { ...before, permissions: { mode: 'ask', rules: [] } } } }, null);
+  try {
+    let asked = false;
+    const call = t.host.invoke(id, input, { caller: 'mcp', workspaceId });
+    let done = false;
+    void call.finally(() => (done = true));
+    await until(async () => {
+      if (done) return true;
+      const pending = (await t.run<PendingApproval[]>('mcp.approval.list', {}, null)).filter((p) => p.commandId === id);
+      for (const p of pending) {
+        asked = true;
+        await t.run('mcp.approval.respond', { id: p.id, choice: 'deny' }, null).catch(() => {});
+      }
+      return pending.length > 0;
+    }, 5000);
+    const out = await call;
+    return { asked, ...(out.ok ? { ok: true, result: out.result } : { ok: false, code: out.error.code, message: out.error.message, reason: (out.error.details as { reason?: unknown } | undefined)?.reason }) };
+  } finally {
+    await t.run('config.update', { patch: { mcp: before } }, null);
   }
 }
 

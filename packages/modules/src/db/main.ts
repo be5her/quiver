@@ -70,6 +70,7 @@ import { approveAutoRun, forgetAutoRun } from '../auto-run';
 import { bindSecret, forgetSecret } from '../secret-binding';
 import { COLLECTIONS, DriverPool, HISTORY_LOG, connectionOrder, explainAccessError, getConnection, hasPassword, listConnections, readPassword, resolvedConnection, tunnelAutoRunSpec, withTemporaryDriver, writePassword, type DriverPassword } from './connections';
 import { agentSecretValues } from '../api/env';
+import { exportPath } from '../api/paths';
 import { grafanaSessions } from '../grafana/sessions';
 import { loginForUse } from '../teleport/runtime';
 import { grafanaRedisDatasources, type Driver, type RedisDriverApi } from './drivers';
@@ -845,10 +846,15 @@ const exportRows = defineCommand({
     orderBy: z.string().nullable().optional(),
     direction: z.enum(['asc', 'desc']).optional(),
     maxRows: z.number().int().min(1).max(EXPORT_MAX_ROWS).default(10_000),
-    path: z.string().optional().describe('Write to this file instead of returning the text'),
+    path: z.string().optional().describe('Write to this file instead of returning the text; agents only inside the project folder (not .git or .quiver)'),
   }),
+  // An agent's file is refused before the user is asked, and before any query runs.
+  beforeApproval: async (input, ctx) => {
+    if (input.path) await exportPath(ws(ctx).path, input.path, EXPORT_EXTENSIONS[input.format as DbExportFormat], ctx.caller);
+  },
   handler: async (input, ctx): Promise<DbExportResult> => {
     const w = ws(ctx);
+    const named = input.path ? await exportPath(w.path, input.path, EXPORT_EXTENSIONS[input.format as DbExportFormat], ctx.caller) : null;
     const { connection, driver } = await acquire(ctx, input.connectionId);
     requireSql(connection);
     const kind = connection.kind as 'mysql' | 'postgres' | 'sqlite';
@@ -876,9 +882,7 @@ const exportRows = defineCommand({
     }
     const format = input.format as DbExportFormat;
     const text = formatRows({ format, columns, rows, kind, table: input.table ?? 'export', database: input.table ? input.database : null });
-    if (!input.path) return { format, rows: rows.length, text, path: null, bytes: Buffer.byteLength(text), truncated };
-    const target = path.isAbsolute(input.path) ? input.path : path.resolve(w.path, input.path);
-    const named = path.extname(target) ? target : `${target}.${EXPORT_EXTENSIONS[format]}`;
+    if (!named) return { format, rows: rows.length, text, path: null, bytes: Buffer.byteLength(text), truncated };
     await fs.mkdir(path.dirname(named), { recursive: true });
     await fs.writeFile(named, text, 'utf8');
     return { format, rows: rows.length, text: null, path: named, bytes: Buffer.byteLength(text), truncated };

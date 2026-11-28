@@ -18,7 +18,7 @@ import type {
   MetabaseTable,
   MetabaseTestResult,
 } from '@quiver/core';
-import { definePart, outcomeOf, pullChange, secretBindings, until, type Outcome } from '../part';
+import { askedOutcome, definePart, outcomeOf, pullChange, secretBindings, until, type Outcome } from '../part';
 
 /** Every file under a folder but the `skip` folders, as text, for checks that a secret is nowhere in it. */
 async function readAll(dir: string, skip: string[] = []): Promise<string> {
@@ -220,6 +220,28 @@ export default definePart({
     const both = await fail('metabase.export', { connectionId: browser.id, format: 'csv', cardId: 1, databaseId: 1, sql: 'SELECT 1' });
     const neither = await fail('metabase.export', { connectionId: browser.id, format: 'csv' });
     check('metabase: an export needs one source, and Excel needs a file', xlsxNoPath.startsWith('INVALID_INPUT') && both.startsWith('INVALID_INPUT') && neither.startsWith('INVALID_INPUT'), { xlsxNoPath, both, neither });
+
+    // An agent's export file: only inside the project and never under .quiver (checked with the extension added), before
+    // anything reaches Metabase and before the user is asked. The user's export to a file outside it is above.
+    {
+      const outsideBase = path.join(hooksFolder, `metabase-agent-export-${Date.now()}`);
+      const before = fakeMetabase.seen.exports.length;
+      const agentOutside = await outcomeOf(t, 'metabase.export', { connectionId: browser.id, format: 'csv', cardId: 1, path: outsideBase }, 'mcp', true);
+      const agentClimb = await outcomeOf(t, 'metabase.export', { connectionId: browser.id, format: 'csv', cardId: 1, path: '../metabase-climb' }, 'mcp', true);
+      const agentQuiver = await outcomeOf(t, 'metabase.export', { connectionId: browser.id, format: 'json', cardId: 1, path: '.quiver/metabase-connections/planted' }, 'mcp', true);
+      const askedOutside = await askedOutcome(t, 'metabase.export', { connectionId: browser.id, format: 'csv', cardId: 1, path: outsideBase });
+      const exportsRefused = fakeMetabase.seen.exports.length - before;
+      const agentInside = await outcomeOf(t, 'metabase.export', { connectionId: browser.id, format: 'csv', cardId: 1, path: 'exports/metabase-agent' }, 'mcp', true);
+      const written = (p: string) => fs.stat(p).then(() => true, () => false);
+      check(
+        'metabase: an agent export outside the project or into .quiver is refused before anything reaches Metabase or the user is asked; inside it works',
+        !agentOutside.ok && agentOutside.reason === 'path-refused' && !agentClimb.ok && agentClimb.reason === 'path-refused' && !agentQuiver.ok && agentQuiver.message?.includes('.quiver') === true &&
+          !askedOutside.ok && !askedOutside.asked && exportsRefused === 0 && !(await written(`${outsideBase}.csv`)) &&
+          agentInside.ok && (await written(path.join(folder, 'exports', 'metabase-agent.csv'))),
+        { agentOutside, agentClimb, agentQuiver, askedOutside, exportsRefused, agentInside: agentInside.ok || agentInside.message },
+      );
+      await fs.rm(path.join(folder, 'exports', 'metabase-agent.csv'), { force: true });
+    }
 
     // Tables through the query builder (MBQL): pages, order and filters, for users without native SQL. Orders has 7 rows here.
     {

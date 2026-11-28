@@ -1,38 +1,30 @@
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { QuiverError } from '@quiver/core';
+import { resolveProjectPath, type ProjectPath } from '@quiver/core/node';
+
+export { realPathOf } from '@quiver/core/node';
 
 /**
- * The real path of `abs`: links followed in every part of it that exists, so a file still to be
- * written under a linked folder resolves to where it would really land.
+ * Where `given` (as typed: relative to the project folder, or absolute) is, for an agent: `abs`, its real path (links
+ * followed, a dangling one by its target), for one inside the project, else a reason it is refused. `.git` and
+ * `.quiver` are refused for reading and writing alike, however spelled (`.GIT`, `.quiver.`), and so is an alternate
+ * data stream on Windows; with `writing`, a link as the last part of the path too. Read or write `abs`, never the path
+ * as given: that is the one checked.
  */
-export async function realPathOf(abs: string): Promise<string> {
-  try {
-    return await fs.realpath(abs);
-  } catch {
-    const parent = path.dirname(abs);
-    if (parent === abs) return abs;
-    return path.join(await realPathOf(parent), path.basename(abs));
-  }
+export function agentPath(projectDir: string, given: string, options: { writing?: boolean } = {}): Promise<ProjectPath> {
+  return resolveProjectPath(projectDir, given, options);
 }
 
-/** Folders of a project an agent never writes into: the repository's own data, and Quiver's secrets and local state. */
-const PROTECTED_FOLDERS = ['.git', '.quiver/local'];
-
 /**
- * Where `given` (as typed: relative to the project folder, or absolute) is, for an agent: `abs` for
- * one inside the project, with links followed on both sides, else a reason it is refused. With
- * `writing`, the repository's `.git` and `.quiver/local` are refused as well, whatever is in them.
+ * The file an export (db.export, metabase.export) writes: `given` against the project folder, with `.<extension>`
+ * added when it has none. The user may pick any path; an agent only one `agentPath` lets it write, and the real path
+ * it gives back is the one written, so check it before anything runs (in `beforeApproval` too).
  */
-export async function agentPath(projectDir: string, given: string, options: { writing?: boolean } = {}): Promise<{ abs: string; refused?: undefined } | { abs?: undefined; refused: string }> {
-  const trimmed = given.trim();
-  const abs = path.isAbsolute(trimmed) ? path.normalize(trimmed) : path.resolve(projectDir, trimmed);
-  const [realRoot, realAbs] = await Promise.all([realPathOf(projectDir), realPathOf(abs)]);
-  const back = path.relative(realRoot, realAbs);
-  if (!back || back.startsWith('..') || path.isAbsolute(back)) return { refused: `${trimmed} is outside the project folder${realAbs !== abs ? ' (a link leads out of it)' : ''}` };
-  if (options.writing) {
-    const posix = back.split(path.sep).join('/');
-    const hit = PROTECTED_FOLDERS.find((folder) => posix === folder || posix.startsWith(`${folder}/`));
-    if (hit) return { refused: `${trimmed} is under ${hit}, which agents do not write into` };
-  }
-  return { abs };
+export async function exportPath(projectDir: string, given: string, extension: string, caller: string): Promise<string> {
+  const target = path.isAbsolute(given) ? given : path.resolve(projectDir, given);
+  const named = path.extname(target) ? target : `${target}.${extension}`;
+  if (caller !== 'mcp') return named;
+  const placed = await agentPath(projectDir, named, { writing: true });
+  if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only export inside the project folder: ${placed.refused}`, { reason: 'path-refused' });
+  return placed.abs;
 }

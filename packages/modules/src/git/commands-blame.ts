@@ -1,6 +1,7 @@
 import { existsSync, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { GitBlameInputSchema, QuiverError, defineCommand, parseBlamePorcelain, type CommandDefinition, type GitBlame } from '@quiver/core';
+import { realPathOf } from '@quiver/core/node';
 import { workspace } from './commands-local';
 import * as local from './local';
 
@@ -27,6 +28,19 @@ function checkInside(root: string, file: string): string {
   const inside = path.relative(root, abs);
   if (!inside || inside === '..' || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside)) throw new QuiverError('INVALID_INPUT', `${file} is not a file inside the repository`);
   return abs;
+}
+
+/**
+ * The folder the file is in, by its real path: a linked folder inside the repository leading out of it (to a file the
+ * blame would read for its size and first bytes) is refused. The file itself may be a link: git blames the link.
+ */
+async function checkRealParent(root: string, abs: string, file: string): Promise<void> {
+  const parent = path.dirname(abs);
+  const [realRoot, realParent] = await Promise.all([realPathOf(root), realPathOf(parent)]).catch((err: Error) => {
+    throw new QuiverError('INVALID_INPUT', `${file} cannot be resolved (${err.message})`);
+  });
+  const back = path.relative(realRoot, realParent);
+  if (back === '..' || back.startsWith(`..${path.sep}`) || path.isAbsolute(back)) throw new QuiverError('INVALID_INPUT', `${file} is not a file inside the repository (a link leads out of it)`);
 }
 
 /**
@@ -60,6 +74,8 @@ export async function blame(cwd: string, input: { path: string; ref?: string; ig
   const file = process.platform === 'win32' ? input.path.replace(/\\/g, '/') : input.path;
   const root = await local.repoRoot(cwd);
   const abs = checkInside(root, file);
+  // Only the working tree's file is read from disk; one at a ref comes from git's objects.
+  if (!input.ref) await checkRealParent(root, abs, file);
   if (input.ref) {
     const content = await local.fileAt(root, { ref: input.ref, index: false, path: file });
     if (content.tooLarge) throw tooLarge(file, content.size);

@@ -6,3 +6,4 @@ export * from './auto-run-store';
 export * from './jwt';
 export * from './process';
 export * from './git';
+export * from './project-path';

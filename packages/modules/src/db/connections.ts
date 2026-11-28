@@ -1,5 +1,3 @@
-import { promises as fs } from 'node:fs';
-import path from 'node:path';
 import {
   DB_CONNECTION_ORDER_KEY,
   DbConnectionSchema,
@@ -26,6 +24,7 @@ import {
   withStableDynamics,
 } from '@quiver/core';
 import { agentSecretValues, resolveVariableMap } from '../api/env';
+import { readEnvFile } from '../env/files';
 import { assertSecretBound } from '../secret-binding';
 import { getTeleport } from '../teleport/runtime';
 import type { TunnelSpec } from '../teleport/tunnels';
@@ -114,13 +113,13 @@ export async function getConnection(ws: WorkspaceApi, id: string): Promise<DbCon
 
 /**
  * The values `{{name}}` in a connection resolves with: the workspace's root `.env` underneath,
- * then the API module's global variables and its active environment on top. Missing files and
- * unreadable env files count as empty.
+ * then the API module's global variables and its active environment on top. Missing files,
+ * unreadable env files and a `.env` the env module refuses (a link out of the project) count as empty.
  */
 export async function connectionVariables(ws: WorkspaceApi, host: HostApi): Promise<Record<string, string>> {
   let fromEnvFile: Record<string, string> = {};
   try {
-    fromEnvFile = dotenvToMap(parseDotenv(await fs.readFile(path.join(ws.path, '.env'), 'utf8')));
+    fromEnvFile = dotenvToMap(parseDotenv((await readEnvFile(ws, '.env')) ?? ''));
   } catch {
     fromEnvFile = {};
   }

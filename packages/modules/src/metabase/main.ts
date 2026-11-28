@@ -46,6 +46,7 @@ import {
   search,
   serverVersion,
 } from './client';
+import { exportPath } from '../api/paths';
 import { assertTargetUnchanged, bindSecret, forgetSecret } from '../secret-binding';
 import { connectionsWithApiKey, hasApiKey, writeApiKey } from './secrets';
 import { metabaseSessions as sessions } from './sessions';
@@ -471,7 +472,7 @@ const exportCommand = defineCommand({
   mutating: (i) => Boolean(i.path) || (i.sql ? !scriptIsReadOnly(i.sql) : false),
   input: ConnectionInput.extend({
     format: z.enum(METABASE_EXPORT_FORMATS),
-    path: z.string().optional().describe('Write to this file instead of returning the text'),
+    path: z.string().optional().describe('Write to this file instead of returning the text; agents only inside the project folder (not .git or .quiver)'),
     cardId: z.number().int().optional(),
     parameters: ParametersInput,
     databaseId: z.number().int().optional(),
@@ -480,6 +481,10 @@ const exportCommand = defineCommand({
     orderBy: OrderByInput,
     filters: FiltersInput,
   }),
+  // An agent's file is refused before the user is asked, and before anything is sent to Metabase.
+  beforeApproval: async (input, ctx) => {
+    if (input.path) await exportPath(ws(ctx).path, input.path, EXPORT_EXTENSIONS[input.format], ctx.caller);
+  },
   handler: async (input, ctx): Promise<MetabaseExportResult> => {
     const hasCard = input.cardId !== undefined;
     const hasTable = input.tableId !== undefined;
@@ -489,6 +494,7 @@ const exportCommand = defineCommand({
     if (hasTable && input.databaseId === undefined) throw new QuiverError('INVALID_INPUT', 'A table export needs databaseId');
     if (input.format === 'xlsx' && !input.path) throw new QuiverError('INVALID_INPUT', 'An xlsx export needs a path to write to');
     const w = ws(ctx);
+    const named = input.path ? await exportPath(w.path, input.path, EXPORT_EXTENSIONS[input.format], ctx.caller) : null;
     return withConnection(ctx, input.connectionId, async (conn) => {
       const bytes = await exportRows(
         ctx.host,
@@ -501,9 +507,7 @@ const exportCommand = defineCommand({
             ? { table: { databaseId: input.databaseId!, tableId: input.tableId, limit: 1_000_000, page: 1, orderBy: input.orderBy ?? null, filters: input.filters } }
             : { databaseId: input.databaseId!, sql: input.sql! },
       );
-      if (!input.path) return { format: input.format, path: null, text: bytes.toString('utf8'), bytes: bytes.length };
-      const target = path.isAbsolute(input.path) ? input.path : path.resolve(w.path, input.path);
-      const named = path.extname(target) ? target : `${target}.${EXPORT_EXTENSIONS[input.format]}`;
+      if (!named) return { format: input.format, path: null, text: bytes.toString('utf8'), bytes: bytes.length };
       await fs.mkdir(path.dirname(named), { recursive: true });
       await fs.writeFile(named, bytes);
       return { format: input.format, path: named, text: null, bytes: bytes.length };

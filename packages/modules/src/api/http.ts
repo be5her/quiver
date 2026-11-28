@@ -65,11 +65,13 @@ export interface FileAccess {
 async function resolveFile(files: FileAccess, given: string, what: string): Promise<{ abs: string; size: number }> {
   const trimmed = given.trim();
   if (!trimmed) throw new QuiverError('INVALID_INPUT', `Pick a file for ${what}`);
-  const abs = path.isAbsolute(trimmed) ? path.normalize(trimmed) : path.resolve(files.baseDir, trimmed);
+  let abs = path.isAbsolute(trimmed) ? path.normalize(trimmed) : path.resolve(files.baseDir, trimmed);
   if (files.agent) {
-    // Links followed: a junction inside the project pointing at the user's home does not make its files sendable.
+    // Links followed: a junction inside the project pointing at the user's home does not make its files sendable, nor
+    // does a path into .git or .quiver (the secrets under .quiver/local).
     const placed = await agentPath(files.baseDir, trimmed);
-    if (placed.refused) throw new QuiverError('INVALID_INPUT', `Agents may only send files inside the project folder; ${placed.refused}`);
+    if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only send files inside the project folder; ${placed.refused}`);
+    abs = placed.abs;
   }
   const stat = await fs.stat(abs).catch(() => null);
   if (!stat) throw new QuiverError('INVALID_INPUT', `The file ${trimmed} for ${what} does not exist`);

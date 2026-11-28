@@ -47,7 +47,7 @@ Allowed:
 Decided per call:
 - `metabase_connection_save`: gated when it gives a connection with a stored API key another `url` (the key would be sent there); creating, renaming and other changes are allowed
 - `metabase_query_run`: `SELECT`, `SHOW` and `EXPLAIN` work, anything that writes is gated
-- `metabase_export`: exports a question (`cardId`), SQL (`sql`) or a table through filters (`tableId`); gated when it writes a file, or when its SQL writes; without a path it returns CSV or JSON as text
+- `metabase_export`: exports a question (`cardId`), SQL (`sql`) or a table through filters (`tableId`); gated when it writes a file, or when its SQL writes; without a path it returns CSV or JSON as text. With mutations enabled an agent's file (its name with the extension added) must still be inside the workspace folder, links followed, not a link itself and never under `.git` or `.quiver` (in any spelling Windows opens the same, `.GIT`, `.quiver.`), checked before anything reaches Metabase and before the user is asked; the user exports anywhere
 
 Gated:
 - `metabase_signout`, which ends a session every connection to that Metabase shares
@@ -86,3 +86,5 @@ In the UI, the checks cover:
 - the error box with its Sign in button
 
 The smoke checks are in [`src/main/smoke/parts/metabase.ts`](../../../../src/main/smoke/parts/metabase.ts); `npm run smoke -- metabase` runs them alone, with `--shots` for the UI checks.
+
+An agent's `metabase_export` to an absolute path outside the project, a `..` path or `.quiver` is refused before anything reaches the fake Metabase and before the user is asked; inside the project it writes the file.

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { parseConnectionUrl } from '@quiver/core';
 import type { DbConnectionSummary, DbExportResult, DbSchemaMatch, DbTableApplyResult, DbTableColumns, DbConnectionTest, DbHistoryEntry, DbQueryResult, DbTable, DbTableDetail, RedisInfo, DbTableRows, RedisKeyDetail, RedisScanResult, SavedQuery } from '@quiver/core';
 import { startFakePostgres } from '../fake-postgres';
-import { definePart, outcomeOf, pullChange, scratchProject, secretBindings, until, type Outcome } from '../part';
+import { askedOutcome, definePart, outcomeOf, pullChange, scratchProject, secretBindings, until, type Outcome } from '../part';
 
 export default definePart({
   name: 'db',
@@ -194,6 +194,29 @@ export default definePart({
         exportedUsers.map((r) => r.name).join() === 'Ada,Linus,Grace',
       { csv: csv.text, md: md.text, inserts: inserts.text, jsonFile, exportedUsers },
     );
+
+    // An agent's export file: only inside the project and never under .quiver, checked with the extension added, before
+    // the connection is even opened (an unknown connection is not what fails) and before the user is asked. The user
+    // still exports anywhere.
+    {
+      const outsideBase = path.join(t.hooksFolder, `db-agent-export-${Date.now()}`);
+      const agentOutside = await outcomeOf(t, 'db.export', { connectionId: sqlite.id, format: 'csv', table: 'users', path: outsideBase }, 'mcp', true);
+      const agentNoConnection = await outcomeOf(t, 'db.export', { connectionId: 'no-such-connection', format: 'csv', query: 'SELECT 1', path: outsideBase }, 'mcp', true);
+      const agentQuiver = await outcomeOf(t, 'db.export', { connectionId: sqlite.id, format: 'json', table: 'users', path: '.quiver/db-queries/planted' }, 'mcp', true);
+      const askedOutside = await askedOutcome(t, 'db.export', { connectionId: sqlite.id, format: 'csv', table: 'users', path: outsideBase });
+      const agentInside = await outcomeOf(t, 'db.export', { connectionId: sqlite.id, format: 'csv', table: 'users', path: 'exports/agent' }, 'mcp', true);
+      const uiOutside = await outcomeOf(t, 'db.export', { connectionId: sqlite.id, format: 'csv', table: 'users', path: outsideBase });
+      const written = (p: string) => fs.stat(p).then(() => true, () => false);
+      check(
+        'db: an agent export outside the project or into .quiver is refused before any connection or prompt; inside it works, and the user still exports anywhere',
+        !agentOutside.ok && agentOutside.reason === 'path-refused' && !agentNoConnection.ok && agentNoConnection.reason === 'path-refused' && !agentQuiver.ok && agentQuiver.message?.includes('.quiver') === true &&
+          !askedOutside.ok && !askedOutside.asked && agentInside.ok && (await written(path.join(folder, 'exports', 'agent.csv'))) && !(await written(path.join(folder, '.quiver', 'db-queries', 'planted.json'))) &&
+          uiOutside.ok && (await written(`${outsideBase}.csv`)),
+        { agentOutside, agentNoConnection, agentQuiver, askedOutside, agentInside: agentInside.ok || agentInside.message, uiOutside: uiOutside.ok || uiOutside.message },
+      );
+      await fs.rm(`${outsideBase}.csv`, { force: true });
+      await fs.rm(path.join(folder, 'exports', 'agent.csv'), { force: true });
+    }
 
     // History filters, a transaction that is rolled back, and cancel on an engine that cannot be interrupted.
     const historyHits = await run<DbHistoryEntry[]>('db.history.list', { search: 'grace', limit: 50 }, ws.id);

@@ -210,6 +210,57 @@ export default definePart({
     }
     check('env files: .env untouched by the blocked calls', (await fs.readFile(path.join(envRoot, '.env'), 'utf8')) === envOriginal);
 
+    // Links: a committed .env linking out of the project is neither read nor written, for anyone; one linking inside is
+    // read but never written through, and a dangling one is not "missing" to create. .git and .quiver are refused too.
+    {
+      const linked = await scratchProject(t, 'env-links');
+      const outsideDir = path.join(hooksFolder, `env-outside-${Date.now()}`);
+      try {
+        await fs.mkdir(outsideDir, { recursive: true });
+        await fs.writeFile(path.join(outsideDir, '.env'), 'AWS_SECRET=outside-secret\n');
+        await fs.writeFile(path.join(linked.folder, 'inner.env'), 'INNER=1\n');
+        await fs.mkdir(path.join(linked.folder, '.quiver'), { recursive: true });
+        await fs.writeFile(path.join(linked.folder, '.quiver', '.env'), 'Q=1\n');
+        const fileLink = async (target: string, at: string) => fs.symlink(target, at, 'file').then(() => true, () => false);
+        // A file link where the system allows one; else a folder junction holding the .env (what Windows lets anyone make).
+        const outRel = (await fileLink(path.join(outsideDir, '.env'), path.join(linked.folder, '.env'))) ? '.env' : 'cfg/.env';
+        if (outRel === 'cfg/.env') await fs.symlink(outsideDir, path.join(linked.folder, 'cfg'), 'junction');
+        const innerLink = await fileLink(path.join(linked.folder, 'inner.env'), path.join(linked.folder, '.env.local'));
+        const danglingRel = (await fileLink(path.join(outsideDir, 'gone.env'), path.join(linked.folder, '.env.staging'))) ? '.env.staging' : 'gone/.env.staging';
+        if (danglingRel === 'gone/.env.staging') await fs.symlink(path.join(outsideDir, 'gone'), path.join(linked.folder, 'gone'), 'junction');
+        const opened = await linked.reopen();
+        const as = (caller: 'ui' | 'mcp') => ({ caller, workspaceId: opened.id });
+        const agentOut = await host.invoke('env.file.read', { path: outRel }, as('mcp'));
+        const uiOut = await host.invoke('env.file.read', { path: outRel }, as('ui'));
+        const uiWriteOut = await host.invoke('env.file.set', { path: outRel, entries: [{ key: 'X', value: '1' }] }, as('ui'));
+        const uiCreateDangling = await host.invoke('env.file.create', { path: danglingRel }, as('ui'));
+        const uiQuiver = await host.invoke('env.file.read', { path: '.quiver/.env' }, as('ui'));
+        const uiInner = innerLink ? await host.invoke('env.file.read', { path: '.env.local' }, as('ui')) : null;
+        const uiWriteInner = innerLink ? await host.invoke('env.file.set', { path: '.env.local', entries: [{ key: 'X', value: '1' }] }, as('ui')) : null;
+        const uiPlain = await host.invoke('env.file.read', { path: 'inner.env' }, as('ui'));
+        const refusedLink = (r: typeof agentOut) => !r.ok && r.error.code === 'INVALID_INPUT' && r.error.message.includes('link');
+        check(
+          'env files: a .env linking out of the project is refused to agents and the UI alike (read and write), a dangling link is not created through, .quiver is refused; a file inside still reads',
+          refusedLink(agentOut) && refusedLink(uiOut) && refusedLink(uiWriteOut) && refusedLink(uiCreateDangling) && !uiQuiver.ok && uiQuiver.error.message.includes('.quiver') &&
+            (await fs.readFile(path.join(outsideDir, '.env'), 'utf8')) === 'AWS_SECRET=outside-secret\n' && !(await fs.stat(path.join(outsideDir, danglingRel === '.env.staging' ? 'gone.env' : 'gone')).catch(() => null)) &&
+            uiPlain.ok && (uiPlain.result as EnvFileContent).entries[0]?.key === 'INNER',
+          { outRel, agentOut: agentOut.ok || agentOut.error.message, uiOut: uiOut.ok || uiOut.error.message, uiWriteOut: uiWriteOut.ok || uiWriteOut.error.message, uiCreateDangling: uiCreateDangling.ok || uiCreateDangling.error.message, uiQuiver: uiQuiver.ok || uiQuiver.error.message },
+        );
+        if (uiInner && uiWriteInner) {
+          check(
+            'env files: a .env.local linking to a file inside the project reads, but is never written through',
+            uiInner.ok && (uiInner.result as EnvFileContent).entries[0]?.key === 'INNER' && !uiWriteInner.ok && uiWriteInner.error.message.includes('link') && (await fs.readFile(path.join(linked.folder, 'inner.env'), 'utf8')) === 'INNER=1\n',
+            { read: uiInner.ok || uiInner.error.message, write: uiWriteInner.ok || uiWriteInner.error.message },
+          );
+        }
+      } finally {
+        // The links go first, so removing the project can never reach through one.
+        for (const name of ['.env', '.env.local', '.env.staging', 'cfg', 'gone']) await fs.rmdir(path.join(linked.folder, name)).catch(() => fs.unlink(path.join(linked.folder, name))).catch(() => {});
+        await linked.dispose();
+        await fs.rm(outsideDir, { recursive: true, force: true });
+      }
+    }
+
     // Windows: a git the repository ships in its root is never what runs for the tracked and ignored flags.
     if (process.platform === 'win32') {
       const planted = await scratchProject(t, 'env-git');

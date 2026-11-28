@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { REDACTED } from '@quiver/core';
 import type { ApiCollection, ApiRequest, ApiResponse, ApiRun, StreamRead, JarCookie, GraphqlSchemaDoc, Environment, HistoryEntry, WorkspaceInfo } from '@quiver/core';
-import { definePart, until } from '../part';
+import { askedOutcome, definePart, outcomeOf, until } from '../part';
 
 export default definePart({
   name: 'api',
@@ -589,15 +589,54 @@ export default definePart({
       const throughLink = await host.invoke('api.response.save', { path: 'linked-out/through-link.txt', body: 'x' }, { caller: 'mcp', workspaceId: ws.id });
       const gitHook = await host.invoke('api.response.save', { path: '.git/hooks/pre-commit', body: 'x' }, { caller: 'mcp', workspaceId: ws.id });
       const localSecrets = await host.invoke('api.response.save', { path: path.join(folder, '.quiver', 'local', 'secrets.json'), body: '{}' }, { caller: 'mcp', workspaceId: ws.id });
+      // A committed item is no way in either, in any spelling Windows opens the same: .quiver/<collection>/<id>.json is read when the workspace opens.
+      const committedItem = await host.invoke('api.response.save', { path: '.quiver/mcp-servers/x.json', body: '{}' }, { caller: 'mcp', workspaceId: ws.id });
+      const spelledItem = await host.invoke('api.response.save', { path: process.platform === 'win32' ? '.QUIVER./mcp-servers/x.json' : '.QUIVER/mcp-servers/x.json', body: '{}' }, { caller: 'mcp', workspaceId: ws.id });
+      const spelledGit = await host.invoke('api.response.save', { path: '.Git /hooks/pre-commit', body: 'x' }, { caller: 'mcp', workspaceId: ws.id });
+      const stream = process.platform === 'win32' ? await host.invoke('api.response.save', { path: 'saved/agent.txt:hidden', body: 'x' }, { caller: 'mcp', workspaceId: ws.id }) : null;
+      // A dangling link inside the project, pointing out of it, is judged by its target: writing through it would create that.
+      const danglingAt = path.join(folder, 'dangling-out');
+      const danglingTarget = path.join(os.tmpdir(), `quiver-smoke-dangling-${Date.now()}`);
+      await fs.symlink(danglingTarget, danglingAt, 'junction');
+      const throughDangling = await host.invoke('api.response.save', { path: 'dangling-out/x.txt', body: 'x' }, { caller: 'mcp', workspaceId: ws.id });
+      await fs.rmdir(danglingAt).catch(() => fs.unlink(danglingAt));
       await run('config.update', { patch: { mcp: mcpBefore } }, null);
+      const itemWritten = await fs.stat(path.join(folder, '.quiver', 'mcp-servers', 'x.json')).then(() => true, () => false);
+      const danglingWritten = await fs.stat(danglingTarget).then(() => true, () => false);
+      check(
+        'api.response.save: an agent with mutations allowed never writes a committed item (.quiver/mcp-servers/x.json, .QUIVER.), .Git , an alternate data stream or through a dangling link',
+        !committedItem.ok && committedItem.error.message.includes('.quiver') && !spelledItem.ok && spelledItem.error.message.includes('.quiver') && !spelledGit.ok && spelledGit.error.message.includes('.git') &&
+          (stream === null || (!stream.ok && stream.error.message.includes('alternate data stream'))) && !throughDangling.ok && throughDangling.error.message.includes('link') && !itemWritten && !danglingWritten,
+        {
+          committedItem: committedItem.ok || committedItem.error.message,
+          spelledItem: spelledItem.ok || spelledItem.error.message,
+          spelledGit: spelledGit.ok || spelledGit.error.message,
+          stream: stream && (stream.ok || stream.error.message),
+          throughDangling: throughDangling.ok || throughDangling.error.message,
+        },
+      );
+      // Under "ask", a path the command refuses anyway never reaches the user as a question; one inside does.
+      const askedOutside = await askedOutcome(t, 'api.response.save', { path: outside, body: 'x' });
+      const askedItem = await askedOutcome(t, 'api.response.save', { path: '.quiver/mcp-servers/x.json', body: '{}' });
+      const askedInside = await askedOutcome(t, 'api.response.save', { path: 'saved/asked.txt', body: 'x' });
+      check(
+        'api.response.save: an agent path outside the project or into .quiver is refused before the user is asked',
+        !askedOutside.ok && !askedOutside.asked && askedOutside.code === 'INVALID_INPUT' && !askedItem.ok && !askedItem.asked && askedInside.asked,
+        { askedOutside, askedItem, askedInside: askedInside.asked },
+      );
+      // The user still saves anywhere they pick.
+      const userOutside = path.join(os.tmpdir(), `quiver-smoke-user-save-${Date.now()}.txt`);
+      const userSave = await host.invoke('api.response.save', { path: userOutside, body: 'mine' }, { caller: 'ui', workspaceId: ws.id });
+      check('api.response.save: the user still saves outside the project folder', userSave.ok && (await fs.readFile(userOutside, 'utf8')) === 'mine', userSave.ok || userSave.error);
+      await fs.rm(userOutside, { force: true });
       await fs.rmdir(linkDir).catch(() => fs.unlink(linkDir));
       const outsideWritten = await fs.stat(outside).then(() => true, () => false);
       const linkWritten = await fs.stat(path.join(path.dirname(outside), 'through-link.txt')).then(() => true, () => false);
       check(
-        'api.response.save: gated for agents, and with mutations on still only inside the project folder, links followed, never under .git or .quiver/local',
+        'api.response.save: gated for agents, and with mutations on still only inside the project folder, links followed, never under .git or .quiver',
         !blocked.ok && blocked.error.code === 'MUTATION_BLOCKED' && inside.ok && !escaped.ok && escaped.error.code === 'INVALID_INPUT' && !climbed.ok && !outsideWritten &&
           !throughLink.ok && throughLink.error.message.includes('link') && !linkWritten &&
-          !gitHook.ok && gitHook.error.message.includes('.git') && !localSecrets.ok && localSecrets.error.message.includes('.quiver/local'),
+          !gitHook.ok && gitHook.error.message.includes('.git') && !localSecrets.ok && localSecrets.error.message.includes('.quiver'),
         { blocked: blocked.ok ? 'ok?' : blocked.error.code, inside: inside.ok, escaped: escaped.ok ? 'ok?' : escaped.error.code, climbed: climbed.ok ? 'ok?' : climbed.error.code, throughLink: throughLink.ok ? 'ok?' : throughLink.error.message, gitHook: gitHook.ok ? 'ok?' : gitHook.error.message, localSecrets: localSecrets.ok ? 'ok?' : localSecrets.error.message },
       );
       await fs.rm(path.join(folder, 'saved'), { recursive: true, force: true });
@@ -829,7 +868,20 @@ export default definePart({
       await fs.symlink(t.hooksFolder, linkUp, 'junction');
       const agentLinked = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'binary', path: 'linked-up/outside-upload.txt' } } }, { caller: 'mcp', workspaceId: ws.id });
       await fs.rmdir(linkUp).catch(() => fs.unlink(linkUp));
+      // Quiver's own files are not a file body: the secrets file under .quiver/local, in any spelling, nor .git's config.
+      await fs.mkdir(path.join(folder, '.quiver', 'local'), { recursive: true });
+      const secretsFile = path.join(folder, '.quiver', 'local', 'smoke-secret.json');
+      await fs.writeFile(secretsFile, '{"token":"never-sent"}');
+      const agentSecretsBody = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'binary', path: '.quiver/local/smoke-secret.json' } } }, { caller: 'mcp', workspaceId: ws.id });
+      const agentSecretsForm = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'form', fields: [{ id: 'f', key: 'f', value: process.platform === 'win32' ? '.Quiver./local/smoke-secret.json' : '.Quiver/local/smoke-secret.json', enabled: true, kind: 'file' }] } } }, { caller: 'mcp', workspaceId: ws.id });
       await run('config.update', { patch: { mcp: mcpFilesBefore } }, null);
+      const uiSecretsBody = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'binary', path: '.quiver/local/smoke-secret.json' } } }, { caller: 'ui', workspaceId: ws.id });
+      await fs.rm(secretsFile, { force: true });
+      check(
+        'files: an agent with mutations allowed never sends a file under .quiver (the secrets in .quiver/local), however spelled; the UI still may',
+        !agentSecretsBody.ok && agentSecretsBody.error.message.includes('.quiver') && !agentSecretsForm.ok && agentSecretsForm.error.message.includes('.quiver') && uiSecretsBody.ok,
+        { body: agentSecretsBody.ok || agentSecretsBody.error.message, form: agentSecretsForm.ok || agentSecretsForm.error.message, ui: uiSecretsBody.ok || uiSecretsBody.error.message },
+      );
       const missing = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'binary', path: 'uploads/nope.bin' } } }, { caller: 'ui', workspaceId: ws.id });
       check(
         'files: the UI may send any file; an agent may attach one only with mutations allowed, and only inside the project (links followed); a missing file is refused',
@@ -1465,6 +1517,25 @@ export default definePart({
           agentSave.ok === false,
         { without: without.ok ? (without.result as ApiResponse).status : without.error.message, pem: withPem.status, pfx: withPfx.status, agent: listedForAgent.ok ? listedForAgent.result : null },
       );
+      // With mutations allowed, an agent still never names a CA (trusting one is the user's call) nor a file outside the
+      // project; one inside is kept by its real path. Refused before the user is asked, too.
+      {
+        await fs.mkdir(path.join(folder, 'certs'), { recursive: true });
+        await fs.copyFile(path.join(certs, 'client.p12'), path.join(folder, 'certs', 'agent.p12'));
+        const agentCa = await outcomeOf(t, 'api.certificate.save', { certificate: { hostPattern: '*', pfxPath: 'certs/agent.p12', caPath: 'certs/agent.p12' } }, 'mcp', true);
+        const agentOutsideCert = await outcomeOf(t, 'api.certificate.save', { certificate: { hostPattern: 'x.test', pfxPath: path.join(certs, 'client.p12') } }, 'mcp', true);
+        const agentInsideCert = await outcomeOf(t, 'api.certificate.save', { certificate: { hostPattern: 'x.test', pfxPath: 'certs/agent.p12' } }, 'mcp', true);
+        const askedCa = await askedOutcome(t, 'api.certificate.save', { certificate: { hostPattern: '*', pfxPath: 'certs/agent.p12', caPath: path.join(certs, 'ca.crt') } });
+        const stored = await run<{ id: string; hostPattern: string; caPath: string }[]>('api.certificate.list', {}, ws.id);
+        check(
+          'certificates: an agent with mutations allowed cannot set a CA file or use a certificate outside the project (refused before the user is asked); inside the project it may',
+          !agentCa.ok && agentCa.reason === 'agent-ca' && !agentOutsideCert.ok && agentOutsideCert.code === 'INVALID_INPUT' && agentInsideCert.ok && !askedCa.ok && !askedCa.asked &&
+            !stored.some((c) => c.hostPattern === '*') && stored.some((c) => c.hostPattern === 'x.test' && !c.caPath),
+          { agentCa, agentOutsideCert, agentInsideCert: agentInsideCert.ok || agentInsideCert.message, askedCa, stored },
+        );
+        for (const c of stored) if (c.hostPattern === 'x.test') await run('api.certificate.delete', { id: c.id }, ws.id);
+        await fs.rm(path.join(folder, 'certs'), { recursive: true, force: true });
+      }
       await run('api.certificate.delete', { id: pem.id }, ws.id);
 
       // The proxy: undici tunnels every request with CONNECT (https with the certificate again), with the proxy credentials; the bypass list goes direct.

@@ -1,5 +1,4 @@
 import type { ChildProcess } from 'node:child_process';
-import { promises as fs } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -24,8 +23,8 @@ import {
   type RunnerWaitResult,
   type WorkspaceApi,
 } from '@quiver/core';
-import { killTree, spawnTree } from '@quiver/core/node';
-import { findProfileFile } from '../env/files';
+import { killTree, resolveProjectPath, spawnTree } from '@quiver/core/node';
+import { findProfileFile, readEnvFile } from '../env/files';
 import { githubAccountEnv } from '../git/pr';
 
 // The process supervisor: runs saved tasks as whole process trees, keeps their output, tells when they are ready,
@@ -135,11 +134,18 @@ export function leavesFolder(back: string): boolean {
   return back === '..' || back.startsWith(`..${path.sep}`) || path.isAbsolute(back);
 }
 
-/** A path inside the workspace folder; one that climbs out of it is refused. */
-function insideWorkspace(ws: WorkspaceApi, rel: string): string {
+/**
+ * A path inside the workspace folder; one that climbs out of it is refused, also through a link (a committed task's
+ * folder linking out of the project, checked by real path), and so is one under `.git` or `.quiver`.
+ */
+async function insideWorkspace(ws: WorkspaceApi, rel: string): Promise<string> {
   const root = path.resolve(ws.path);
   const abs = path.resolve(root, rel || '.');
-  if (leavesFolder(path.relative(root, abs))) throw new QuiverError('INVALID_INPUT', `${rel} is outside the workspace folder`);
+  const back = path.relative(root, abs);
+  if (leavesFolder(back)) throw new QuiverError('INVALID_INPUT', `${rel} is outside the workspace folder`);
+  if (!back) return abs;
+  const placed = await resolveProjectPath(root, back);
+  if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `The task's folder must be inside the workspace folder: ${placed.refused}`);
   return abs;
 }
 
@@ -155,12 +161,10 @@ async function profileEnv(ws: WorkspaceApi, cwd: string, profile: string): Promi
     const elsewhere = found.candidates.length ? `; other folders have ${found.candidates.join(', ')}, so give the one to use as the profile` : '';
     throw new QuiverError('NOT_FOUND', `No env file for the profile ${name} (.env.${name} or ${name}.env) in the task's folder or above it${elsewhere}`);
   }
-  try {
-    return dotenvToMap(parseDotenv(await fs.readFile(found.abs, 'utf8')));
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new QuiverError('NOT_FOUND', `No env file for the profile ${name}: ${found.rel} does not exist`);
-    throw err;
-  }
+  // Read through the env module's check, links and all, as env.file.read would.
+  const text = await readEnvFile(ws, found.rel);
+  if (text === null) throw new QuiverError('NOT_FOUND', `No env file for the profile ${name}: ${found.rel} does not exist`);
+  return dotenvToMap(parseDotenv(text));
 }
 
 /** A pattern longer than this is refused before it is even looked at. */
@@ -344,7 +348,7 @@ async function launch(run: Run): Promise<void> {
   // get it, and an open port would mark the task ready at once. The ready pattern, when there is one, still counts.
   let portHeld = false;
   try {
-    const cwd = insideWorkspace(ws, task.cwd);
+    const cwd = await insideWorkspace(ws, task.cwd);
     // The GitHub account the workspace chose comes first, so a task's own GH_TOKEN or git settings still win.
     const accountEnv = await githubAccountEnv(ws, cwd, (line) => record(run, 'system', line));
     const profile = task.envProfile ? await profileEnv(ws, cwd, task.envProfile) : {};

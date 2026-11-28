@@ -172,6 +172,29 @@ const section: SmokeSection = async ({ host, check, run, ws, rpc, toolNames }) =
     const gone = await run<{ deleted: boolean; stopped: unknown }>('runner.task.delete', { id: custom.id }, fx.id);
     const left = await run<RunnerTask[]>('runner.task.list', {}, fx.id);
     check('runner: delete removes the task file', gone.deleted && gone.stopped === null && left.map((t) => t.id).join() === saved.id, left);
+
+    // ---------- a folder linking out of the workspace ----------
+    if (linked) {
+      const mcpBefore = structuredClone(host.config.get().mcp);
+      await run('config.update', { patch: { mcp: { ...mcpBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+      const agentLinked = await host.invoke('runner.task.save', { task: { name: 'agent linked', command: 'echo linked', cwd: 'packages/linked' } }, { caller: 'mcp', workspaceId: fx.id });
+      const agentInside = await host.invoke('runner.task.save', { task: { name: 'agent inside', command: 'echo inside', cwd: 'packages/web' } }, { caller: 'mcp', workspaceId: fx.id });
+      await run('config.update', { patch: { mcp: mcpBefore } }, null);
+      // The user may save it (the folder is as typed), but no task, the user's or a committed one, starts through the link.
+      const userLinked = await run<RunnerTask>('runner.task.save', { task: { name: 'user linked', command: 'echo linked', cwd: 'packages/linked' } }, fx.id);
+      await run('runner.proc.start', { taskId: userLinked.id }, fx.id).catch(() => undefined);
+      let lines: string[] = [];
+      const refusedStart = await until(async () => {
+        lines = (await run<RunnerOutputChunk>('runner.proc.output', { taskId: userLinked.id, after: 0, limit: 50 }, fx.id)).lines.map((l) => l.text);
+        return lines.some((l) => l.includes('Could not start') && l.includes('link'));
+      }, 5000);
+      check(
+        'runner: an agent may not save a task whose folder links out of the workspace, and no task starts there; a folder inside is fine',
+        !agentLinked.ok && agentLinked.error.message.includes('link') && agentInside.ok && refusedStart && !lines.some((l) => l.trim() === 'linked'),
+        { agentLinked: agentLinked.ok || agentLinked.error.message, agentInside: agentInside.ok || agentInside.error.message, lines },
+      );
+      for (const id of [userLinked.id, ...(agentInside.ok ? [(agentInside.result as RunnerTask).id] : [])]) await run('runner.task.delete', { id }, fx.id).catch(() => undefined);
+    }
   } finally {
     host.emit = emit;
     await run('workspace.close', { id: fx.id }, null).catch(() => undefined);

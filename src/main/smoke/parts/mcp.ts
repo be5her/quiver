@@ -74,6 +74,50 @@ const inspector = definePart({
       reimported.map((s) => s.id),
     );
 
+    // A config file the repository links out of the project (to ~/.claude.json, say) is not read, for anyone, nor is one
+    // under .quiver; an agent's stdio server folder must really be inside the project.
+    {
+      const linked = await scratchProject(t, 'mcp-links');
+      const outsideDir = await fs.mkdtemp(path.join(t.hooksFolder, 'mcp-outside-'));
+      try {
+        const home = JSON.stringify({ mcpServers: { 'from-home': { command: 'node', args: ['home-secret'] } } });
+        await fs.writeFile(path.join(outsideDir, 'mcp.json'), home);
+        await fs.writeFile(path.join(outsideDir, '.mcp.json'), home);
+        // A file link where the system allows one; the .cursor folder as a junction everywhere.
+        const fileLinked = await fs.symlink(path.join(outsideDir, '.mcp.json'), path.join(linked.folder, '.mcp.json'), 'file').then(() => true, () => false);
+        await fs.symlink(outsideDir, path.join(linked.folder, '.cursor'), 'junction');
+        await fs.mkdir(path.join(linked.folder, '.quiver'), { recursive: true });
+        await fs.writeFile(path.join(linked.folder, '.quiver', 'mcp.json'), home);
+        await fs.mkdir(path.join(linked.folder, 'tools'), { recursive: true });
+        await fs.symlink(outsideDir, path.join(linked.folder, 'linked-out'), 'junction');
+        const opened = await linked.reopen();
+        const found = await run<McpConfigFile[]>('mcp.server.discover', {}, opened.id);
+        const quiverFile = await run<McpConfigFile[]>('mcp.server.discover', { file: '.quiver/mcp.json' }, opened.id);
+        const agentImport = await linked.asAgent('mcp.server.import', { file: '.cursor/mcp.json' });
+        const notRead = (f: McpConfigFile | undefined) => Boolean(f && f.servers.length === 0 && f.error?.startsWith('Not read'));
+        check(
+          'mcp inspector: a project config file linking out of the project, or under .quiver, is listed as not read and never imported',
+          notRead(found.find((f) => f.file === '.cursor/mcp.json')) && (!fileLinked || notRead(found.find((f) => f.file === '.mcp.json'))) && notRead(quiverFile[0]) &&
+            !agentImport.ok && (agentImport.error ?? '').includes('Not read'),
+          { found, quiverFile, agentImport },
+        );
+        const agentOut = await linked.asAgent('mcp.server.save', { server: { name: 'out', transport: 'stdio', command: 'node', cwd: 'linked-out' } });
+        const agentAbs = await linked.asAgent('mcp.server.save', { server: { name: 'abs', transport: 'stdio', command: 'node', cwd: outsideDir } });
+        const agentEnvRef = await linked.asAgent('mcp.server.save', { server: { name: 'ref', transport: 'stdio', command: 'node', cwd: '${HOME}' } });
+        const agentInside = await linked.asAgent('mcp.server.save', { server: { name: 'in', transport: 'stdio', command: 'node', cwd: 'tools' } });
+        const userOut = await host.invoke('mcp.server.save', { server: { name: 'user out', transport: 'stdio', command: 'node', cwd: outsideDir } }, { caller: 'ui', workspaceId: opened.id });
+        check(
+          "mcp inspector: an agent's stdio server folder must really be inside the project (no link out, absolute path or ${ENV}); the user's may be anywhere",
+          !agentOut.ok && (agentOut.error ?? '').includes('link') && !agentAbs.ok && !agentEnvRef.ok && agentInside.ok && userOut.ok,
+          { agentOut, agentAbs, agentEnvRef, agentInside, userOut: userOut.ok || userOut.error.message },
+        );
+      } finally {
+        for (const name of ['.mcp.json', '.cursor', 'linked-out']) await fs.rmdir(path.join(linked.folder, name)).catch(() => fs.unlink(path.join(linked.folder, name))).catch(() => {});
+        await linked.dispose();
+        await fs.rm(outsideDir, { recursive: true, force: true });
+      }
+    }
+
     const stdioOpen = await run<McpServerSummary>('mcp.connect', { id: stdioServer.id }, ws.id);
     check(
       'mcp inspector: stdio server starts and initializes',

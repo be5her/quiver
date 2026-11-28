@@ -42,6 +42,7 @@ import {
   type McpServerSummary,
   type WorkspaceApi,
 } from '@quiver/core';
+import { resolveProjectPath } from '@quiver/core/node';
 import { z } from 'zod';
 import { agentSecretValues, resolveVariableMap, secretVariableValues } from '../api/env';
 import { approveAutoRun, autoRunEnabled, forgetAutoRun, mayAutoRun } from '../auto-run';
@@ -71,6 +72,21 @@ async function getServer(w: WorkspaceApi, id: string): Promise<McpServer> {
 }
 
 /** `byHand` is a save of the server's own form; an import never approves the server to connect by itself. */
+/**
+ * A stdio server's folder an agent sets (one the definition did not have already) must really be inside the project
+ * folder, links followed, and not under .git or .quiver. A `{{variable}}` or `${ENV}` in it is refused: what it
+ * expands to is only known when the server starts.
+ */
+async function refuseAgentCwd(ctx: CommandContext, cwd: string, before: string | undefined): Promise<void> {
+  const given = cwd.trim();
+  if (ctx.caller !== 'mcp' || !given || given === '.' || cwd === before) return;
+  if (/\{\{|\$\{/.test(given)) throw new QuiverError('INVALID_INPUT', `Agents may not give a server folder with variables or environment references (${given}); give a folder inside the project`);
+  // The project folder itself, however it is written (`./`, `sub/..`, its own path), is the default.
+  if (path.resolve(ws(ctx).path, given) === path.resolve(ws(ctx).path)) return;
+  const placed = await resolveProjectPath(ws(ctx).path, given);
+  if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only run servers inside the project folder: ${placed.refused}`);
+}
+
 async function saveServer(ctx: CommandContext, draft: McpServerDraft, byHand = false): Promise<McpServerSummary> {
   const w = ws(ctx);
   const existing = draft.id ? await w.store.get<McpServer>(MCP_COLLECTION, draft.id) : undefined;
@@ -84,6 +100,7 @@ async function saveServer(ctx: CommandContext, draft: McpServerDraft, byHand = f
   if (!merged.name.trim()) merged.name = 'Server';
   // An agent must never turn the TLS check off, even with mutations allowed: that is the user's call, made in Quiver.
   refuseInsecureForAgent(ctx.caller, merged.insecure);
+  await refuseAgentCwd(ctx, merged.cwd, existing?.cwd);
   await w.store.put(MCP_COLLECTION, merged);
   // Turning on "connect when the workspace opens" (or creating a server with it) by hand approves it as it is now.
   if (byHand && merged.autoConnect && !existing?.autoConnect) await approveAutoRun(ctx, 'mcp-server', merged.id, () => autoRunSpec(w, ctx.host, merged));
@@ -194,9 +211,16 @@ async function readConfigFile(w: WorkspaceApi, file: string): Promise<{ entries:
   const full = path.resolve(w.path, file);
   const relative = path.relative(w.path, full);
   if (relative.startsWith('..') || path.isAbsolute(relative)) throw new QuiverError('INVALID_INPUT', 'The config file must be inside the project folder');
+  // The files are the repository's: a committed `.mcp.json` linking to `~/.claude.json` is not read, for anyone, and
+  // neither is a file under .git or .quiver. Read by the real path checked.
+  // Judged before the file is looked at, so the answer does not tell whether a file is there under .git, .quiver or
+  // behind a link out of the project.
+  const placed = await resolveProjectPath(w.path, relative);
+  if (placed.refused !== undefined) return { entries: [], error: `Not read: ${placed.refused}` };
+  if (!(await fs.lstat(placed.abs).catch(() => null))) return null;
   let text: string;
   try {
-    text = await fs.readFile(full, 'utf8');
+    text = await fs.readFile(placed.abs, 'utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     return { entries: [], error: (err as Error).message };

@@ -118,7 +118,7 @@ async function listFiles(w: WorkspaceApi, host: HostApi): Promise<EnvFileSummary
 }
 
 async function readFile(w: WorkspaceApi, rel: string, mask: boolean): Promise<EnvFileContent> {
-  const { abs, rel: clean } = resolveEnvPath(w, rel);
+  const { abs, rel: clean } = await resolveEnvPath(w, rel);
   const read = await readText(abs);
   if (!read) throw new QuiverError('NOT_FOUND', `${clean} does not exist`);
   return contentOf(clean, read.text, read.stat, await gitOf(w, clean), mask);
@@ -126,14 +126,14 @@ async function readFile(w: WorkspaceApi, rel: string, mask: boolean): Promise<En
 
 /** Read a file as a document, or start an empty one when it does not exist yet. */
 async function loadDoc(w: WorkspaceApi, rel: string): Promise<{ abs: string; rel: string; doc: DotenvDocument; text: string | null }> {
-  const { abs, rel: clean } = resolveEnvPath(w, rel);
+  const { abs, rel: clean } = await resolveEnvPath(w, rel, { writing: true });
   const read = await readText(abs);
   return { abs, rel: clean, doc: parseDotenv(read?.text ?? ''), text: read?.text ?? null };
 }
 
 /** Write a file, keeping a backup of what it held, and tell the UI. */
 async function writeText(w: WorkspaceApi, host: HostApi, rel: string, text: string, reason: string): Promise<{ file: EnvFileSummary; backup: EnvBackup | null }> {
-  const { abs, rel: clean } = resolveEnvPath(w, rel);
+  const { abs, rel: clean } = await resolveEnvPath(w, rel, { writing: true });
   const existing = await readText(abs);
   const backup = existing && existing.text !== text ? await backupFile(w, clean, existing.text, reason) : null;
   await fs.mkdir(path.dirname(abs), { recursive: true });
@@ -240,7 +240,7 @@ const fileCreate = defineCommand({
   input: PathInput.extend({ from: z.string().optional(), values: z.enum(['keep', 'clear', 'clearSecrets']).default('keep') }),
   handler: async ({ path: rel, from, values }, ctx) => {
     const w = ws(ctx);
-    const target = resolveEnvPath(w, rel);
+    const target = await resolveEnvPath(w, rel, { writing: true });
     if (await readText(target.abs)) throw new QuiverError('INVALID_INPUT', `${target.rel} already exists`);
     let text = '';
     if (from) {
@@ -264,7 +264,7 @@ const fileDelete = defineCommand({
   input: PathInput,
   handler: async ({ path: rel }, ctx) => {
     const w = ws(ctx);
-    const { abs, rel: clean } = resolveEnvPath(w, rel);
+    const { abs, rel: clean } = await resolveEnvPath(w, rel, { writing: true });
     const existing = await readText(abs);
     if (!existing) throw new QuiverError('NOT_FOUND', `${clean} does not exist`);
     const backup = await backupFile(w, clean, existing.text, 'deleted');
@@ -369,7 +369,7 @@ const backupList = defineCommand({
   description: 'The last 20 versions Quiver kept of an env file before changing it (newest first), with what caused each one.',
   scope: 'workspace',
   input: PathInput,
-  handler: async ({ path: rel }, ctx) => listBackups(ws(ctx), resolveEnvPath(ws(ctx), rel).rel),
+  handler: async ({ path: rel }, ctx) => listBackups(ws(ctx), (await resolveEnvPath(ws(ctx), rel)).rel),
 });
 
 const backupRestore = defineCommand({
@@ -381,7 +381,7 @@ const backupRestore = defineCommand({
   input: PathInput.extend({ id: z.string() }),
   handler: async ({ path: rel, id }, ctx) => {
     const w = ws(ctx);
-    const clean = resolveEnvPath(w, rel).rel;
+    const clean = (await resolveEnvPath(w, rel, { writing: true })).rel;
     const text = await readBackup(w, clean, id);
     return (await writeText(w, ctx.host, clean, text, 'restored a backup')).file;
   },

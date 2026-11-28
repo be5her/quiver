@@ -243,6 +243,8 @@ Gated as mutating, so they follow the agent permissions (refused in the default 
 
 Five of them say what each call does, so an agent rule can name one action (`git.push#force: deny`; see [Agent permissions](../../../../README.md#agent-permissions)): `git.push` and `git.branch.push` (`push`, `force` with `forceWithLease`), `git.reset` (`soft`, `mixed`, `hard`), `git.branch.delete` (`delete`, `force`) and `git.discard` (`changes` for tracked files, `untracked` for files it deletes, `both`, worked out from the same local status the discard uses).
 
+With mutations allowed, an agent's `git.worktree.add` still only makes a worktree inside `<folder holding the main worktree>/<repository>.worktrees/`, where the default folder is, by real path (a link as the folder refused), so git never checks files out over another folder of the user's; a folder elsewhere is refused before the user is asked. The user picks any folder. `git.blame` checks the file's folder by its real path too, so a linked folder leading out of the repository is not read.
+
 `git.pr.refresh` and `git.worktree.reveal` are plumbing for the views and not listed for agents. `git.config.trust` is not listed either and refuses an agent's call: only you trust a repository. Every command an agent calls is behind the same trust gate as yours. Fetch, pull, push, checkout, remote branch deletion, tag push and the remote HEAD lookup made by an agent run with `GCM_INTERACTIVE=never`, so no sign-in window opens that the agent cannot see, and a fork's pull request needs `allowFork` from an agent too.
 
 ## Verified by

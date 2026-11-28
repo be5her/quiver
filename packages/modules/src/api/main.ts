@@ -845,6 +845,19 @@ const requestCancel = defineCommand({
   },
 });
 
+/**
+ * Where api.response.save writes. For an agent the real path `agentPath` gives back (links followed, so a junction or a
+ * dangling link inside the project cannot lead the write out of it; `.git` and `.quiver` refused, and a link as the
+ * file itself); for the user, the path as given.
+ */
+async function responseTarget(ctx: CommandContext, target: string): Promise<string> {
+  const w = ws(ctx);
+  if (ctx.caller !== 'mcp') return path.isAbsolute(target) ? path.normalize(target) : path.resolve(w.path, target);
+  const placed = await agentPath(w.path, target, { writing: true });
+  if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only save inside the project folder: ${placed.refused}`);
+  return placed.abs;
+}
+
 const responseSave = defineCommand({
   id: 'api.response.save',
   title: 'Save response body',
@@ -853,14 +866,12 @@ const responseSave = defineCommand({
   scope: 'workspace',
   mutating: true,
   input: z.object({ path: z.string().min(1), body: z.string(), bodyEncoding: z.enum(['utf8', 'base64']).default('utf8') }),
+  // Refused before the user is asked: a path the handler refuses anyway is no question to put to them.
+  beforeApproval: async ({ path: target }, ctx) => {
+    await responseTarget(ctx, target);
+  },
   handler: async ({ path: target, body, bodyEncoding }, ctx) => {
-    const w = ws(ctx);
-    const abs = path.isAbsolute(target) ? path.normalize(target) : path.resolve(w.path, target);
-    if (ctx.caller === 'mcp') {
-      // Links followed, so a junction inside the project cannot lead the write out of it; .git and .quiver/local refused.
-      const placed = await agentPath(w.path, target, { writing: true });
-      if (placed.refused) throw new QuiverError('INVALID_INPUT', `Agents may only save inside the project folder: ${placed.refused}`);
-    }
+    const abs = await responseTarget(ctx, target);
     const data = Buffer.from(body, bodyEncoding === 'base64' ? 'base64' : 'utf8');
     await fs.mkdir(path.dirname(abs), { recursive: true });
     await fs.writeFile(abs, data);
@@ -1897,6 +1908,25 @@ const certificateList = defineCommand({
   handler: async (_i, ctx) => (await readCertificates(ws(ctx))).map((c) => certificateView(c, ctx.caller === 'mcp')),
 });
 
+/**
+ * The files of a certificate an agent saves: never a CA (which hosts to trust is the user's decision; a CA for `*`
+ * would let a proxy read every request, defeating "agents never turn off TLS checking"), and the others only inside
+ * the project folder (`agentPath`), kept by their real paths. As given for the user.
+ */
+async function agentCertificatePaths<T extends { certPath: string; keyPath: string; pfxPath: string; caPath: string }>(ctx: CommandContext, certificate: T): Promise<T> {
+  if (ctx.caller !== 'mcp') return certificate;
+  if (certificate.caPath.trim()) throw new QuiverError('INVALID_INPUT', "Agents may not set a CA file: which certificates to trust is the user's decision. Ask the user to add it.", { reason: 'agent-ca' });
+  const w = ws(ctx);
+  const out = { ...certificate };
+  for (const field of ['certPath', 'keyPath', 'pfxPath'] as const) {
+    if (!certificate[field].trim()) continue;
+    const placed = await agentPath(w.path, certificate[field]);
+    if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only use certificate files inside the project folder: ${placed.refused}`);
+    out[field] = placed.abs;
+  }
+  return out;
+}
+
 const certificateSave = defineCommand({
   id: 'api.certificate.save',
   title: 'Save a client certificate',
@@ -1914,14 +1944,26 @@ const certificateSave = defineCommand({
       passphrase: z.string().optional(),
     }),
   }),
-  handler: async ({ certificate }, ctx) => {
+  // Refused before the user is asked, as the handler would refuse it whatever they answer.
+  beforeApproval: async ({ certificate }, ctx) => {
+    await agentCertificatePaths(ctx, certificate);
+  },
+  handler: async ({ certificate: given }, ctx) => {
     const w = ws(ctx);
-    if (!certificate.pfxPath.trim() && !(certificate.certPath.trim() && certificate.keyPath.trim())) {
+    if (!given.pfxPath.trim() && !(given.certPath.trim() && given.keyPath.trim())) {
       throw new QuiverError('INVALID_INPUT', 'Give a certificate and its key (PEM), or a PKCS#12 file');
     }
+    const certificate = await agentCertificatePaths(ctx, given);
     const all = await readCertificates(w);
     const existing = certificate.id ? all.find((c) => c.id === certificate.id) : undefined;
     const { passphrase, ...fields } = certificate;
+    // An agent never sets the CA; one the user set stays, for the hosts the user set it for.
+    if (ctx.caller === 'mcp') {
+      fields.caPath = existing?.caPath ?? '';
+      if (existing?.caPath && fields.hostPattern.trim().toLowerCase() !== existing.hostPattern.trim().toLowerCase()) {
+        throw new QuiverError('INVALID_INPUT', `This certificate trusts a CA for ${existing.hostPattern}; an agent cannot change the hosts it applies to. Change it in Quiver.`, { reason: 'agent-ca' });
+      }
+    }
     const saved: ClientCertificate = {
       ...fields,
       id: existing?.id ?? newId(),
@@ -2021,10 +2063,11 @@ async function importText(ctx: CommandContext, source: z.infer<typeof ImportSour
   if ('text' in source) return source.text;
   const w = ws(ctx);
   const given = source.path.trim();
-  const abs = path.isAbsolute(given) ? path.normalize(given) : path.resolve(w.path, given);
+  let abs = path.isAbsolute(given) ? path.normalize(given) : path.resolve(w.path, given);
   if (ctx.caller === 'mcp') {
     const placed = await agentPath(w.path, given);
-    if (placed.refused) throw new QuiverError('INVALID_INPUT', `Agents may only import files inside the project folder; ${placed.refused}`);
+    if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only import files inside the project folder; ${placed.refused}`);
+    abs = placed.abs;
   }
   const stat = await fs.stat(abs).catch(() => null);
   if (!stat?.isFile()) throw new QuiverError('INVALID_INPUT', `The file ${given} does not exist`);
