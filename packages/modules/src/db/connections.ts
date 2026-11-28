@@ -8,16 +8,19 @@ import {
   clusterLabel,
   dotenvToMap,
   findCluster,
+  findUnresolved,
   isLoginRequiredMessage,
   newId,
   parseDotenv,
   resolveConnectionTemplate,
+  resolveTemplate,
   sortDbConnections,
   type DbConnection,
   type DbConnectionSummary,
   type HostApi,
   type TeleportTunnel,
   type WorkspaceApi,
+  withStableDynamics,
 } from '@quiver/core';
 import { resolveVariableMap } from '../api/env';
 import { getTeleport } from '../teleport/runtime';
@@ -128,10 +131,39 @@ export function teleportSpec(connection: Pick<DbConnection, 'kind' | 'database' 
 }
 
 /**
+ * What a tunnel command connection runs: its command with `{{variables}}` resolved (dynamic ones kept as they are),
+ * the spec its approval on this machine is taken over. Throws when a variable is missing.
+ */
+export async function tunnelAutoRunSpec(template: Pick<DbConnection, 'access'>, ws: WorkspaceApi, host: HostApi): Promise<{ command: string }> {
+  if (template.access.type !== 'command') throw new QuiverError('INVALID_INPUT', 'Not a tunnel command connection');
+  const vars = withStableDynamics(await connectionVariables(ws, host));
+  const command = resolveTemplate(template.access.command, vars).trim();
+  const missing = findUnresolved(command, vars);
+  if (missing.length) throw new QuiverError('UNRESOLVED_VARIABLES', `Unresolved variables: ${missing.join(', ')}`, { missing });
+  return { command };
+}
+
+/**
+ * A tunnel command comes from the project, so it only runs on a machine where the user saved or tested the connection
+ * with exactly this command (`db.connection.save`, or `db.connection.test`/`db.connection.databases` with the form's draft).
+ */
+async function assertTunnelApproved(template: DbConnection, ws: WorkspaceApi, host: HostApi): Promise<void> {
+  const spec = await tunnelAutoRunSpec(template, ws, host).catch(() => null);
+  if (spec && host.autoRun && (await host.autoRun.isApproved(ws, 'db-tunnel', template.id, spec))) return;
+  throw new QuiverError(
+    'AUTH_REQUIRED',
+    `The tunnel command of "${template.name}" comes from the project and has not been run on this machine. Open the connection, check the command, and save or test it to let it run.`,
+    { reason: 'tunnel-not-approved', connectionId: template.id },
+  );
+}
+
+/**
  * Make sure the tunnel behind `connection.access` is running and return the connection
  * the driver should actually dial (127.0.0.1 and the tunnel port). `user` keeps the tunnel open.
+ * `origin` is the stored connection (its `{{variables}}` as written) and its workspace, for the tunnel command's
+ * approval; `userRan` skips that check for a draft the user is testing in the connection form right now.
  */
-export async function resolveAccess(connection: DbConnection, host: HostApi, user: string): Promise<DbConnection> {
+export async function resolveAccess(connection: DbConnection, host: HostApi, user: string, origin: { ws: WorkspaceApi; template: DbConnection; userRan?: boolean }): Promise<DbConnection> {
   const { access } = connection;
   // A Grafana data source is no tunnel: the driver talks to Grafana itself.
   if (access.type === 'direct' || access.type === 'grafana') return connection;
@@ -143,6 +175,7 @@ export async function resolveAccess(connection: DbConnection, host: HostApi, use
     const dialUser = connection.kind === 'redis' ? '' : connection.user || access.dbUser;
     return { ...connection, host: '127.0.0.1', port: tunnel.port, ssl: false, user: dialUser };
   }
+  if (!origin.userRan) await assertTunnelApproved(origin.template, origin.ws, host);
   const tunnel = await tunnels.ensure({ kind: 'command', command: access.command }, user);
   return { ...connection, host: '127.0.0.1', port: tunnel.port };
 }
@@ -233,7 +266,7 @@ export class DriverPool {
         const password = await readPassword(ws, host, connectionId);
         const accessUser = connection.access.type === 'direct' || connection.access.type === 'grafana' ? null : key;
         const resolved = await resolvedConnection(connection, ws, host);
-        const effective = await resolveAccess(resolved, host, key);
+        const effective = await resolveAccess(resolved, host, key, { ws, template: connection });
         const driver = createDriver(effective, password, ws.path, host);
         try {
           await driver.connect();
@@ -305,12 +338,15 @@ export class DriverPool {
   }
 }
 
-/** Open a throwaway driver for an unsaved connection, e.g. the "Test" button in the editor. */
-export async function withTemporaryDriver<T>(connection: DbConnection, password: string, ws: WorkspaceApi, host: HostApi, fn: (driver: Driver) => Promise<T>): Promise<T> {
+/**
+ * Open a throwaway driver for an unsaved connection, e.g. the "Test" button in the editor. `userRan` says the user
+ * runs this draft from the form themselves, so its tunnel command needs no earlier approval.
+ */
+export async function withTemporaryDriver<T>(connection: DbConnection, password: string, ws: WorkspaceApi, host: HostApi, fn: (driver: Driver) => Promise<T>, userRan = false): Promise<T> {
   const user = `temp/${newId()}`;
   const workspacePath = ws.path;
   const resolved = await resolvedConnection(connection, ws, host);
-  const effective = await resolveAccess(resolved, host, user);
+  const effective = await resolveAccess(resolved, host, user, { ws, template: connection, userRan });
   const driver = createDriver(effective, password, workspacePath, host);
   try {
     await driver.connect();

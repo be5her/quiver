@@ -79,6 +79,21 @@ export async function resolveNetwork(host: HostApi, ws?: WorkspaceApi): Promise<
   };
 }
 
+/**
+ * The workspace's say in how a connection to `url` is trusted: the client certificate (and its CA) that
+ * `dispatcherFor` would apply, identified by its id, host pattern and a hash of the contents of its files.
+ * Null when none matches. Throws when a matching certificate's files cannot be read, so nothing is taken over it.
+ */
+export async function certificateFingerprint(host: HostApi, ws: WorkspaceApi, url: string): Promise<{ id: string; hostPattern: string; key: string } | null> {
+  // A target that is not a URL yet (a dynamic variable in its host or port) matches no host pattern here but may
+  // match one when it connects: it has no fingerprint, so it is never approved.
+  if (!URL.canParse(url)) throw new QuiverError('INVALID_INPUT', 'The target is not a URL until its variables are resolved', { url });
+  const certificate = (await resolveNetwork(host, ws)).certificate(url);
+  if (!certificate) return null;
+  if (certificate.error) throw new QuiverError('REQUEST_FAILED', certificate.error, { url });
+  return { id: certificate.id, hostPattern: certificate.hostPattern, key: certificate.key };
+}
+
 const dispatchers = new Map<string, Dispatcher>();
 
 /**

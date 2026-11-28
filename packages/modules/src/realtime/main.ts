@@ -12,6 +12,8 @@ import {
   nowIso,
   resolveDeep,
   resolveTemplate,
+  toHttpUrl,
+  withStableDynamics,
   type CommandContext,
   type HostApi,
   type RealtimeConnection,
@@ -22,6 +24,8 @@ import {
 } from '@quiver/core';
 import { z } from 'zod';
 import { resolveVariableMap } from '../api/env';
+import { certificateFingerprint } from '../api/network';
+import { approveAutoRun, autoRunEnabled, forgetAutoRun, mayAutoRun } from '../auto-run';
 import { RealtimeRuntime, type ResolvedTarget } from './runtime';
 
 export const REALTIME_COLLECTION = 'realtime-connections';
@@ -59,13 +63,16 @@ async function saveConnection(ctx: CommandContext, draft: RealtimeConnectionDraf
   });
   if (!merged.name.trim()) merged.name = merged.kind === 'sse' ? 'Event stream' : 'WebSocket';
   await w.store.put(REALTIME_COLLECTION, merged);
+  // Turning on "connect when the workspace opens" (or creating a connection with it) by hand approves it as it is now.
+  if (merged.autoConnect && !existing?.autoConnect) await approveAutoRun(ctx, 'realtime-connection', merged.id, () => autoRunSpec(w, ctx.host, merged));
   await runtime.apply(w, ctx.host, merged);
   return runtime.summary(w, merged);
 }
 
-/** Resolve variables in URL, headers, auth and body, then fold the auth in. */
-async function resolveTarget(w: WorkspaceApi, host: HostApi, conn: RealtimeConnection, environmentId?: string | null): Promise<{ target: ResolvedTarget; vars: Record<string, string> }> {
-  const vars = await resolveVariableMap(w, host, environmentId);
+/** Resolve variables in URL, headers, auth and body, then fold the auth in. `stable` keeps dynamic variables (`{{$uuid}}`) as they are, for an auto-run spec. */
+async function resolveTarget(w: WorkspaceApi, host: HostApi, conn: RealtimeConnection, environmentId?: string | null, stable = false): Promise<{ target: ResolvedTarget; vars: Record<string, string> }> {
+  const found = await resolveVariableMap(w, host, environmentId);
+  const vars = stable ? withStableDynamics(found) : found;
   const resolved = resolveDeep(conn, vars);
   const probe = [resolved.url, ...resolved.headers.map((h) => (h.enabled ? h.value : '')), JSON.stringify(resolved.auth), resolved.body].join('\n');
   const missing = findUnresolved(probe, vars);
@@ -74,6 +81,17 @@ async function resolveTarget(w: WorkspaceApi, host: HostApi, conn: RealtimeConne
   const withAuth = applyAuth(resolved.auth, headers, resolved.url.trim());
   if (!withAuth.url) throw new QuiverError('INVALID_INPUT', 'The connection has no URL');
   return { target: { url: withAuth.url, headers: withAuth.headers, body: resolved.body }, vars };
+}
+
+/**
+ * What connecting opens: the resolved address, headers and body, how the connection behaves, and what decides its TLS
+ * trust: the check itself and the client certificate (with its CA) from `.quiver/local/certificates.json` that applies
+ * to the address, by the contents of its files. A certificate whose files cannot be read makes it unresolvable.
+ */
+async function autoRunSpec(w: WorkspaceApi, host: HostApi, conn: RealtimeConnection, environmentId?: string | null): Promise<unknown> {
+  const { target } = await resolveTarget(w, host, conn, environmentId, true);
+  const certificate = await certificateFingerprint(host, w, toHttpUrl(target.url));
+  return { kind: conn.kind, url: target.url, headers: target.headers, insecure: conn.insecure, certificate, protocols: conn.protocols, method: conn.method, body: target.body, reconnect: conn.reconnect };
 }
 
 const ConnectionIdInput = z.object({ id: z.string().describe('Id of a connection (see realtime.connection.list)') });
@@ -121,6 +139,7 @@ const connectionDelete = defineCommand({
   handler: async ({ id }, ctx) => {
     const w = ws(ctx);
     await runtime.remove(w, id);
+    await forgetAutoRun(ctx, 'realtime-connection', id);
     return { deleted: await w.store.remove(REALTIME_COLLECTION, id) };
   },
 });
@@ -138,6 +157,8 @@ const connect = defineCommand({
     const w = ws(ctx);
     const conn = await getConnection(w, id);
     const { target } = await resolveTarget(w, ctx.host, conn, environmentId);
+    // The user connecting it here approves it, as it is now, to connect by itself when the workspace opens.
+    await approveAutoRun(ctx, 'realtime-connection', conn.id, () => autoRunSpec(w, ctx.host, conn, environmentId));
     return runtime.connect(w, ctx.host, conn, target);
   },
 });
@@ -243,8 +264,10 @@ export const realtimeModule = defineModule({
   collections: { [REALTIME_COLLECTION]: RealtimeConnectionSchema },
   commands: [connectionList, connectionGet, connectionSave, connectionDelete, connect, disconnect, send, messageList, messageClear, messageWait],
   onWorkspaceOpen: async (workspace, host) => {
+    if (!autoRunEnabled(host)) return;
     for (const conn of await listConnections(workspace)) {
       if (!conn.autoConnect) continue;
+      if (!(await mayAutoRun(workspace, host, 'realtime-connection', conn.id, `realtime connection "${conn.name}"`, () => autoRunSpec(workspace, host, conn)))) continue;
       try {
         const { target } = await resolveTarget(workspace, host, conn);
         await runtime.connect(workspace, host, conn, target);

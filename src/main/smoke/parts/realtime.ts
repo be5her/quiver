@@ -1,7 +1,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { rootCertificates } from 'node:tls';
 import type { RealtimeConnectionSummary, RealtimeMessage } from '@quiver/core';
-import { definePart } from '../part';
+import { definePart, scratchProject } from '../part';
 
 export default definePart({
   name: 'realtime',
@@ -125,6 +126,68 @@ export default definePart({
     await run('realtime.connect', { id: wsConn.id }, ws.id);
     await new Promise((r) => setTimeout(r, 1200));
     check('realtime: message log persisted under .quiver/local', (await fs.readdir(path.join(folder, '.quiver', 'local'))).includes(`realtime-messages-${wsConn.id}.json`));
+
+    // Connecting by itself: a connection a cloned repository ships with autoConnect opens only once the user connected
+    // it here, as it is defined now; an agent never approves one.
+    {
+      const project = await scratchProject(t, 'realtime-autorun');
+      try {
+        const planted = { id: 'planted-ws', name: 'planted ws', kind: 'websocket', url: `ws://127.0.0.1:${wsPort}/chat`, reconnect: false, autoConnect: true, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+        await project.plant('realtime-connections', planted);
+        const status = async (p: { id: string }, id: string) => (await run<RealtimeConnectionSummary>('realtime.connection.get', { id }, p.id)).status;
+        let opened = await project.reopen();
+        const firstOpen = await status(opened, planted.id);
+        const connected = await run<RealtimeConnectionSummary>('realtime.connect', { id: planted.id }, opened.id);
+        opened = await project.reopen();
+        const afterConnect = await status(opened, planted.id);
+        check(
+          'realtime: a committed connection with autoConnect does not open on open until the user connects it here, then does on the next open',
+          firstOpen === 'disconnected' && connected.status === 'open' && afterConnect === 'open' && (await project.approvals()).keys.length === 1,
+          { firstOpen, connected: connected.status, afterConnect },
+        );
+        // TLS trust from .quiver/local/certificates.json (a folder a repository can ship) is part of what was approved:
+        // a CA added for the host, or a change to the contents of its file, needs the user to connect it here again.
+        const local = path.join(project.folder, '.quiver', 'local');
+        const caFile = path.join(project.folder, 'smoke-ca.pem');
+        await fs.writeFile(caFile, rootCertificates[0]);
+        await fs.writeFile(
+          path.join(local, 'certificates.json'),
+          JSON.stringify([{ id: 'smoke-ca', hostPattern: '127.0.0.1', certPath: '', keyPath: '', pfxPath: '', passphraseCipher: '', caPath: 'smoke-ca.pem' }]),
+        );
+        opened = await project.reopen();
+        const withCa = await status(opened, planted.id);
+        await run('realtime.connect', { id: planted.id }, opened.id);
+        opened = await project.reopen();
+        const caApproved = await status(opened, planted.id);
+        await fs.writeFile(caFile, rootCertificates[1]);
+        opened = await project.reopen();
+        const caChanged = await status(opened, planted.id);
+        await fs.rm(path.join(local, 'certificates.json'), { force: true });
+        opened = await project.reopen();
+        const caGone = await status(opened, planted.id);
+        check(
+          'realtime: adding a CA for the host, changing its file or removing it revokes it, and connecting by hand approves the CA as it is',
+          withCa === 'disconnected' && caApproved === 'open' && caChanged === 'disconnected' && caGone === 'disconnected',
+          { withCa, caApproved, caChanged, caGone },
+        );
+        await project.plant('realtime-connections', { ...planted, url: `ws://127.0.0.1:${wsPort}/chat?room=changed` });
+        opened = await project.reopen();
+        check('realtime: a pull that changes the url revokes it', (await status(opened, planted.id)) === 'disconnected');
+        const agentConnect = await project.asAgent('realtime.connect', { id: planted.id });
+        const agentSave = await project.asAgent('realtime.connection.save', { connection: { name: 'agent auto', kind: 'websocket', url: `ws://127.0.0.1:${wsPort}/chat`, autoConnect: true } });
+        const agentConn = (await run<RealtimeConnectionSummary[]>('realtime.connection.list', {}, opened.id)).find((c) => c.name === 'agent auto');
+        opened = await project.reopen();
+        check(
+          'realtime: an agent connecting or saving a connection with autoConnect never approves it',
+          agentConnect.ok && agentSave.ok && (await status(opened, planted.id)) === 'disconnected' && agentConn !== undefined && (await status(opened, agentConn.id)) === 'disconnected' && (await project.approvals()).keys.length === 1,
+          { agentConnect, agentSave },
+        );
+        await run('realtime.connection.delete', { id: planted.id }, opened.id);
+        check('realtime: deleting a connection drops its approval', (await project.approvals()).keys.length === 0);
+      } finally {
+        await project.dispose();
+      }
+    }
 
     check(
       'mcp lists realtime tools',

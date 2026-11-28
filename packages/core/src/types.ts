@@ -4,6 +4,7 @@ import type { ActivityBarLayout } from './activity-bar';
 import type { BackgroundConfig } from './background';
 import type { McpAgent, McpRecordingStatus } from './models/mcp-recording';
 import type { AgentCallDecision, ApprovalOutcome, ApprovalRequest, PendingApproval } from './approvals';
+import type { AutoRunApi } from './auto-run';
 import type { AgentPermissionRule, AgentPermissions } from './permissions';
 import type { LogsSession } from './models/logs';
 import type { z } from 'zod';
@@ -253,6 +254,11 @@ export interface HostApi {
     /** `signal` aborts when the agent goes away, which refuses the call instead of leaving it waiting. */
     request(request: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalOutcome>;
   };
+  /**
+   * What may start by itself on this machine: the approvals of committed items the user ran here (see `AutoRunApi`).
+   * Absent in hosts without one; nothing then starts by itself and no tunnel command runs.
+   */
+  autoRun?: AutoRunApi;
   /** Broadcast an event to every UI surface. */
   emit<E extends HostEventName>(event: E, payload: HostEvents[E]): void;
 }

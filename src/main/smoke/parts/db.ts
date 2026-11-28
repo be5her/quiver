@@ -3,7 +3,7 @@ import path from 'node:path';
 import { parseConnectionUrl } from '@quiver/core';
 import type { DbConnectionSummary, DbExportResult, DbSchemaMatch, DbTableApplyResult, DbTableColumns, DbConnectionTest, DbHistoryEntry, DbQueryResult, DbTable, DbTableDetail, RedisInfo, DbTableRows, RedisKeyDetail, RedisScanResult, SavedQuery } from '@quiver/core';
 import { startFakePostgres } from '../fake-postgres';
-import { definePart, until } from '../part';
+import { definePart, scratchProject, until } from '../part';
 
 export default definePart({
   name: 'db',
@@ -560,6 +560,66 @@ export default definePart({
         { moveHost, movePort, moveWithPassword: moveWithPassword.blocked, testElsewhere, testAsIs: testAsIs.text.slice(0, 200), rename: rename.error, newTunnel, testTunnel, afterAgent: { host: afterAgent.host, port: afterAgent.port, name: afterAgent.name } },
       );
       await run('db.connection.save', { connection: base }, ws.id);
+    }
+
+    // A tunnel command comes from the project: it runs only once the user saved or tested the connection here, with the
+    // command as it resolves now (a pull that only edits .env changes it), whoever asks for the connection.
+    {
+      const project = await scratchProject(t, 'db-tunnel');
+      const { fakeTsh } = t.fixtures;
+      try {
+        const planted = { id: 'planted-tunnel', name: 'planted tunnel', kind: 'redis', access: { type: 'command', command: `${fakeTsh.command} __forward {port} {{REDIS_PORT}}` }, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+        await project.plant('db-connections', planted);
+        await fs.writeFile(path.join(project.folder, '.env'), `REDIS_PORT=${fakeRedis.port}\n`);
+        let opened = await project.reopen();
+        const testIt = async () => {
+          const out = await host.invoke('db.connection.test', { id: planted.id }, { caller: 'ui', workspaceId: opened.id });
+          return out.ok ? { ok: true, reason: null, message: '' } : { ok: false, reason: (out.error.details as { reason?: string } | undefined)?.reason ?? out.error.code, message: out.error.message };
+        };
+        const refused = await testIt();
+        const agentRefused = await project.asAgent('db.connection.test', { id: planted.id });
+        check(
+          'db: a committed tunnel command is refused until the user saves or tests it here, for agents too',
+          !refused.ok && refused.reason === 'tunnel-not-approved' && refused.message.includes('has not been run on this machine') && refused.message.includes('planted tunnel') && !agentRefused.ok && (agentRefused.error ?? '').includes('has not been run on this machine'),
+          { refused, agentRefused },
+        );
+        await run('db.connection.save', { connection: planted }, opened.id);
+        const afterSave = await testIt();
+        check('db: after a save in Quiver the tunnel command runs', afterSave.ok && (await project.approvals(fakeTsh.command)).keys.length === 1 && !(await project.approvals(fakeTsh.command)).leaks, afterSave);
+        // Testing an edited command in the form without saving runs it once, but neither approves it nor replaces the saved one's approval.
+        const savedHash = (await project.approvals()).entries;
+        const editedTest = await host.invoke('db.connection.test', { connection: { ...planted, access: { type: 'command', command: `${fakeTsh.command} __forward {port} {{REDIS_PORT}} edited` } } }, { caller: 'ui', workspaceId: opened.id });
+        const afterDraft = (await project.approvals()).entries;
+        const savedStill = await testIt();
+        await project.plant('db-connections', { ...planted, access: { type: 'command', command: `${fakeTsh.command} __forward {port} {{REDIS_PORT}} edited` } });
+        opened = await project.reopen();
+        const editedRefused = await testIt();
+        await project.plant('db-connections', planted);
+        opened = await project.reopen();
+        check(
+          'db: testing an unsaved edit of a saved tunnel command runs it but leaves the saved approval as it was and the edit unapproved',
+          editedTest.ok && JSON.stringify(afterDraft) === JSON.stringify(savedHash) && Object.keys(afterDraft).length === 1 && savedStill.ok && editedRefused.reason === 'tunnel-not-approved',
+          { editedTest: editedTest.ok ? 'ok' : editedTest.error, savedHash, afterDraft, savedStill, editedRefused },
+        );
+        await fs.writeFile(path.join(project.folder, '.env'), 'REDIS_PORT=1\n');
+        opened = await project.reopen();
+        const afterEnv = await testIt();
+        const agentSave = await project.asAgent('db.connection.save', { connection: planted });
+        const agentDraft = await project.asAgent('db.connection.test', { connection: { ...planted, id: undefined, name: 'agent draft' } });
+        const afterAgent = await testIt();
+        check(
+          'db: a .env change that changes the resolved command revokes it, and an agent saving or testing it never approves it',
+          afterEnv.reason === 'tunnel-not-approved' && agentSave.ok && !agentDraft.ok && (agentDraft.error ?? '').includes('has not been run on this machine') && afterAgent.reason === 'tunnel-not-approved',
+          { afterEnv, agentSave, agentDraft, afterAgent },
+        );
+        await fs.writeFile(path.join(project.folder, '.env'), `REDIS_PORT=${fakeRedis.port}\n`);
+        opened = await project.reopen();
+        const restored = await testIt();
+        await run('db.connection.delete', { id: planted.id }, opened.id);
+        check('db: the approved command runs again once it resolves as approved, and deleting the connection drops its approval', restored.ok && (await project.approvals()).keys.length === 0, restored);
+      } finally {
+        await project.dispose();
+      }
     }
 
     // Connection order: a manual order kept per machine in workspace state, which the list follows; connections never

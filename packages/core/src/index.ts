@@ -8,6 +8,7 @@ export * from './background';
 export * from './registry';
 export * from './permissions';
 export * from './approvals';
+export * from './auto-run';
 export * from './variables';
 export * from './redact';
 export * from './curl';

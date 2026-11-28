@@ -39,7 +39,7 @@ import {
   type WebSessionsApi,
   type WorkspaceApi,
 } from '@quiver/core';
-import { GlobalStore, WorkspaceManager, workspaceIdFor, type WorkspaceSession } from '@quiver/core/node';
+import { AUTO_RUN_FILE, AutoRunApprovals, GlobalStore, WorkspaceManager, workspaceIdFor, type WorkspaceSession } from '@quiver/core/node';
 import { startMcpServer, type McpCallEntry, type RunningMcpServer } from '@quiver/mcp';
 import { mainModules } from '@quiver/modules/main';
 import { z } from 'zod';
@@ -64,6 +64,8 @@ export interface HostOptions {
   notifyApproval?(pending: PendingApproval): void;
   /** Serve MCP and the command line endpoint when the config enables them; false for the headless CLI, which runs commands in-process. */
   serve?: boolean;
+  /** Start the approved MCP servers, mock servers and realtime connections of a workspace when it opens; false for the headless CLI, which never starts anything by itself. */
+  autoRun?: boolean;
   /** The folder of the packaged `quiver` shims, for Settings; absent in development. */
   cliShims?: string;
   /** Starting at login on this machine; absent for the headless CLI, which saves the setting without applying it. */
@@ -161,6 +163,7 @@ export class Host {
       dialogs: opts.pickFile ? { pickFile: opts.pickFile } : undefined,
       revealFolder: opts.revealFolder,
       approvals: { request: (request, signal) => this.approvals.request(request, signal) },
+      autoRun: new AutoRunApprovals(path.join(opts.userDataDir, AUTO_RUN_FILE), opts.autoRun !== false),
     };
 
     this.registry.registerModule({ id: 'host', commands: this.hostCommands() });

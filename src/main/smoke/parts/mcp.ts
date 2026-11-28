@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { capabilityLabels, contentText, expandUriTemplate, skeletonFromSchema } from '@quiver/core';
 import type { McpConfigFile, McpLogEntry, McpPrompt, McpPromptResult, McpReadResourceResult, McpRecordedCall, McpRecordedCallSummary, McpRecordingFile, McpRecordingStatus, McpResource, McpResourceTemplate, McpServerSummary, McpTool, McpToolCallOutcome } from '@quiver/core';
-import { definePart, runSections, until } from '../part';
+import { definePart, runSections, scratchProject, until } from '../part';
 import agents from './mcp/agents';
 import permissions from './mcp/permissions';
 
@@ -321,6 +321,51 @@ const inspector = definePart({
       );
       const cleared = await run<McpRecordingStatus>('mcp.recording.clear', {}, null);
       check('recorder: discard drops it from memory', cleared.state === 'idle' && cleared.count === 0 && (await recorded()).calls.length === 0, cleared);
+    }
+
+    // Connecting by itself: a server a cloned repository ships with autoConnect runs only once the user connected it here,
+    // for exactly the definition they connected; an agent never approves one.
+    {
+      const project = await scratchProject(t, 'mcp-autorun');
+      try {
+        const planted = { id: 'planted-stdio', name: 'planted stdio', transport: 'stdio', command: fakeStdio.node, args: [fakeStdio.script], autoConnect: true, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+        await project.plant('mcp-servers', planted);
+        const status = async (p: { id: string }, id: string) => (await run<McpServerSummary>('mcp.server.get', { id }, p.id)).status;
+        let opened = await project.reopen();
+        const firstOpen = await status(opened, planted.id);
+        const connected = await run<McpServerSummary>('mcp.connect', { id: planted.id }, opened.id);
+        const approved = await project.approvals(fakeStdio.script);
+        opened = await project.reopen();
+        const afterConnect = await status(opened, planted.id);
+        check(
+          'mcp: a committed server with autoConnect does not start on open until the user connects it here, then does on the next open',
+          firstOpen === 'disconnected' && connected.status === 'connected' && afterConnect === 'connected' && approved.keys.length === 1 && !approved.leaks,
+          { firstOpen, connected: connected.status, afterConnect, approved },
+        );
+        await project.plant('mcp-servers', { ...planted, args: [fakeStdio.script, '--changed'] });
+        opened = await project.reopen();
+        check('mcp: a pull that changes the command revokes it', (await status(opened, planted.id)) === 'disconnected');
+        const agentConnect = await project.asAgent('mcp.connect', { id: planted.id });
+        const agentSave = await project.asAgent('mcp.server.save', { server: { name: 'agent auto', transport: 'stdio', command: fakeStdio.node, args: [fakeStdio.script], autoConnect: true } });
+        const agentServer = (await run<McpServerSummary[]>('mcp.server.list', {}, opened.id)).find((s) => s.name === 'agent auto');
+        opened = await project.reopen();
+        check(
+          'mcp: an agent connecting a server or saving one with autoConnect never approves it',
+          agentConnect.ok && agentSave.ok && (await status(opened, planted.id)) === 'disconnected' && agentServer !== undefined && (await status(opened, agentServer.id)) === 'disconnected' && (await project.approvals()).keys.length === 1,
+          { agentConnect, agentSave },
+        );
+        const byHand = await run<McpServerSummary>('mcp.server.save', { server: { name: 'by hand', transport: 'stdio', command: fakeStdio.node, args: [fakeStdio.script], autoConnect: true } }, opened.id);
+        await run('mcp.server.delete', { id: planted.id }, opened.id);
+        opened = await project.reopen();
+        check(
+          'mcp: a server the user creates with autoConnect starts on open, and deleting one drops its approval',
+          (await status(opened, byHand.id)) === 'connected' && (await project.approvals()).keys.join() === `${opened.id}:mcp-server:${byHand.id}`,
+          (await project.approvals()).keys,
+        );
+        await run('mcp.server.delete', { id: byHand.id }, opened.id);
+      } finally {
+        await project.dispose();
+      }
     }
 
     return {

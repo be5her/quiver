@@ -58,7 +58,8 @@ import {
   type WorkspaceApi,
 } from '@quiver/core';
 import { z } from 'zod';
-import { COLLECTIONS, DriverPool, HISTORY_LOG, connectionOrder, explainAccessError, getConnection, hasPassword, listConnections, readPassword, withTemporaryDriver, writePassword } from './connections';
+import { approveAutoRun, forgetAutoRun } from '../auto-run';
+import { COLLECTIONS, DriverPool, HISTORY_LOG, connectionOrder, explainAccessError, getConnection, hasPassword, listConnections, readPassword, tunnelAutoRunSpec, withTemporaryDriver, writePassword } from './connections';
 import { grafanaSessions } from '../grafana/sessions';
 import { loginForUse } from '../teleport/runtime';
 import { grafanaRedisDatasources, type Driver, type RedisDriverApi } from './drivers';
@@ -157,6 +158,27 @@ async function draftNeedsMutations(w: WorkspaceApi, draft: DbConnectionDraft, pa
   return !existing || passwordTarget(existing) !== passwordTarget(next);
 }
 
+/**
+ * The connection form runs `connection` (a save, or a test of its draft, from Quiver or the command line): its tunnel
+ * command, which the form shows, is approved to run on this machine as it is now. A saved connection is approved as
+ * saved; a draft only when it carries the id of a stored connection whose command resolves to the same, so testing an
+ * edit that was not saved never approves the edit or replaces the stored connection's approval. Agents never approve
+ * one. Answers whether the user ran it, so a draft may run its command this once either way.
+ */
+async function approveTunnel(ctx: CommandContext, connection: DbConnection, saved: boolean): Promise<boolean> {
+  if (connection.access.type !== 'command' || (ctx.caller !== 'ui' && ctx.caller !== 'cli')) return false;
+  const w = ws(ctx);
+  if (saved) {
+    await approveAutoRun(ctx, 'db-tunnel', connection.id, () => tunnelAutoRunSpec(connection, w, ctx.host));
+    return true;
+  }
+  const stored = await w.store.get<DbConnection>(COLLECTIONS.connections, connection.id);
+  if (stored?.access.type !== 'command') return true;
+  const [draftSpec, storedSpec] = await Promise.all([tunnelAutoRunSpec(connection, w, ctx.host), tunnelAutoRunSpec(stored, w, ctx.host)].map((p) => p.catch(() => null)));
+  if (draftSpec && storedSpec && draftSpec.command === storedSpec.command) await approveAutoRun(ctx, 'db-tunnel', stored.id, () => storedSpec);
+  return true;
+}
+
 const ConnectionIdInput = z.object({ connectionId: z.string().describe('Id of a saved connection (see db.connection.list)') });
 
 // ---------- connections ----------
@@ -212,6 +234,7 @@ const connectionSave = defineCommand({
     );
     if (!merged.name.trim()) merged.name = `${merged.kind} connection`;
     await w.store.put(COLLECTIONS.connections, merged);
+    await approveTunnel(ctx, merged, true);
     if (clearPassword) await writePassword(w, ctx.host, merged.id, null);
     else if (password !== undefined) await writePassword(w, ctx.host, merged.id, password);
     await pool.close(w.id, merged.id, ctx.host, { immediate: false });
@@ -248,6 +271,7 @@ const connectionDelete = defineCommand({
     const w = ws(ctx);
     await pool.close(w.id, id, ctx.host);
     await writePassword(w, ctx.host, id, null);
+    await forgetAutoRun(ctx, 'db-tunnel', id);
     // The connection goes first, so a list reloaded on the state writes below never shows it unplaced.
     const deleted = await w.store.remove(COLLECTIONS.connections, id);
     const filters = parseSchemaFilters(await w.getState<unknown>(DB_SCHEMA_FILTER_KEY, null));
@@ -278,7 +302,8 @@ const connectionTest = defineCommand({
       const draft = checkedAccess(DbConnectionSchema.parse({ ...newDbConnection(input.connection.kind), ...input.connection, id: input.connection.id ?? 'draft' }));
       // Reuse the stored password when editing an existing connection and the field was left untouched.
       const password = input.password ?? (input.connection.id ? await readPassword(w, ctx.host, input.connection.id) : '');
-      serverVersion = (await retryAfterLogin(ctx, () => withTemporaryDriver(draft, password, w, ctx.host, (d) => d.ping()))).serverVersion;
+      const userRan = await approveTunnel(ctx, draft, false);
+      serverVersion = (await retryAfterLogin(ctx, () => withTemporaryDriver(draft, password, w, ctx.host, (d) => d.ping(), userRan))).serverVersion;
     } else if (input.id) {
       serverVersion = (await withDriver(ctx, input.id, (d) => d.ping())).serverVersion;
     } else {
@@ -309,22 +334,24 @@ const connectionDatabases = defineCommand({
     const w = ws(ctx);
     let draft: DbConnection;
     let password: string;
+    let userRan = false;
     if (input.connection) {
       draft = checkedAccess(DbConnectionSchema.parse({ ...newDbConnection(input.connection.kind), ...input.connection, id: input.connection.id ?? 'draft' }));
       password = input.password ?? (input.connection.id ? await readPassword(w, ctx.host, input.connection.id) : '');
+      userRan = await approveTunnel(ctx, draft, false);
     } else if (input.id) {
       draft = await getConnection(w, input.id);
       password = await readPassword(w, ctx.host, input.id);
     } else {
       throw new QuiverError('INVALID_INPUT', 'Provide id or connection');
     }
-    if (draft.kind === 'mysql') return retryAfterLogin(ctx, () => withTemporaryDriver({ ...draft, database: '' }, password, w, ctx.host, (d) => d.databases()));
+    if (draft.kind === 'mysql') return retryAfterLogin(ctx, () => withTemporaryDriver({ ...draft, database: '' }, password, w, ctx.host, (d) => d.databases(), userRan));
     if (draft.kind !== 'postgres') throw new QuiverError('INVALID_INPUT', `A ${draft.kind} connection has no databases to pick from`);
     const names = [...new Set([draft.database.trim(), ...POSTGRES_MAINTENANCE_DATABASES].filter(Boolean))];
     let firstRefusal: unknown;
     for (const database of names) {
       try {
-        return await retryAfterLogin(ctx, () => withTemporaryDriver({ ...draft, database }, password, w, ctx.host, (d) => d.serverDatabases!()));
+        return await retryAfterLogin(ctx, () => withTemporaryDriver({ ...draft, database }, password, w, ctx.host, (d) => d.serverDatabases!(), userRan));
       } catch (err) {
         const code = err instanceof QuiverError ? (err.details as { code?: unknown } | undefined)?.code : undefined;
         if (typeof code !== 'string' || !DATABASE_UNAVAILABLE.has(code)) throw err;

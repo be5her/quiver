@@ -1,4 +1,7 @@
+import { promises as fs } from 'node:fs';
 import { createServer as createTcpServer } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import type { BrowserWindow } from 'electron';
 import type { Environment, WorkspaceInfo } from '@quiver/core';
 import type { Host } from '../host';
@@ -113,4 +116,57 @@ export function processAlive(pid: number | undefined): boolean {
 export async function until(predicate: () => boolean | Promise<boolean>, ms: number): Promise<boolean> {
   for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (await predicate()) return true;
   return Boolean(await predicate());
+}
+
+/**
+ * A project of its own in a fresh temporary folder, for what happens when a workspace opens: `plant` writes an item
+ * straight into `.quiver/<collection>/` as a cloned repository would ship it, `reopen` closes and opens the folder as
+ * the user does, and `asAgent` runs a command as an agent with mutations allowed. `dispose` closes and removes it.
+ */
+export async function scratchProject(t: SmokeContext, name: string) {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), `quiver-smoke-${name}-`));
+  let open: WorkspaceInfo | null = null;
+  const opened = new Set<string>([folder]);
+  const close = async () => {
+    if (open) await t.run('workspace.close', { id: open.id }, null);
+    open = null;
+  };
+  return {
+    folder,
+    async plant<T extends { id: string }>(collection: string, item: T): Promise<void> {
+      await fs.mkdir(path.join(folder, '.quiver', collection), { recursive: true });
+      await fs.writeFile(path.join(folder, '.quiver', collection, `${item.id}.json`), JSON.stringify(item, null, 2));
+    },
+    async reopen(): Promise<WorkspaceInfo> {
+      await close();
+      open = await t.run<WorkspaceInfo>('workspace.open', { path: folder }, null);
+      opened.add(open.path);
+      return open;
+    },
+    async asAgent(id: string, input: unknown): Promise<{ ok: boolean; error?: string }> {
+      const before = structuredClone(t.host.config.get().mcp);
+      await t.run('config.update', { patch: { mcp: { ...before, permissions: { mode: 'allow', rules: [] } } } }, null);
+      try {
+        const out = await t.host.invoke(id, input, { caller: 'mcp', workspaceId: open?.id ?? null });
+        return out.ok ? { ok: true } : { ok: false, error: out.error.message };
+      } finally {
+        await t.run('config.update', { patch: { mcp: before } }, null);
+      }
+    },
+    /** The keys (and hashes) this machine's auto-run approvals hold for items of this project, and whether `text` appears in the file. */
+    async approvals(text?: string): Promise<{ keys: string[]; entries: Record<string, string>; leaks: boolean }> {
+      const raw = await fs.readFile(path.join(t.host.api.dataDir ?? '', 'auto-run-approvals.json'), 'utf8').catch(() => '{}');
+      const approved = (JSON.parse(raw) as { approved?: Record<string, string> }).approved ?? {};
+      if (!open) return { keys: [], entries: {}, leaks: false };
+      const prefix = `${open.id}:`;
+      const entries = Object.fromEntries(Object.entries(approved).filter(([k]) => k.startsWith(prefix)));
+      return { keys: Object.keys(entries), entries, leaks: Boolean(text) && raw.includes(text!) };
+    },
+    async dispose(): Promise<void> {
+      await close().catch(() => {});
+      // Leave no temporary folder among the recent workspaces.
+      for (const where of opened) await t.run('workspace.forgetRecent', { path: where }, null).catch(() => {});
+      await fs.rm(folder, { recursive: true, force: true }).catch(() => {});
+    },
+  };
 }

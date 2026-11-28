@@ -18,6 +18,7 @@ import {
   parseMcpConfig,
   resolveDeep,
   transportLabel,
+  withStableDynamics,
   type CommandContext,
   type HostApi,
   type McpConfigEntry,
@@ -29,6 +30,7 @@ import {
 } from '@quiver/core';
 import { z } from 'zod';
 import { resolveVariableMap } from '../api/env';
+import { approveAutoRun, autoRunEnabled, forgetAutoRun, mayAutoRun } from '../auto-run';
 import { McpRuntime, type ResolvedMcpTarget } from './runtime';
 
 export const MCP_COLLECTION = 'mcp-servers';
@@ -56,7 +58,8 @@ async function getServer(w: WorkspaceApi, id: string): Promise<McpServer> {
 
 const INSECURE_REFUSAL = 'Turning off the TLS certificate check (insecure) is for the user to do in Quiver; agents cannot save a server with it set';
 
-async function saveServer(ctx: CommandContext, draft: McpServerDraft): Promise<McpServerSummary> {
+/** `byHand` is a save of the server's own form; an import never approves the server to connect by itself. */
+async function saveServer(ctx: CommandContext, draft: McpServerDraft, byHand = false): Promise<McpServerSummary> {
   const w = ws(ctx);
   const existing = draft.id ? await w.store.get<McpServer>(MCP_COLLECTION, draft.id) : undefined;
   const merged: McpServer = McpServerSchema.parse({
@@ -72,13 +75,19 @@ async function saveServer(ctx: CommandContext, draft: McpServerDraft): Promise<M
     throw new QuiverError('INVALID_INPUT', INSECURE_REFUSAL);
   }
   await w.store.put(MCP_COLLECTION, merged);
+  // Turning on "connect when the workspace opens" (or creating a server with it) by hand approves it as it is now.
+  if (byHand && merged.autoConnect && !existing?.autoConnect) await approveAutoRun(ctx, 'mcp-server', merged.id, () => autoRunSpec(w, ctx.host, merged));
   await runtime.apply(w, ctx.host, merged);
   return runtime.summary(w, merged);
 }
 
-/** Resolve `{{variables}}` then `${ENV}` references, fold the auth in, and check nothing is left unresolved. */
-async function resolveTarget(w: WorkspaceApi, host: HostApi, server: McpServer, environmentId?: string | null): Promise<ResolvedMcpTarget> {
-  const vars = await resolveVariableMap(w, host, environmentId);
+/**
+ * Resolve `{{variables}}` then `${ENV}` references, fold the auth in, and check nothing is left unresolved. `stable`
+ * keeps dynamic variables (`{{$uuid}}`) as they are, for the spec an auto-run approval is taken over.
+ */
+async function resolveTarget(w: WorkspaceApi, host: HostApi, server: McpServer, environmentId?: string | null, stable = false): Promise<ResolvedMcpTarget> {
+  const found = await resolveVariableMap(w, host, environmentId);
+  const vars = stable ? withStableDynamics(found) : found;
   const resolved = resolveDeep(server, vars);
   const env = process.env;
   const expand = (text: string) => expandEnvRefs(text, env);
@@ -103,6 +112,12 @@ async function resolveTarget(w: WorkspaceApi, host: HostApi, server: McpServer, 
   const withAuth = applyAuth(resolved.auth, headers, expand(resolved.url.trim()));
   if (!withAuth.url) throw new QuiverError('INVALID_INPUT', 'The server has no URL');
   return { transport: server.transport, url: withAuth.url, headers: withAuth.headers };
+}
+
+/** What connecting runs: the resolved command line, environment and folder, or the resolved address, headers and TLS check. */
+async function autoRunSpec(w: WorkspaceApi, host: HostApi, server: McpServer, environmentId?: string | null): Promise<unknown> {
+  const target = await resolveTarget(w, host, server, environmentId, true);
+  return target.transport === 'stdio' ? target : { ...target, insecure: server.insecure };
 }
 
 // ---------- project config files ----------
@@ -183,7 +198,7 @@ const serverSave = defineCommand({
     if (ctx.caller === 'mcp' && server.insecure) throw new QuiverError('INVALID_INPUT', INSECURE_REFUSAL);
   },
   input: z.object({ server: McpServerDraftSchema }),
-  handler: async ({ server }, ctx) => saveServer(ctx, server),
+  handler: async ({ server }, ctx) => saveServer(ctx, server, true),
 });
 
 const serverDelete = defineCommand({
@@ -196,6 +211,7 @@ const serverDelete = defineCommand({
   handler: async ({ id }, ctx) => {
     const w = ws(ctx);
     await runtime.remove(w, id);
+    await forgetAutoRun(ctx, 'mcp-server', id);
     return { deleted: await w.store.remove(MCP_COLLECTION, id) };
   },
 });
@@ -255,6 +271,8 @@ const connect = defineCommand({
     const w = ws(ctx);
     const server = await getServer(w, id);
     const target = await resolveTarget(w, ctx.host, server, environmentId);
+    // The user connecting it here approves it, as it is now, to connect by itself when the workspace opens.
+    await approveAutoRun(ctx, 'mcp-server', server.id, () => autoRunSpec(w, ctx.host, server, environmentId));
     return runtime.connect(w, ctx.host, server, target);
   },
 });
@@ -401,8 +419,10 @@ export const mcpModule = defineModule({
   collections: { [MCP_COLLECTION]: McpServerSchema },
   commands: [serverList, serverGet, serverSave, serverDelete, serverDiscover, serverImport, connect, disconnect, ping, toolList, toolCall, resourceList, resourceRead, promptList, promptGet, rawRequest, loggingLevel, logList, logClear],
   onWorkspaceOpen: async (workspace, host) => {
+    if (!autoRunEnabled(host)) return;
     for (const server of await listServers(workspace)) {
       if (!server.autoConnect) continue;
+      if (!(await mayAutoRun(workspace, host, 'mcp-server', server.id, `MCP server "${server.name}"`, () => autoRunSpec(workspace, host, server)))) continue;
       try {
         const target = await resolveTarget(workspace, host, server);
         await runtime.connect(workspace, host, server, target);

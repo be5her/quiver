@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { MockCapturedRequest, MockReplayResult, MockRoute, MockServerSummary, WorkspaceInfo } from '@quiver/core';
-import { definePart, until } from '../part';
+import { definePart, freePort, scratchProject, until } from '../part';
 
 export default definePart({
   name: 'mock',
@@ -159,6 +159,50 @@ export default definePart({
     const agentRoute = await fetch(`${base}/from-agent`);
     check('mcp can add a mock route that serves immediately', mcpMockRoute.result?.isError !== true && agentRoute.status === 200 && ((await agentRoute.json()) as { agent: boolean }).agent === true, mcpMockRoute.result?.content?.[0]?.text?.slice(0, 120));
     await fetch(`${base}/from-agent`, { method: 'DELETE' });
+
+    // Starting by itself: a server a cloned repository ships with autoStart listens only once the user started it here,
+    // as it is defined now; an agent never approves one.
+    {
+      const project = await scratchProject(t, 'mock-autorun');
+      try {
+        const planted = { id: 'planted-mock', name: 'planted mock', port: await freePort(), autoStart: true, fallback: { type: 'respond', status: 200, headers: [], body: 'planted' }, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+        await project.plant('mock-servers', planted);
+        const running = async (p: { id: string }, id: string) => (await run<MockServerSummary>('mock.server.get', { id }, p.id)).running;
+        let opened = await project.reopen();
+        const firstOpen = await running(opened, planted.id);
+        const started = await run<MockServerSummary>('mock.server.start', { id: planted.id }, opened.id);
+        opened = await project.reopen();
+        const afterStart = await running(opened, planted.id);
+        check(
+          'mock: a committed server with autoStart does not listen on open until the user starts it here, then does on the next open',
+          !firstOpen && started.running && afterStart && (await project.approvals()).keys.length === 1,
+          { firstOpen, started: started.running, afterStart },
+        );
+        await project.plant('mock-servers', { ...planted, fallback: { type: 'forward', url: `http://127.0.0.1:${echoPort}` } });
+        opened = await project.reopen();
+        check('mock: a pull that changes what it answers revokes it', !(await running(opened, planted.id)));
+        const agentStart = await project.asAgent('mock.server.start', { id: planted.id });
+        const agentSave = await project.asAgent('mock.server.save', { server: { name: 'agent auto', autoStart: true } });
+        const agentServer = (await run<MockServerSummary[]>('mock.server.list', {}, opened.id)).find((s) => s.name === 'agent auto');
+        opened = await project.reopen();
+        check(
+          'mock: an agent starting a server or saving one with autoStart never approves it',
+          agentStart.ok && agentSave.ok && !(await running(opened, planted.id)) && agentServer !== undefined && !(await running(opened, agentServer.id)) && (await project.approvals()).keys.length === 1,
+          { agentStart, agentSave },
+        );
+        const byHand = await run<MockServerSummary>('mock.server.save', { server: { name: 'by hand', autoStart: true } }, opened.id);
+        for (const id of [planted.id, agentServer?.id ?? '']) await run('mock.server.delete', { id }, opened.id);
+        opened = await project.reopen();
+        check(
+          'mock: a server the user creates with autoStart starts on open, and deleting one drops its approval',
+          (await running(opened, byHand.id)) && (await project.approvals()).keys.join() === `${opened.id}:mock-server:${byHand.id}`,
+          (await project.approvals()).keys,
+        );
+        await run('mock.server.delete', { id: byHand.id }, opened.id);
+      } finally {
+        await project.dispose();
+      }
+    }
 
     return {
       ui: async (u) => {

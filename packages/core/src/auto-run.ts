@@ -1,0 +1,93 @@
+import type { MockServer } from './models/mock';
+import type { WorkspaceInfo } from './types';
+import { listDynamicVariables } from './variables';
+
+/**
+ * Starting by itself: what a committed item may do when its workspace opens (connect an MCP server or a realtime
+ * connection, start a mock server) or on first use (a database tunnel command). Everything under `.quiver/` comes
+ * from whoever wrote the repository, so an item only runs by itself on a machine where the user ran it, as it is
+ * now: an approval holds the hash of the item's execution spec (what actually runs, its variables resolved), and
+ * any change to that spec, in the item or in the variables it resolves, needs the user to run it here once more.
+ */
+export type AutoRunKind = 'mcp-server' | 'mock-server' | 'realtime-connection' | 'db-tunnel';
+
+/** The approvals of this machine, kept by the host in its data folder (never in the project). */
+export interface AutoRunApi {
+  /** False in hosts where nothing starts when a workspace opens (the headless CLI). Approvals still apply to first use. */
+  readonly enabled: boolean;
+  /** Whether the user ran this item here with exactly this spec. A null spec (it could not be resolved) is never approved. */
+  isApproved(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string, spec: unknown): Promise<boolean>;
+  /** Record that the user ran this item here with this spec; replaces the item's earlier approval. A null spec records nothing. */
+  approve(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string, spec: unknown): Promise<void>;
+  /** Drop the item's approval, e.g. when it is deleted. */
+  forget(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string): Promise<void>;
+}
+
+/** The approvals file: one entry per item, the SHA-256 (hex) of its spec's canonical JSON. Never plaintext. */
+export interface AutoRunFile {
+  version: 1;
+  approved: Record<string, string>;
+}
+
+export function autoRunKey(workspaceId: string, kind: AutoRunKind, id: string): string {
+  // The workspace id and kind hold no colon, so the key reads back unambiguously whatever the item id is.
+  return `${workspaceId}:${kind}:${id}`;
+}
+
+/** What `autoRunKey` makes: a workspace id, a known kind and a non-empty item id. */
+const AUTO_RUN_KEY = /^[^:]+:(?:mcp-server|mock-server|realtime-connection|db-tunnel):.+$/s;
+
+/**
+ * The approvals a file holds; anything unreadable counts as none. Only keys `autoRunKey` could have made are kept,
+ * in a map with no prototype, so a key such as `__proto__` from the file is never an entry or a lookup's answer.
+ */
+export function parseAutoRunFile(raw: unknown): AutoRunFile {
+  const approved = Object.create(null) as Record<string, string>;
+  const given = (raw as { approved?: unknown } | null)?.approved;
+  if (given && typeof given === 'object' && !Array.isArray(given)) {
+    for (const [key, hash] of Object.entries(given as Record<string, unknown>)) {
+      if (AUTO_RUN_KEY.test(key) && typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)) approved[key] = hash;
+    }
+  }
+  return { version: 1, approved };
+}
+
+/** JSON with object keys sorted at every level and undefined members left out, so equal specs give equal text. */
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(sortKeys(value)) ?? 'null';
+}
+
+function sortKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((v) => (v === undefined ? null : sortKeys(v)));
+  if (value && typeof value === 'object') {
+    // No prototype: an own `__proto__` key (an environment variable of that name) is kept like any other.
+    const out = Object.create(null) as Record<string, unknown>;
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) out[key] = sortKeys(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * The variables to resolve an execution spec with: these, plus every built-in dynamic variable (`{{$uuid}}`,
+ * `{{$timestamp}}`…) standing for itself, so the spec keeps the placeholder instead of a value that changes on every run.
+ */
+export function withStableDynamics(vars: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of listDynamicVariables()) out[name] = `{{${name}}}`;
+  return { ...out, ...vars };
+}
+
+/** What a mock server runs: where it listens and everything it answers. Name, log size and descriptions are not part of it. */
+export function mockAutoRunSpec(server: MockServer): unknown {
+  return {
+    host: server.host,
+    port: server.port,
+    cors: server.cors,
+    fallback: server.fallback,
+    routes: server.routes.map((r) => ({ enabled: r.enabled, method: r.method, path: r.path, status: r.status, headers: r.headers, body: r.body, delayMs: r.delayMs })),
+  };
+}

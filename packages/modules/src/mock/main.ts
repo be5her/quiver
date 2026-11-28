@@ -8,6 +8,7 @@ import {
   defineCommand,
   defineModule,
   matchPath,
+  mockAutoRunSpec,
   newId,
   newMockServer,
   nowIso,
@@ -26,6 +27,7 @@ import {
 } from '@quiver/core';
 import { fetch as undiciFetch } from 'undici';
 import { z } from 'zod';
+import { approveAutoRun, autoRunEnabled, forgetAutoRun, mayAutoRun } from '../auto-run';
 import { MockRuntime, pickPort } from './server';
 
 export const MOCK_COLLECTION = 'mock-servers';
@@ -79,7 +81,8 @@ async function portsToAvoid(host: HostApi): Promise<Set<number>> {
   return avoid;
 }
 
-async function saveServer(ctx: CommandContext, draft: MockServerDraft): Promise<MockServerSummary> {
+/** `byHand` is a save of the server's own form, which may approve it to start by itself; a route edit never does. */
+async function saveServer(ctx: CommandContext, draft: MockServerDraft, byHand = false): Promise<MockServerSummary> {
   const w = ws(ctx);
   const existing = draft.id ? await w.store.get<MockServer>(MOCK_COLLECTION, draft.id) : undefined;
   const merged: MockServer = MockServerSchema.parse({
@@ -94,6 +97,8 @@ async function saveServer(ctx: CommandContext, draft: MockServerDraft): Promise<
   if (merged.port === 0) merged.port = await pickPort(await portsToAvoid(ctx.host));
   else if (taken.has(merged.port)) throw new QuiverError('INVALID_INPUT', `Port ${merged.port} is already used by another mock server in this workspace`);
   await w.store.put(MOCK_COLLECTION, merged);
+  // Turning on "start when the workspace opens" (or creating a server with it) by hand approves it as it is now.
+  if (byHand && merged.autoStart && !existing?.autoStart) await approveAutoRun(ctx, 'mock-server', merged.id, () => mockAutoRunSpec(merged));
   await rememberPorts(ctx.host, w, [merged]);
   await runtime.apply(w, ctx.host, merged);
   return runtime.summary(w, merged);
@@ -131,7 +136,7 @@ const serverSave = defineCommand({
     'Creates or updates a mock server (omit id to create). Port 0 picks a random free port that no other Quiver mock server on this machine uses. Routes match in order, first enabled match wins; `:name` captures a path segment and a trailing `*` the rest. Response bodies and headers may use {{params.x}}, {{query.x}}, {{headers.x}}, {{body.field}} and {{$uuid}}. A running server picks up changes immediately; a new port or host restarts it.',
   scope: 'workspace',
   input: z.object({ server: MockServerDraftSchema }),
-  handler: async ({ server }, ctx) => saveServer(ctx, server),
+  handler: async ({ server }, ctx) => saveServer(ctx, server, true),
 });
 
 const serverDelete = defineCommand({
@@ -145,6 +150,7 @@ const serverDelete = defineCommand({
     const w = ws(ctx);
     await runtime.remove(w, id);
     await forgetPort(ctx.host, w, id);
+    await forgetAutoRun(ctx, 'mock-server', id);
     return { deleted: await w.store.remove(MOCK_COLLECTION, id) };
   },
 });
@@ -155,7 +161,12 @@ const serverStart = defineCommand({
   description: 'Starts listening on the server port. Fails when the port is taken.',
   scope: 'workspace',
   input: z.object({ id: z.string() }),
-  handler: async ({ id }, ctx) => runtime.start(ws(ctx), ctx.host, await getServer(ws(ctx), id)),
+  handler: async ({ id }, ctx) => {
+    const server = await getServer(ws(ctx), id);
+    // The user starting it here approves it, as it is now, to start by itself when the workspace opens.
+    await approveAutoRun(ctx, 'mock-server', server.id, () => mockAutoRunSpec(server));
+    return runtime.start(ws(ctx), ctx.host, server);
+  },
 });
 
 const serverStop = defineCommand({
@@ -331,8 +342,10 @@ export const mockModule = defineModule({
   onWorkspaceOpen: async (workspace, host) => {
     const servers = await listServers(workspace);
     await rememberPorts(host, workspace, servers);
+    if (!autoRunEnabled(host)) return;
     for (const server of servers) {
       if (!server.autoStart) continue;
+      if (!(await mayAutoRun(workspace, host, 'mock-server', server.id, `mock server "${server.name}"`, () => mockAutoRunSpec(server)))) continue;
       try {
         await runtime.start(workspace, host, server);
       } catch (err) {
