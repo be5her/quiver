@@ -106,8 +106,8 @@
         />
         <h3 class="text-xs font-semibold mb-2">Server</h3>
         <p class="text-xs text-muted mb-3">
-          Every non-hidden command is exposed as an MCP tool over Streamable HTTP. Add <code class="font-mono">?workspace=&lt;folder&gt;</code> to the URL to bind a client to a
-          specific project, otherwise it follows the workspace you are viewing.
+          Every non-hidden command is exposed as an MCP tool over Streamable HTTP. Add <code class="font-mono">?workspace=&lt;folder&gt;</code> to the URL to bind a client to one
+          of the folders open in Quiver, otherwise it follows the workspace you are viewing. Agents cannot open folders: open a project here first.
         </p>
         <div class="flex items-center gap-4 flex-wrap">
           <label class="flex items-center gap-2 text-sm"><input qCheckbox [checked]="config.mcp.enabled" (change)="toggleMcp(config, $event)" />Enabled</label>

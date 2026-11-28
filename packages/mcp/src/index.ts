@@ -116,7 +116,7 @@ export function buildMcpServer(opts: McpServerOptions, workspace: WorkspaceApi |
     'workspace_current',
     {
       title: 'Current workspace',
-      description: 'Returns the workspace this MCP session is bound to. Pass ?workspace=<path> on the MCP URL to choose one.',
+      description: 'Returns the workspace this MCP session is bound to, and the ones open in Quiver. Pass ?workspace=<path or id> on the MCP URL to pick one of the open folders; agents cannot open folders.',
       inputSchema: z.object({}),
     },
     async () => {
@@ -207,6 +207,11 @@ function observeCalls(observer: McpCallObserver, messages: RpcMessage[], agent: 
   };
 }
 
+/** A JSON-RPC shaped error for a request refused before it reached the MCP server. */
+function rpcError(res: ServerResponse, status: number, code: number, message: string, data?: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', error: { code, message, ...(data === undefined ? {} : { data }) }, id: null }));
+}
+
 async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -230,10 +235,28 @@ export async function startMcpServer(opts: McpServerOptions): Promise<RunningMcp
       res.writeHead(405, { allow: 'POST' }).end('Quiver MCP runs in stateless mode: send POST requests only.');
       return;
     }
+    let body: unknown;
     try {
-      const workspace = await opts.resolveWorkspace(url.searchParams.get('workspace'));
-      const body = await readJsonBody(req);
-      const messages = rpcMessages(body);
+      body = await readJsonBody(req);
+    } catch {
+      rpcError(res, 400, -32700, 'Parse error: the body is not JSON');
+      return;
+    }
+    const messages = rpcMessages(body);
+    // Nothing about the request is acted on, not even which workspace it names, until it is JSON-RPC.
+    if (messages.length === 0 || messages.length !== (Array.isArray(body) ? body.length : 1) || messages.some((m) => (m as { jsonrpc?: unknown }).jsonrpc !== '2.0')) {
+      rpcError(res, 400, -32600, 'Invalid request: the body is not a JSON-RPC message or batch');
+      return;
+    }
+    let workspace: WorkspaceApi | undefined;
+    try {
+      workspace = await opts.resolveWorkspace(url.searchParams.get('workspace'));
+    } catch (err) {
+      const payload = toErrorPayload(err);
+      rpcError(res, payload.code === 'NOT_FOUND' ? 404 : 400, -32000, payload.message, payload);
+      return;
+    }
+    try {
       // No session is kept: the id only tells later requests which client this is, for whoever observes the calls.
       const { agent, sessionId } = identifyAgent(req.headers, messages);
       if (sessionId) res.setHeader(SESSION_HEADER, sessionId);

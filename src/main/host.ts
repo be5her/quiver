@@ -78,6 +78,11 @@ export interface BackgroundApi {
   setStartAtLogin(enabled: boolean): Promise<void>;
 }
 
+/** Whether two resolved paths name the same folder: case-insensitively on Windows only. */
+function samePath(a: string, b: string): boolean {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 const ruleSchema = z.object({
   match: z.string().trim().refine(isValidRuleMatch, `Not a rule match: use ${RULE_MATCH_GRAMMAR}`),
   action: z.enum(['allow', 'ask', 'deny']),
@@ -237,16 +242,36 @@ export class Host {
     if (this.activeWorkspaceId === id) this.activeWorkspaceId = this.workspaces.list()[0]?.id ?? null;
   }
 
-  /** Used by the MCP layer: `hint` is a path or id from the URL, otherwise the UI's active workspace. */
-  async resolveWorkspace(hint: string | null): Promise<WorkspaceApi | undefined> {
-    if (hint) {
-      const byId = this.workspaces.get(hint);
+  /**
+   * `hint` is a path or id (the MCP URL's `?workspace=`, the CLI's `--workspace`), otherwise the UI's active workspace.
+   * Only the trusted CLI may open a folder that is not open yet; for agents (`trusted: false`) a hint must name a
+   * workspace that is open in Quiver, else the call fails, so an agent can never re-root itself onto another folder.
+   */
+  async resolveWorkspace(hint: string | null, { trusted }: { trusted: boolean }): Promise<WorkspaceApi | undefined> {
+    if (trusted ? hint : hint !== null) {
+      // An empty hint would resolve to Quiver's own working directory.
+      if (!trusted && !hint!.trim()) throw new QuiverError('NOT_FOUND', 'An empty ?workspace= names no folder. Leave it out, or give a folder that is open in Quiver.', { workspace: hint });
+      const byId = this.workspaces.get(hint!);
       if (byId) return byId;
-      const byPath = this.workspaces.get(workspaceIdFor(hint));
+      const byPath = this.workspaces.get(workspaceIdFor(hint!));
       if (byPath) return byPath;
-      return this.openWorkspace(hint, false);
+      if (trusted) return this.openWorkspace(hint!, false);
+      const byRealPath = await this.openSessionAtRealPath(hint!);
+      if (byRealPath) return byRealPath;
+      throw new QuiverError('NOT_FOUND', `${hint} is not open in Quiver. Open the folder in Quiver first; agents cannot open folders.`, { workspace: hint });
     }
     return (this.activeWorkspaceId && this.workspaces.get(this.activeWorkspaceId)) || this.workspaces.get(this.workspaces.list()[0]?.id ?? '');
+  }
+
+  /** The open workspace whose folder is `folder` on disk (a symlink, junction or short-name spelling of it); never opens one. */
+  private async openSessionAtRealPath(folder: string): Promise<WorkspaceSession | undefined> {
+    const real = await fs.realpath(folder).catch(() => null);
+    if (!real) return undefined;
+    for (const info of this.workspaces.list()) {
+      const openReal = await fs.realpath(info.path).catch(() => null);
+      if (openReal && samePath(openReal, real)) return this.workspaces.get(info.id);
+    }
+    return undefined;
   }
 
   // ---------- MCP ----------
@@ -262,7 +287,7 @@ export class Host {
         host: this.api,
         port,
         version: this.opts.version,
-        resolveWorkspace: (hint) => this.resolveWorkspace(hint),
+        resolveWorkspace: (hint) => this.resolveWorkspace(hint, { trusted: false }),
         onCall: (entry) => this.recordActivity(entry),
         calls: this.recorder,
         cli: this.cli.endpoint(this),
@@ -444,8 +469,9 @@ export class Host {
       defineCommand({
         id: 'workspace.open',
         title: 'Open workspace folder',
-        description: 'Opens a project folder as a workspace. Without a path the UI shows a folder picker.',
+        description: 'Opens a project folder as a workspace. Without a path the UI shows a folder picker. An agent can only reopen a folder from the recent list or one already open.',
         scope: 'global',
+        mutating: true,
         input: z.object({ path: z.string().optional() }),
         handler: async ({ path: folder }, ctx) => {
           let target = folder;
@@ -453,6 +479,14 @@ export class Host {
             if (ctx.caller !== 'ui' || !this.opts.pickFolder) throw new QuiverError('INVALID_INPUT', 'A folder path is required');
             target = await this.opts.pickFolder();
             if (!target) return null;
+          }
+          if (ctx.caller === 'mcp') {
+            // An agent never opens a folder the user has not: that would move every file confinement onto it.
+            const wanted = path.resolve(target);
+            const known = [...this.workspaces.list().map((w) => w.path), ...this.config.get().recentWorkspaces.map((r) => r.path)];
+            const stored = known.find((p) => samePath(path.resolve(p), wanted));
+            if (!stored) throw new QuiverError('INVALID_INPUT', `${target} is not open in Quiver or in its recent folders. Open the folder in Quiver first; agents cannot open folders.`);
+            return (await this.openWorkspace(stored, false)).info();
           }
           const session = await this.openWorkspace(target);
           return session.info();
@@ -478,6 +512,7 @@ export class Host {
         title: 'Close workspace',
         description: 'Closes an open workspace.',
         scope: 'global',
+        mutating: true,
         input: z.object({ id: z.string() }),
         handler: async ({ id }) => {
           await this.closeWorkspace(id);

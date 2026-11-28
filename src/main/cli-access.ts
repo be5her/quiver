@@ -74,7 +74,7 @@ export async function runCliRequest(host: Host, request: CliRequest, signal?: Ab
   let workspaceId: string | null = null;
   if (entry.command.scope === 'workspace') {
     try {
-      const workspace = await host.resolveWorkspace(request.workspace ?? null);
+      const workspace = await host.resolveWorkspace(request.workspace ?? null, { trusted: true });
       if (!workspace) return { ok: false, error: { code: 'NO_WORKSPACE', message: `Command "${request.command}" needs a workspace: pass --workspace <folder> or run it inside the project` } };
       workspaceId = workspace.id;
     } catch (err) {

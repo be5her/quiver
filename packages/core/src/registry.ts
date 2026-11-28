@@ -90,6 +90,11 @@ export class CommandRegistry {
     const entry = this.commands.get(id);
     if (!entry) throw new QuiverError('UNKNOWN_COMMAND', `Unknown command "${id}"`);
     const { command } = entry;
+    // Hidden commands are the window's own (pickers, settings, approvals): never a tool, also when an agent names one.
+    if (ctx.caller === 'mcp' && command.hidden) {
+      trace.decision = 'refused';
+      throw new QuiverError('INVALID_INPUT', `Command "${id}" is only available in the Quiver window, not to agents`, { reason: 'hidden' });
+    }
 
     if (command.scope === 'workspace' && !ctx.workspace) {
       throw new QuiverError('NO_WORKSPACE', `Command "${id}" needs an open workspace`);

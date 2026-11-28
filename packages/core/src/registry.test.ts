@@ -99,6 +99,18 @@ describe('CommandRegistry', () => {
     });
   });
 
+  it('refuses hidden commands to MCP callers, whatever the permissions say', async () => {
+    const hiddenRegistry = new CommandRegistry();
+    const internal = defineCommand({ id: 'test.internal', title: 'Internal', description: 'for the window', scope: 'global', hidden: true, input: z.object({}), handler: async () => 'ran' });
+    hiddenRegistry.registerModule({ id: 'test', commands: [internal] });
+    const allowAll = fakeHost({ permissions: { mode: 'allow', rules: [{ match: 'test.internal', action: 'allow' }] } });
+    const trace: ExecuteTrace = {};
+    await expect(hiddenRegistry.execute('test.internal', {}, { caller: 'mcp', host: allowAll }, trace)).rejects.toMatchObject({ code: 'INVALID_INPUT', details: { reason: 'hidden' } });
+    expect(trace.decision).toBe('refused');
+    await expect(hiddenRegistry.execute('test.internal', {}, { caller: 'ui', host: fakeHost() })).resolves.toBe('ran');
+    await expect(hiddenRegistry.execute('test.internal', {}, { caller: 'cli', host: fakeHost() })).resolves.toBe('ran');
+  });
+
   it('blocks mutating commands for MCP callers unless allowed', async () => {
     const ws = workspaceWithRules([]);
     await expect(registry.execute('test.destroy', {}, { caller: 'mcp', host: fakeHost(), workspace: ws })).rejects.toBeInstanceOf(

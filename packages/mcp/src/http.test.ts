@@ -111,6 +111,41 @@ describe('MCP server over HTTP', () => {
     expect(finished[0]).toMatchObject({ ok: true, result: { sum: 2 } });
   });
 
+  it('answers a workspace it cannot resolve, and a body that is not JSON-RPC, with a JSON-RPC error before resolving', async () => {
+    const hints: (string | null)[] = [];
+    const port = await freePort();
+    running = await startMcpServer({
+      registry: new CommandRegistry(),
+      host: fakeHost(),
+      port,
+      version: 'test',
+      resolveWorkspace: async (hint) => {
+        hints.push(hint);
+        throw new QuiverError('NOT_FOUND', `${hint} is not open in Quiver. Open the folder in Quiver first; agents cannot open folders.`);
+      },
+    });
+    const post = (body: string, query = '?workspace=/nowhere') =>
+      fetch(`${running!.url}${query}`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body });
+
+    const missing = await post(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }));
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: '/nowhere is not open in Quiver. Open the folder in Quiver first; agents cannot open folders.', data: { code: 'NOT_FOUND', message: expect.any(String) } },
+      id: null,
+    });
+    expect(hints).toEqual(['/nowhere']);
+
+    const notJson = await post('not json');
+    expect(notJson.status).toBe(400);
+    expect(((await notJson.json()) as { error: { code: number } }).error.code).toBe(-32700);
+    const notRpc = await post(JSON.stringify({ hello: 'world' }));
+    expect(notRpc.status).toBe(400);
+    expect(((await notRpc.json()) as { error: { code: number } }).error.code).toBe(-32600);
+    // Neither got as far as the workspace.
+    expect(hints).toEqual(['/nowhere']);
+  });
+
   it('observes nothing but tool calls', async () => {
     const { url, begun } = await start();
     const client = new Client({ name: 'test-agent', version: '1' });
