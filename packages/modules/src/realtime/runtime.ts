@@ -15,6 +15,7 @@ import {
 } from '@quiver/core';
 import { WebSocket as UndiciWebSocket, fetch as undiciFetch } from 'undici';
 import { dispatcherFor, resolveNetwork, type NetworkContext } from '../api/network';
+import { fetchSameOrigin } from '../same-origin-fetch';
 
 /** Bytes of a message kept in the log; the rest is dropped but counted. */
 const DATA_LIMIT = 256 * 1024;
@@ -421,15 +422,22 @@ export class RealtimeRuntime {
       void (async () => {
         let res: Awaited<ReturnType<typeof undiciFetch>>;
         try {
-          res = await undiciFetch(toHttpUrl(target.url), {
-            method: def.method,
-            headers,
-            body: def.method === 'POST' ? target.body : undefined,
-            signal: controller.signal,
-            dispatcher: dispatcherFor(toHttpUrl(target.url), def.insecure, s.network),
-          });
+          // The connection's headers (its auth among them) go to its own origin only: a redirect elsewhere is refused.
+          res = await fetchSameOrigin(
+            undiciFetch,
+            toHttpUrl(target.url),
+            {
+              method: def.method,
+              headers,
+              body: def.method === 'POST' ? target.body : undefined,
+              signal: controller.signal,
+              dispatcher: dispatcherFor(toHttpUrl(target.url), def.insecure, s.network),
+            },
+            'The event stream',
+          );
         } catch (err) {
           if (controller.signal.aborted) return settle();
+          if (err instanceof QuiverError) return fail(err.message, false);
           return fail(errorMessage(err, `Could not connect to ${target.url}`), true);
         }
         if (gen !== s.generation) return settle();

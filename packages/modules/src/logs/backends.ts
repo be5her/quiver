@@ -18,6 +18,7 @@ import {
 } from '@quiver/core';
 import { fetch as undiciFetch } from 'undici';
 import { grafanaSessions as sessions } from '../grafana/sessions';
+import { fetchSameOrigin } from '../same-origin-fetch';
 
 export interface LogsRange {
   fromMs: number;
@@ -158,7 +159,7 @@ export class VictoriaLogsBackend implements LogsBackend {
   /** From `/metrics`, when the server serves it to these credentials within a few seconds; otherwise none. */
   private async version(): Promise<string | undefined> {
     try {
-      const res = await undiciFetch(`${this.base}/metrics`, { headers: this.headers(), signal: AbortSignal.timeout(3000) });
+      const res = await fetchSameOrigin(undiciFetch, `${this.base}/metrics`, { headers: this.headers(), signal: AbortSignal.timeout(3000) }, `VictoriaLogs at ${this.where()}`);
       if (!res.ok) return undefined;
       return VERSION_RE.exec(await res.text())?.[1];
     } catch {
@@ -182,13 +183,20 @@ export class VictoriaLogsBackend implements LogsBackend {
   private async select(path: string, args: Record<string, string>): Promise<string> {
     let res: Awaited<ReturnType<typeof undiciFetch>>;
     try {
-      res = await undiciFetch(`${this.base}${path}`, {
-        method: 'POST',
-        headers: { ...this.headers(), 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-        body: new URLSearchParams(args).toString(),
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
+      // The credentials go to this server only: a redirect is followed within its origin, never to another.
+      res = await fetchSameOrigin(
+        undiciFetch,
+        `${this.base}${path}`,
+        {
+          method: 'POST',
+          headers: { ...this.headers(), 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+          body: new URLSearchParams(args).toString(),
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+        },
+        `VictoriaLogs at ${this.where()}`,
+      );
     } catch (err) {
+      if (err instanceof QuiverError) throw err;
       const cause = (err as { cause?: { code?: string; message?: string } }).cause;
       const why = cause?.code ?? cause?.message ?? (err as Error).message;
       throw new QuiverError('LOGS_UNREACHABLE', `VictoriaLogs at ${this.where()} did not answer: ${this.scrub(why)}`, { url: this.base });

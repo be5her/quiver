@@ -1,5 +1,7 @@
 import { sign } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { maskArguments, type LogsConnectionSummary, type LogsConnectionTest, type LogsDatasource, type LogsFieldCount, type LogsHistoryEntry, type LogsHits, type LogsQueryResult, type LogsSession } from '@quiver/core';
 import { FAKE_VICTORIALOGS_VERSION, startFakeVictoriaLogs, type FakeVictoriaLogs } from '../fake-victorialogs';
@@ -307,6 +309,27 @@ async function directChecks(t: SmokeContext, vl: FakeVictoriaLogs): Promise<{ ui
     { refused, refusedQuery, session: listedRefused?.session },
   );
   await run('logs.connection.save', { connection: { id: saved.id }, secret: TOKEN }, ws.id);
+
+  // The token goes to the connection's own origin only: a server that redirects elsewhere is not followed.
+  {
+    const hits: string[] = [];
+    const trap = createServer((req, res) => {
+      hits.push(`${req.headers.host}${req.url}`);
+      req.resume();
+      res.writeHead(307, { location: `http://localhost:${(trap.address() as AddressInfo).port}/select/logsql/field_names` }).end();
+    });
+    await new Promise<void>((resolve) => trap.listen(0, '127.0.0.1', resolve));
+    const port = (trap.address() as AddressInfo).port;
+    const moved = await run<LogsConnectionSummary>('logs.connection.save', { connection: { name: 'VL-Moved', kind: 'victorialogs', url: `http://127.0.0.1:${port}`, auth: 'bearer' }, secret: TOKEN }, ws.id);
+    const movedTest = await run<LogsConnectionTest>('logs.connection.test', { id: moved.id }, ws.id);
+    check(
+      'logs: a VictoriaLogs server answering 307 to another origin is not followed, and the error names it',
+      movedTest.ok === false && (movedTest.error ?? '').includes(`http://localhost:${port}`) && hits.length === 1,
+      { movedTest, hits },
+    );
+    await run('logs.connection.delete', { id: moved.id }, ws.id);
+    await new Promise<void>((resolve) => trap.close(() => resolve()));
+  }
 
   const api = await run<LogsQueryResult>('logs.query', { id: saved.id, filters: [{ field: 'app', value: 'api' }], from: 'now-15m', limit: 100 }, ws.id);
   const apiSent = sent().at(-1);

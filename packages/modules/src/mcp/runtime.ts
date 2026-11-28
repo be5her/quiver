@@ -36,6 +36,7 @@ import {
   withoutCliToken,
 } from '@quiver/core';
 import { Agent, fetch as undiciFetch, type Dispatcher } from 'undici';
+import { fetchSameOrigin } from '../same-origin-fetch';
 
 /** Bytes of a message kept in the log; the rest is dropped but counted. */
 const DATA_LIMIT = 256 * 1024;
@@ -518,7 +519,9 @@ export class McpRuntime {
     }
     const url = new URL(target.url);
     const headers = Object.fromEntries(withoutCliToken(target.headers));
-    const fetchImpl = s.definition.insecure ? insecureFetch : undefined;
+    // The headers carry the server's credentials, so a redirect is only followed within the server's own origin.
+    const plain = s.definition.insecure ? insecureFetch : (fetch as (url: string | URL, init?: RequestInit) => Promise<Response>);
+    const fetchImpl = ((input: string | URL, init?: RequestInit) => fetchSameOrigin((u: string, i: RequestInit) => plain(u, i), String(input), init ?? {}, 'The MCP server')) as typeof fetch;
     if (target.transport === 'sse') return new SSEClientTransport(url, { requestInit: { headers }, fetch: fetchImpl });
     return new StreamableHTTPClientTransport(url, { requestInit: { headers }, fetch: fetchImpl });
   }

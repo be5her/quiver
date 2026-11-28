@@ -1,4 +1,4 @@
-import { DYNAMIC_VARIABLE_HELP, QuiverError, buildVariableMap, defineVariableIn, newId, secretEnvName, setVariableValue, variableSaveTouchesSecrets, type Environment, type HostApi, type Variable, type WorkspaceApi } from '@quiver/core';
+import { DYNAMIC_VARIABLE_HELP, QuiverError, buildVariableMap, defineVariableIn, newId, secretEnvName, secretNamesIn, setVariableValue, variableSaveTouchesSecrets, type Environment, type HostApi, type Variable, type WorkspaceApi } from '@quiver/core';
 
 export const COLLECTIONS = {
   requests: 'requests',
@@ -155,6 +155,18 @@ export async function secretVariableValues(ws: WorkspaceApi, host: HostApi, envi
   const envId = environmentId === undefined ? await getActiveEnvironmentId(ws) : environmentId;
   const env = envId ? await getEnvironment(ws, host, envId, false) : undefined;
   return [...host.config.get().globalVariables, ...(env?.variables ?? [])].filter((v) => v.enabled && v.secret && v.value).map((v) => v.value);
+}
+
+/**
+ * The names `{{name}}` resolves to a secret for, with this environment (the active one when undefined, none with
+ * null): those whose winning enabled row, global variables then the environment as resolveVariableMap layers them,
+ * is secret and not empty. A secret the environment shadows with a plain row is not one.
+ */
+export async function secretVariableNames(ws: WorkspaceApi, host: HostApi, environmentId?: string | null): Promise<Set<string>> {
+  const envId = environmentId === undefined ? await getActiveEnvironmentId(ws) : environmentId;
+  // Masked: a stored secret reads as the mask, not empty, and nothing is decrypted to learn that.
+  const env = envId ? await getEnvironment(ws, host, envId, true) : undefined;
+  return secretNamesIn([host.config.get().globalVariables, env?.variables ?? []]);
 }
 
 export const ACTIVE_ENVIRONMENT_STATE_KEY = ACTIVE_ENV_KEY;

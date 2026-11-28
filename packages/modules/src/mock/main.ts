@@ -280,8 +280,10 @@ const requestReplay = defineCommand({
   id: 'mock.request.replay',
   title: 'Replay captured request',
   description:
-    'Sends a captured request again to another server: same method, headers (minus hop-by-hop ones) and body. Give a base URL to keep the captured path and query, or a full URL to override it.',
+    'Sends a captured request again to another server: same method, headers (minus hop-by-hop ones) and body. Give a base URL to keep the captured path and query, or a full URL to override it. Needs mutations enabled for agents, since the captured headers (Authorization, Cookie) go wherever the URL says.',
   scope: 'workspace',
+  // The captured request carries whatever credentials its sender put on it, and goes to any URL the caller names.
+  mutating: true,
   input: ServerIdInput.extend({
     requestId: z.string(),
     url: z.string().min(1).describe('Base URL such as http://localhost:3000, or a full URL'),

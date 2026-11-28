@@ -16,6 +16,7 @@ import {
   newMcpServer,
   nowIso,
   parseMcpConfig,
+  refuseInsecureForAgent,
   resolveDeep,
   transportLabel,
   withStableDynamics,
@@ -56,8 +57,6 @@ async function getServer(w: WorkspaceApi, id: string): Promise<McpServer> {
   return McpServerSchema.parse(item);
 }
 
-const INSECURE_REFUSAL = 'Turning off the TLS certificate check (insecure) is for the user to do in Quiver; agents cannot save a server with it set';
-
 /** `byHand` is a save of the server's own form; an import never approves the server to connect by itself. */
 async function saveServer(ctx: CommandContext, draft: McpServerDraft, byHand = false): Promise<McpServerSummary> {
   const w = ws(ctx);
@@ -71,9 +70,7 @@ async function saveServer(ctx: CommandContext, draft: McpServerDraft, byHand = f
   });
   if (!merged.name.trim()) merged.name = 'Server';
   // An agent must never turn the TLS check off, even with mutations allowed: that is the user's call, made in Quiver.
-  if (ctx.caller === 'mcp' && merged.insecure) {
-    throw new QuiverError('INVALID_INPUT', INSECURE_REFUSAL);
-  }
+  refuseInsecureForAgent(ctx.caller, merged.insecure);
   await w.store.put(MCP_COLLECTION, merged);
   // Turning on "connect when the workspace opens" (or creating a server with it) by hand approves it as it is now.
   if (byHand && merged.autoConnect && !existing?.autoConnect) await approveAutoRun(ctx, 'mcp-server', merged.id, () => autoRunSpec(w, ctx.host, merged));
@@ -194,9 +191,7 @@ const serverSave = defineCommand({
   scope: 'workspace',
   mutating: true,
   // Refused before the user is asked: an approval (or an Always allow) for a call that can never run would mislead.
-  beforeApproval: async ({ server }, ctx) => {
-    if (ctx.caller === 'mcp' && server.insecure) throw new QuiverError('INVALID_INPUT', INSECURE_REFUSAL);
-  },
+  beforeApproval: async ({ server }, ctx) => refuseInsecureForAgent(ctx.caller, server.insecure),
   input: z.object({ server: McpServerDraftSchema }),
   handler: async ({ server }, ctx) => saveServer(ctx, server, true),
 });
@@ -266,10 +261,13 @@ const connect = defineCommand({
     'Starts (stdio) or opens (http, sse) an MCP server with variables resolved from the active (or given) environment, runs the initialize handshake and lists its tools, resources and prompts. Returns the server with its status; a failure is reported in `error`.',
   scope: 'workspace',
   mutating: true,
+  // A saved server with the TLS check off comes from the repository: an agent never connects it (refused before the user is asked, and again here).
+  beforeApproval: async ({ id }, ctx) => refuseInsecureForAgent(ctx.caller, (await ws(ctx).store.get<McpServer>(MCP_COLLECTION, id))?.insecure),
   input: ServerIdInput.extend({ environmentId: z.string().nullable().optional() }),
   handler: async ({ id, environmentId }, ctx) => {
     const w = ws(ctx);
     const server = await getServer(w, id);
+    refuseInsecureForAgent(ctx.caller, server.insecure);
     const target = await resolveTarget(w, ctx.host, server, environmentId);
     // The user connecting it here approves it, as it is now, to connect by itself when the workspace opens.
     await approveAutoRun(ctx, 'mcp-server', server.id, () => autoRunSpec(w, ctx.host, server, environmentId));

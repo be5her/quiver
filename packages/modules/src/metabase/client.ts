@@ -21,6 +21,7 @@ import {
   type MetabaseUser,
   type WorkspaceApi,
 } from '@quiver/core';
+import { fetchSameOrigin } from '../same-origin-fetch';
 import { readApiKey } from './secrets';
 import { hostOf, metabaseSessions as sessions, metabaseUser, requireBase } from './sessions';
 
@@ -75,9 +76,11 @@ async function nodeFetch(url: string, init: { method: string; headers: Record<st
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), init.timeoutMs);
   try {
-    const res = await fetch(url, { method: init.method, headers: init.headers, body: init.body, signal: controller.signal });
+    // The API key (x-api-key, which fetch keeps on a cross-origin redirect) or the session cookie go to this Metabase only.
+    const res = await fetchSameOrigin(fetch, url, { method: init.method, headers: init.headers, body: init.body, signal: controller.signal }, `Metabase at ${new URL(url).host}`);
     return { status: res.status, contentType: res.headers.get('content-type') ?? '', bytes: Buffer.from(await res.arrayBuffer()) };
   } catch (err) {
+    if (err instanceof QuiverError) throw err;
     const host = new URL(url).host;
     if (controller.signal.aborted) throw new QuiverError('REQUEST_FAILED', `Metabase at ${host} did not answer within ${Math.round(init.timeoutMs / 1000)} s`);
     throw new QuiverError('REQUEST_FAILED', `Metabase at ${host} did not answer: ${(err as Error).message}`);

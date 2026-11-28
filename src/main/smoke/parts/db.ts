@@ -562,6 +562,26 @@ export default definePart({
       await run('db.connection.save', { connection: base }, ws.id);
     }
 
+    // {{variables}} in a connection resolve from .env and the API environment's secrets: an agent's new draft that dials with them needs mutations.
+    {
+      const tool = async (name: string, args: unknown) => {
+        const out = await rpc('tools/call', { name, arguments: args });
+        return out.result?.isError === true && (out.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED');
+      };
+      const draft = { kind: 'redis', name: 'agent vars', host: '127.0.0.1', port: fakeRedis.port, database: '{{token}}' };
+      const agentTest = await tool('db_connection_test', { connection: draft });
+      const agentDatabases = await tool('db_connection_databases', { connection: { ...draft, kind: 'postgres' } });
+      const agentSave = await tool('db_connection_save', { connection: draft });
+      const agentPlain = await tool('db_connection_test', { connection: { ...draft, database: '' } });
+      const uiTest = await host.invoke('db.connection.test', { connection: draft }, { caller: 'ui', workspaceId: ws.id });
+      const saved = (await run<DbConnectionSummary[]>('db.connection.list', {}, ws.id)).filter((c) => c.name === 'agent vars');
+      check(
+        'db: an agent testing, listing the databases of or saving a draft with {{variables}} is MUTATION_BLOCKED; without them, or from the UI, it works',
+        agentTest && agentDatabases && agentSave && !agentPlain && uiTest.ok && saved.length === 0,
+        { agentTest, agentDatabases, agentSave, agentPlain, ui: uiTest.ok || uiTest.error.message },
+      );
+    }
+
     // A tunnel command comes from the project: it runs only once the user saved or tested the connection here, with the
     // command as it resolves now (a pull that only edits .env changes it), whoever asks for the connection.
     {

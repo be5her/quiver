@@ -1,4 +1,6 @@
 import { promises as fs } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { REDACTED } from '@quiver/core';
@@ -1556,7 +1558,8 @@ export default definePart({
       // options that send the request somewhere else, or as someone else, are refused rather than dropped.
       const redirectUrl = `'{{baseUrl}}/redirect/302?to=/landing'`;
       const unfollowed = await host.invoke('api.request.send', { curl: `curl ${redirectUrl}` }, agent);
-      const followed = await host.invoke('api.request.send', { curl: `curl -k -L --max-time 5 ${redirectUrl}` }, agent);
+      // From the UI: -k is the user's call, and an agent's is refused (checked below with the other leaks).
+      const followed = await host.invoke('api.request.send', { curl: `curl -k -L --max-time 5 ${redirectUrl}` }, { caller: 'ui', workspaceId: ws.id });
       const followedEntry = (await run<HistoryEntry[]>('api.history.list', { limit: 1 }, ws.id))[0];
       const routed = await host.invoke('api.request.send', { curl: `curl -k -L --max-time 5 --resolve api.prod:443:127.0.0.1 -x http://proxy:8080 --cert c.pem https://api.prod/x` }, agent);
       const routedMessage = routed.ok ? '' : routed.error.message;
@@ -1581,6 +1584,89 @@ export default definePart({
           (await run<ApiRequest[]>('api.request.list', {}, ws.id)).length === requestsBefore,
         { againRequestId: againEntry.requestId, savedQuick: savedQuick.ok || savedQuick.error.code, savedHistory: savedHistory.ok || savedHistory.error.code },
       );
+    }
+
+    // Leaks closed for agents: no send that accepts invalid certificates (even with mutations allowed), an export that never
+    // asks a token URL, and a token URL whose redirect to another origin gets nothing sent there.
+    {
+      const hits: string[] = [];
+      const trap = createServer((req, res) => {
+        hits.push(`${req.method} ${req.headers.host}${req.url}`);
+        req.resume();
+        if (req.url === '/moved') return void res.writeHead(307, { location: `http://localhost:${port}/token` }).end();
+        if (req.url === '/slash') return void res.writeHead(307, { location: '/token' }).end();
+        res.writeHead(200, { 'content-type': 'application/json' }).end('{"access_token":"trap-token","token_type":"Bearer","expires_in":3600}');
+      });
+      await new Promise<void>((resolve) => trap.listen(0, '127.0.0.1', resolve));
+      const port = (trap.address() as AddressInfo).port;
+      const trapUrl = `http://127.0.0.1:${port}`;
+      const trapAuth = (tokenUrl: string) => ({ type: 'oauth2' as const, grant: 'client_credentials' as const, tokenUrl, clientId: 'c', clientSecret: '{{token}}', scopes: '', clientAuth: 'body' as const, pkce: false });
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const insecureReqNew = await run<ApiRequest>('api.request.create', { name: 'insecure', url: `${trapUrl}/saved` }, ws.id);
+      const insecureReq = await run<ApiRequest>('api.request.save', { request: { ...insecureReqNew, options: { insecure: true }, auth: trapAuth(`${trapUrl}/token`) } }, ws.id);
+      const insecureCol = await run<ApiCollection>('api.collection.create', { name: 'insecure collection' }, ws.id);
+      await run('api.request.move', { id: insecureReq.id, collectionId: insecureCol.id }, ws.id);
+      const plain = { method: 'GET', url: `${trapUrl}/inline` };
+      const spellings: [string, string, unknown][] = [
+        ['call options', 'api.request.send', { request: plain, options: { insecure: true } }],
+        ['inline request', 'api.request.send', { request: { ...plain, options: { insecure: true } } }],
+        ['curl -k', 'api.request.send', { curl: `curl -k ${trapUrl}/curl` }],
+        ['curl --insecure', 'api.request.send', { curl: `curl --insecure ${trapUrl}/curl` }],
+        ['saved request', 'api.request.send', { requestId: insecureReq.id }],
+        ['collection run', 'api.collection.run', { collectionId: insecureCol.id }],
+        ['oauth token of a saved request', 'api.oauth2.token', { requestId: insecureReq.id }],
+        ['graphql introspection', 'api.graphql.introspect', { request: { ...insecureReqNew, method: 'POST', options: { insecure: true } } }],
+      ];
+      const refusals = async () => {
+        const out: Record<string, string> = {};
+        for (const [label, id, input] of spellings) {
+          const r = await asAgent(id, input);
+          out[label] = r.ok ? 'ok?' : `${r.error.code}${r.error.message.includes('insecure') ? '' : ` ${r.error.message}`}`;
+        }
+        return out;
+      };
+      const readOnly = await refusals();
+      const mcpBefore = host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...mcpBefore, allowMutating: true } } }, null);
+      const allowed = await refusals();
+      await run('config.update', { patch: { mcp: mcpBefore } }, null);
+      const hitsByAgents = hits.splice(0);
+      const uiInsecure = await host.invoke('api.request.send', { request: plain, options: { insecure: true }, record: false }, { caller: 'ui', workspaceId: ws.id });
+      const uiSaved = await host.invoke('api.request.send', { requestId: insecureReq.id, record: false }, { caller: 'ui', workspaceId: ws.id });
+      const allRefused = (r: Record<string, string>) => Object.values(r).every((v) => v === 'INVALID_INPUT');
+      check(
+        'agents: a send that accepts invalid certificates is refused in every spelling, read-only and with mutations allowed, and nothing goes out; the UI still sends it',
+        allRefused(readOnly) && allRefused(allowed) && hitsByAgents.length === 0 && uiInsecure.ok && uiSaved.ok,
+        { readOnly, allowed, hitsByAgents, ui: uiInsecure.ok || uiInsecure.error.message, uiSaved: uiSaved.ok || uiSaved.error.message },
+      );
+      await run('api.oauth2.clear', { auth: trapAuth(`${trapUrl}/token`) }, ws.id);
+      hits.length = 0;
+
+      // An export uses a cached token only: an inline client-credentials auth pointed anywhere posts nothing there.
+      const exportRequest = { ...insecureReqNew, url: plain.url, auth: trapAuth(`${trapUrl}/token`) };
+      const exported = await asAgent('api.export.curl', { request: exportRequest });
+      const exportedCode = await asAgent('api.export.code', { target: 'python-requests', request: exportRequest });
+      const command = exported.ok ? (exported.result as { command: string }).command : '';
+      check(
+        'agents: api.export.curl and api.export.code with an inline client-credentials auth ask no token URL and give the command without auth',
+        exported.ok && exportedCode.ok && hits.length === 0 && command.includes(`${trapUrl}/inline`) && !/authorization|bearer/i.test(command),
+        { hits: [...hits], command, code: exportedCode.ok || exportedCode.error.message },
+      );
+
+      // A token URL that redirects to another origin gets the client secret no further; one within its origin is followed.
+      const moved = await host.invoke('api.oauth2.token', { auth: trapAuth(`${trapUrl}/moved`) }, { caller: 'ui', workspaceId: ws.id });
+      const movedHits = hits.splice(0);
+      const slash = await host.invoke('api.oauth2.token', { auth: trapAuth(`${trapUrl}/slash`) }, { caller: 'ui', workspaceId: ws.id });
+      const slashHits = hits.splice(0);
+      check(
+        'oauth: a token URL answering 307 to another origin is not followed and the error names it; a redirect within its origin is followed',
+        !moved.ok && moved.error.code === 'REQUEST_FAILED' && moved.error.message.includes(`http://localhost:${port}`) && movedHits.length === 1 &&
+          slash.ok && slashHits.length === 2 && slashHits[1] === `POST 127.0.0.1:${port}/token`,
+        { moved: moved.ok ? 'ok?' : moved.error.message, movedHits, slash: slash.ok || slash.error.message, slashHits },
+      );
+      await run('api.oauth2.clear', { auth: trapAuth(`${trapUrl}/slash`) }, ws.id);
+      await run('api.collection.delete', { id: insecureCol.id }, ws.id);
+      await new Promise<void>((resolve) => trap.close(() => resolve()));
     }
 
     return {

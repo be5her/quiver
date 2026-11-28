@@ -243,6 +243,17 @@ const inspector = definePart({
           { insecure: insecureText.slice(0, 160), plain: plain.result?.content?.[0]?.text?.slice(0, 160) },
         );
         for (const s of listed.filter((x) => x.name === 'smoke agent plain')) await run('mcp.server.delete', { id: s.id }, ws.id);
+        // A saved server with the TLS check off (the user's, or the repository's) is not one an agent connects either.
+        const userInsecure = await run<McpServerSummary>('mcp.server.save', { server: { name: 'smoke user insecure', transport: 'http', url: fakeMcp.httpUrl, insecure: true } }, ws.id);
+        const connectInsecure = await rpc('tools/call', { name: 'mcp_connect', arguments: { id: userInsecure.id } });
+        const connectText = connectInsecure.result?.content?.[0]?.text ?? '';
+        const after = await run<McpServerSummary>('mcp.server.get', { id: userInsecure.id }, ws.id);
+        check(
+          'mcp: with mutations allowed an agent is refused connecting a saved server that has insecure set',
+          connectInsecure.result?.isError === true && connectText.includes('INVALID_INPUT') && connectText.includes('insecure') && after.status !== 'connected',
+          { text: connectText.slice(0, 160), status: after.status },
+        );
+        await run('mcp.server.delete', { id: userInsecure.id }, ws.id);
       } finally {
         await run('config.update', { patch: { mcp: before } }, null);
       }

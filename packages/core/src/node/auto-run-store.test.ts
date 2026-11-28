@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AUTO_RUN_KINDS } from '../auto-run';
 import { AutoRunApprovals, autoRunHash } from './auto-run-store';
 
 const dirs: string[] = [];
@@ -107,6 +108,18 @@ describe('AutoRunApprovals', () => {
     expect(await again.isApproved(ws, 'git-config', 'repo', trust)).toBe(true);
     expect(await again.isApproved(ws, 'git-config', 'repo', [{ ...trust[0], value: 'evil' }])).toBe(false);
     expect(Object.keys((JSON.parse(await fs.readFile(file, 'utf8')) as { approved: object }).approved)).toEqual(['ws1:git-config:repo']);
+  });
+
+  it('keeps an approval of every kind through the file, read back by another store', async () => {
+    const file = await tempFile();
+    const store = new AutoRunApprovals(file);
+    for (const kind of AUTO_RUN_KINDS) await store.approve(ws, kind, 'x', { kind });
+    const again = new AutoRunApprovals(file);
+    for (const kind of AUTO_RUN_KINDS) {
+      expect(await again.isApproved(ws, kind, 'x', { kind })).toBe(true);
+      expect(await again.isApproved(ws, kind, 'x', { kind: 'other' })).toBe(false);
+    }
+    expect(Object.keys((JSON.parse(await fs.readFile(file, 'utf8')) as { approved: object }).approved).sort()).toEqual(AUTO_RUN_KINDS.map((kind) => `ws1:${kind}:x`).sort());
   });
 
   it('reads a file that is not JSON as no approvals', async () => {

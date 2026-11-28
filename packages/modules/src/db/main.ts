@@ -38,6 +38,7 @@ import {
   scriptAction,
   scriptIsReadOnly,
   tableEditsAction,
+  usesVariables,
   withSchemaFilter,
   type CommandContext,
   type DbConnection,
@@ -141,10 +142,19 @@ function passwordTarget(c: DbConnection): string {
   return JSON.stringify([c.kind, c.host.trim().toLowerCase(), c.port || defaultPort(c.kind), c.ssl, c.access]);
 }
 
+/** What a connection dials with: everything but its name, its production guard and its timestamps. */
+function dialled(c: DbConnection): Omit<DbConnection, 'id' | 'name' | 'production' | 'createdAt' | 'updatedAt'> {
+  const { id: _id, name: _name, production: _production, createdAt: _created, updatedAt: _updated, ...rest } = c;
+  return rest;
+}
+
 /**
  * Whether saving or testing `draft` would do what agents need mutations for: run a tunnel command
- * that is not the one already saved (it starts any process), or point a connection whose password
- * is stored at another place without giving a password of its own (the stored one would be sent there).
+ * that is not the one already saved (it starts any process), point a connection whose password
+ * is stored at another place without giving a password of its own (the stored one would be sent there),
+ * or dial anything new with `{{variables}}` in it (they resolve from `.env` and the API environment's
+ * secrets, which would be sent to wherever the draft points). A stored connection dialled as it is
+ * saved, or only renamed, is none of these.
  */
 async function draftNeedsMutations(w: WorkspaceApi, draft: DbConnectionDraft, password: string | undefined, clearPassword = false): Promise<boolean> {
   const stored = draft.id ? await w.store.get<DbConnection>(COLLECTIONS.connections, draft.id) : undefined;
@@ -154,6 +164,7 @@ async function draftNeedsMutations(w: WorkspaceApi, draft: DbConnectionDraft, pa
   if (!parsed.success) return false;
   const next = parsed.data;
   if (next.access.type === 'command' && !(existing?.access.type === 'command' && existing.access.command === next.access.command)) return true;
+  if (usesVariables(dialled(next)).size && (!existing || JSON.stringify(dialled(existing)) !== JSON.stringify(dialled(next)))) return true;
   if (!draft.id || password !== undefined || clearPassword || !(await hasPassword(w, draft.id))) return false;
   return !existing || passwordTarget(existing) !== passwordTarget(next);
 }
@@ -210,7 +221,7 @@ const connectionSave = defineCommand({
   id: 'db.connection.save',
   title: 'Save database connection',
   description:
-    'Creates or updates a connection. Omit id to create. A password given here is encrypted with the OS keychain and stored only on this machine; omit it to keep the stored one, pass clearPassword to remove it. Host, user, database, file and tunnel fields may hold {{variables}} resolved from the API variables and the workspace .env when the connection opens. access is direct, teleport (tsh proxy db), command (a tunnel command with {port}) or, for Redis only, grafana: { type: "grafana", grafanaUrl, datasourceUid, datasourceName } sends every command through that Grafana Redis data source with the Grafana user signed in on this machine (db.grafana.redis.datasources lists them; no password, database index 0).',
+    'Creates or updates a connection. Omit id to create. A password given here is encrypted with the OS keychain and stored only on this machine; omit it to keep the stored one, pass clearPassword to remove it. Host, user, database, file and tunnel fields may hold {{variables}} resolved from the API variables and the workspace .env when the connection opens. access is direct, teleport (tsh proxy db), command (a tunnel command with {port}) or, for Redis only, grafana: { type: "grafana", grafanaUrl, datasourceUid, datasourceName } sends every command through that Grafana Redis data source with the Grafana user signed in on this machine (db.grafana.redis.datasources lists them; no password, database index 0). For agents, a new tunnel command, a repointed connection with a stored password, or {{variables}} in a connection that dials anything new need mutations enabled.',
   scope: 'workspace',
   input: z.object({
     connection: DbConnectionDraftSchema,
@@ -285,7 +296,7 @@ const connectionDelete = defineCommand({
 const connectionTest = defineCommand({
   id: 'db.connection.test',
   title: 'Test database connection',
-  description: 'Opens a connection and reports the server version and latency. Pass a saved id, or an inline connection (with optional password) to test before saving.',
+  description: 'Opens a connection and reports the server version and latency. Pass a saved id, or an inline connection (with optional password) to test before saving. For agents, an inline connection with {{variables}} in what it dials needs mutations enabled, since they resolve from .env and the API environment.',
   scope: 'workspace',
   input: z.object({
     id: z.string().optional(),

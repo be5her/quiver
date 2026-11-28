@@ -1,4 +1,6 @@
 import { promises as fs } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { rootCertificates } from 'node:tls';
 import type { RealtimeConnectionSummary, RealtimeMessage } from '@quiver/core';
@@ -205,6 +207,52 @@ export default definePart({
     ] as const) {
       const blockedRt = await rpc('tools/call', { name: tool, arguments: args });
       check(`mcp blocks ${tool} by default`, blockedRt.result?.isError === true && (blockedRt.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
+    }
+
+    // Agents never accept invalid certificates: not by saving a connection with insecure, nor by opening a saved one that has it, even with mutations allowed.
+    {
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const insecureConn = await run<RealtimeConnectionSummary>('realtime.connection.save', { connection: { name: 'smoke insecure', kind: 'sse', url: `http://127.0.0.1:${ssePort}/events`, insecure: true } }, ws.id);
+      const tries = async () => {
+        const save = await asAgent('realtime.connection.save', { connection: { name: 'agent insecure', kind: 'sse', url: `http://127.0.0.1:${ssePort}/events`, insecure: true } });
+        const connect = await asAgent('realtime.connect', { id: insecureConn.id });
+        const refused = (r: typeof save) => (r.ok ? 'ok?' : r.error.code === 'INVALID_INPUT' && r.error.message.includes('insecure') ? 'refused' : r.error.message);
+        return { save: refused(save), connect: refused(connect) };
+      };
+      const seenBefore = sseSeenNow().length;
+      const readOnly = await tries();
+      const mcpBefore = host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...mcpBefore, allowMutating: true } } }, null);
+      const allowed = await tries();
+      await run('config.update', { patch: { mcp: mcpBefore } }, null);
+      const listed = await run<RealtimeConnectionSummary[]>('realtime.connection.list', {}, ws.id);
+      const uiOpen = await run<RealtimeConnectionSummary>('realtime.connect', { id: insecureConn.id }, ws.id);
+      check(
+        'realtime: agents cannot save a connection with insecure or open a saved one that has it, read-only or with mutations allowed; the UI can',
+        Object.values({ ...readOnly, ...allowed }).every((v) => v === 'refused') && !listed.some((c) => c.name === 'agent insecure') && seenBefore === sseSeenNow().length - 1 && uiOpen.status === 'open',
+        { readOnly, allowed, seen: sseSeenNow().length - seenBefore, uiOpen: uiOpen.status, error: uiOpen.error },
+      );
+      await run('realtime.connection.delete', { id: insecureConn.id }, ws.id);
+    }
+
+    // An event stream that redirects to another origin is not followed: its headers (the auth) go to its own origin only.
+    {
+      const hits: string[] = [];
+      const trap = createServer((req, res) => {
+        hits.push(`${req.headers.host}${req.url}`);
+        res.writeHead(307, { location: `http://localhost:${(trap.address() as AddressInfo).port}/events` }).end();
+      });
+      await new Promise<void>((resolve) => trap.listen(0, '127.0.0.1', resolve));
+      const port = (trap.address() as AddressInfo).port;
+      const moved = await run<RealtimeConnectionSummary>('realtime.connection.save', { connection: { name: 'smoke moved', kind: 'sse', url: `http://127.0.0.1:${port}/moved`, auth: { type: 'bearer', token: '{{token}}' }, reconnect: false } }, ws.id);
+      const opened = await run<RealtimeConnectionSummary>('realtime.connect', { id: moved.id }, ws.id);
+      check(
+        'realtime: an event stream answering 307 to another origin is not followed, and the error names that origin',
+        opened.status === 'disconnected' && (opened.error ?? '').includes(`http://localhost:${port}`) && hits.length === 1,
+        { status: opened.status, error: opened.error, hits },
+      );
+      await run('realtime.connection.delete', { id: moved.id }, ws.id);
+      await new Promise<void>((resolve) => trap.close(() => resolve()));
     }
 
     return {

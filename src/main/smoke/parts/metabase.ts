@@ -1,4 +1,6 @@
 import { promises as fs } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { session } from 'electron';
 import { metabasePartition } from '@quiver/core';
@@ -335,6 +337,27 @@ export default definePart({
     const refused = await fail('metabase.connection.test', { connectionId: keyed.id });
     const refusedSession = await run<MetabaseSession>('metabase.session', { connectionId: keyed.id }, ws.id);
     check('metabase: a key Metabase refuses fails the test and leaves the session signed out', refused.startsWith('AUTH_FAILED') && refusedSession.state === 'signed-out' && Boolean(refusedSession.error), { refused, refusedSession });
+    // The key (x-api-key, which fetch keeps on a cross-origin redirect) goes to the connection's own origin only.
+    {
+      const hits: string[] = [];
+      const trap = createServer((req, res) => {
+        hits.push(`${req.headers.host}${req.url}`);
+        req.resume();
+        res.writeHead(307, { location: `http://localhost:${(trap.address() as AddressInfo).port}${req.url}` }).end();
+      });
+      await new Promise<void>((resolve) => trap.listen(0, '127.0.0.1', resolve));
+      const port = (trap.address() as AddressInfo).port;
+      const moved = await run<MetabaseConnectionSummary>('metabase.connection.save', { connection: { name: 'Smoke moved', url: `http://127.0.0.1:${port}`, auth: 'apikey' } }, ws.id);
+      await run('metabase.apikey.set', { connectionId: moved.id, apiKey: fakeMetabase.apiKey }, ws.id);
+      const movedTest = await fail('metabase.connection.test', { connectionId: moved.id });
+      check(
+        'metabase: a Metabase answering 307 to another origin is not followed with the API key, and the error names it',
+        movedTest.startsWith('REQUEST_FAILED') && movedTest.includes(`http://localhost:${port}`) && hits.length === 1,
+        { movedTest, hits },
+      );
+      await run('metabase.connection.delete', { id: moved.id }, ws.id);
+      await new Promise<void>((resolve) => trap.close(() => resolve()));
+    }
     const keyCalls0 = fakeMetabase.seen.apiKeyCalls;
     const withKey = await run<MetabaseConnectionSummary>('metabase.apikey.set', { connectionId: keyed.id, apiKey: fakeMetabase.apiKey }, ws.id);
     const keyTest = await run<MetabaseTestResult>('metabase.connection.test', { connectionId: keyed.id }, ws.id);

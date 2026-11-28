@@ -10,6 +10,7 @@ import {
   newId,
   newRealtimeConnection,
   nowIso,
+  refuseInsecureForAgent,
   resolveDeep,
   resolveTemplate,
   toHttpUrl,
@@ -62,6 +63,8 @@ async function saveConnection(ctx: CommandContext, draft: RealtimeConnectionDraf
     updatedAt: nowIso(),
   });
   if (!merged.name.trim()) merged.name = merged.kind === 'sse' ? 'Event stream' : 'WebSocket';
+  // An agent never turns the TLS check off, nor changes a connection that has it off, even with mutations allowed.
+  refuseInsecureForAgent(ctx.caller, merged.insecure);
   await w.store.put(REALTIME_COLLECTION, merged);
   // Turning on "connect when the workspace opens" (or creating a connection with it) by hand approves it as it is now.
   if (merged.autoConnect && !existing?.autoConnect) await approveAutoRun(ctx, 'realtime-connection', merged.id, () => autoRunSpec(w, ctx.host, merged));
@@ -123,8 +126,9 @@ const connectionSave = defineCommand({
   id: 'realtime.connection.save',
   title: 'Save realtime connection',
   description:
-    'Creates or updates a WebSocket (`kind: websocket`) or Server-Sent Events (`kind: sse`) connection; omit id to create. URL, headers, auth and body accept {{variables}}. Only the fields given are changed. An open connection keeps running until reconnected.',
+    'Creates or updates a WebSocket (`kind: websocket`) or Server-Sent Events (`kind: sse`) connection; omit id to create. URL, headers, auth and body accept {{variables}}. Only the fields given are changed. An open connection keeps running until reconnected. Agents cannot set `insecure` (accept invalid certificates) or change a connection that has it, even with mutations allowed.',
   scope: 'workspace',
+  beforeApproval: async ({ connection }, ctx) => refuseInsecureForAgent(ctx.caller, connection.insecure),
   input: z.object({ connection: RealtimeConnectionDraftSchema }),
   handler: async ({ connection }, ctx) => saveConnection(ctx, connection),
 });
@@ -150,12 +154,15 @@ const connect = defineCommand({
   id: 'realtime.connect',
   title: 'Connect',
   description:
-    'Opens a WebSocket or SSE connection with variables resolved from the active (or given) environment and waits for the handshake. Returns the connection with its status; a failure is reported in `error`. Messages arrive in the log (realtime.message.list, realtime.message.wait).',
+    'Opens a WebSocket or SSE connection with variables resolved from the active (or given) environment and waits for the handshake. Returns the connection with its status; a failure is reported in `error`. Messages arrive in the log (realtime.message.list, realtime.message.wait). Agents are refused a connection that accepts invalid certificates (`insecure`).',
   scope: 'workspace',
+  // A saved connection with the TLS check off comes from the repository: an agent never opens it.
+  beforeApproval: async ({ id }, ctx) => refuseInsecureForAgent(ctx.caller, (await ws(ctx).store.get<RealtimeConnection>(REALTIME_COLLECTION, id))?.insecure),
   input: ConnectionIdInput.extend({ environmentId: z.string().nullable().optional() }),
   handler: async ({ id, environmentId }, ctx) => {
     const w = ws(ctx);
     const conn = await getConnection(w, id);
+    refuseInsecureForAgent(ctx.caller, conn.insecure);
     const { target } = await resolveTarget(w, ctx.host, conn, environmentId);
     // The user connecting it here approves it, as it is now, to connect by itself when the workspace opens.
     await approveAutoRun(ctx, 'realtime-connection', conn.id, () => autoRunSpec(w, ctx.host, conn, environmentId));

@@ -39,11 +39,13 @@ Gated:
 
 Signing in is not a tool: it needs a person at the window, so `logs.signin` is hidden from MCP and the palette. A query from an agent when nobody is signed in fails with `SIGN_IN_REQUIRED`, and its message tells the agent to ask you to sign in from Quiver (the Logs view, or the database connection that goes through that Grafana). Agents get the same entries the view shows. Pipes such as `| fields _time, _msg, level` keep large results small.
 
+A direct connection's token or password goes to its own origin only, for anyone's call: a redirect within the server's origin is followed, one to another origin fails with an error naming it and nothing is sent there, so a server cannot hand the credentials on.
+
 ## Verified by
 
 The smoke runs a fake Grafana. Its login page sends the window on through a stand-in identity provider and back with a session cookie, without anyone clicking. It requires token renewals, answers `/api/user` and the data sources, and answers `/api/ds/query` with VictoriaLogs-shaped frames. It also has Redis data sources for the db part (`fake-grafana-redis.ts`), which the Logs data source list leaves out. Those frames support exact filters, free text, `field_names`, `stats by` counts and `hits` buckets, and come back oldest first. The smoke can add an entry while it runs, such as one stamped two minutes ahead of the clock, as a server whose clock runs ahead would stamp it.
 
-For direct connections the logs part starts a fake VictoriaLogs (`fake-victorialogs.ts`) that serves the same entries from the same store and filter logic as the fake Grafana (`fake-logs.ts`): the four `/select/logsql` endpoints, `/health` and a `/metrics` version line. It checks a bearer token (or basic auth) and refuses with 401 otherwise, and keeps tenants apart by the `AccountID` and `ProjectID` headers.
+For direct connections the logs part starts a fake VictoriaLogs (`fake-victorialogs.ts`) that serves the same entries from the same store and filter logic as the fake Grafana (`fake-logs.ts`): the four `/select/logsql` endpoints, `/health` and a `/metrics` version line. It checks a bearer token (or basic auth) and refuses with 401 otherwise, and keeps tenants apart by the `AccountID` and `ProjectID` headers. A separate local server answering 307 to another origin checks that Test fails naming it, with no second request.
 
 The host-level checks cover:
 - sign-in and a second sign-in that opens no window

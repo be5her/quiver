@@ -11,8 +11,12 @@ import { listDynamicVariables } from './variables';
  *
  * `git-config` is not an item but a repository: the commands its own git config defines (`gitConfigTrustSpec`), which
  * Quiver's git calls only run under once the user trusted them here.
+ *
+ * `secret-origin`, `db-secret`, `logs-secret`, `metabase-secret` and `queue-secret` record where the user sent a
+ * secret on this machine (an origin, a connection's address), so an agent's call may send it there and nowhere else.
  */
-export type AutoRunKind = 'mcp-server' | 'mock-server' | 'realtime-connection' | 'db-tunnel' | 'git-config';
+export const AUTO_RUN_KINDS = ['mcp-server', 'mock-server', 'realtime-connection', 'db-tunnel', 'git-config', 'secret-origin', 'db-secret', 'logs-secret', 'metabase-secret', 'queue-secret'] as const;
+export type AutoRunKind = (typeof AUTO_RUN_KINDS)[number];
 
 /** The approvals of this machine, kept by the host in its data folder (never in the project). */
 export interface AutoRunApi {
@@ -38,7 +42,7 @@ export function autoRunKey(workspaceId: string, kind: AutoRunKind, id: string): 
 }
 
 /** What `autoRunKey` makes: a workspace id, a known kind and a non-empty item id. */
-const AUTO_RUN_KEY = /^[^:]+:(?:mcp-server|mock-server|realtime-connection|db-tunnel|git-config):.+$/s;
+const AUTO_RUN_KEY = new RegExp(`^[^:]+:(?:${AUTO_RUN_KINDS.join('|')}):.+$`, 's');
 
 /**
  * The approvals a file holds; anything unreadable counts as none. Only keys `autoRunKey` could have made are kept,

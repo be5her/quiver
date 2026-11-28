@@ -151,6 +151,8 @@ export default definePart({
       ['mock_server_delete', { id: mock.id }],
       ['mock_server_stop', { id: mock.id }],
       ['mock_request_clear', { serverId: mock.id }],
+      // A replay re-sends the captured Authorization and Cookie headers to any URL the agent names.
+      ['mock_request_replay', { serverId: mock.id, requestId: hook.id, url: `http://127.0.0.1:${echoPort}` }],
     ] as const) {
       const blockedMock = await rpc('tools/call', { name: tool, arguments: args });
       check(`mcp blocks ${tool} by default`, blockedMock.result?.isError === true && (blockedMock.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));

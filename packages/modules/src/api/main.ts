@@ -36,6 +36,7 @@ import {
   redactRequest,
   redactSent,
   redactUrl,
+  refuseInsecureForAgent,
   requestSecretValues,
   resolveDeep,
   scrubCheckResults,
@@ -101,7 +102,7 @@ import {
 } from './env';
 import { graphqlEndpoint, introspect, readSchema } from './graphql';
 import { prepareRequest, sendPrepared } from './http';
-import { clearOAuthToken, getOAuthToken, oauthStatus } from './oauth';
+import { cachedOAuthToken, clearOAuthToken, getOAuthToken, oauthStatus } from './oauth';
 import { jarSession, readJar, updateJar } from './cookies';
 import { CERTIFICATES_DOC, networkConfig, readCertificates, resolveNetwork, type NetworkContext } from './network';
 import { agentPath } from './paths';
@@ -263,20 +264,22 @@ async function capturesOverwriteSecret(w: WorkspaceApi, requests: Pick<ApiReques
 
 /**
  * An OAuth 2.0 request with its token in place: a bearer (or the header prefix the auth sets). The UI
- * signs in when it has to; agents get a cached, refreshed or client credentials token only. With
- * `optional` a request whose token cannot be had without a sign-in goes without auth (curl export).
- * The token URL is reached as the request is: through `network` and with the request's TLS choice.
+ * signs in when it has to; agents get a cached, refreshed or client credentials token only. The token
+ * URL is reached as the request is: through `network` and with the request's TLS choice. With
+ * `optional` (an export) only a fresh cached token is used and nothing is sent to the token URL: a
+ * request without one goes without auth, so a copy never posts the client secret anywhere.
  */
-async function applyOAuth(ctx: CommandContext, request: ApiRequest, mode: 'send' | 'optional', network: NetworkContext): Promise<ApiRequest> {
+async function applyOAuth(ctx: CommandContext, request: ApiRequest, mode: 'send' | 'optional', network?: NetworkContext, insecure = effectiveSendOptions(request.options).insecure): Promise<ApiRequest> {
   if (request.auth.type !== 'oauth2') return request;
   const auth = request.auth;
   let accessToken: string;
-  try {
-    const { insecure } = effectiveSendOptions(request.options);
-    accessToken = (await getOAuthToken(ws(ctx), ctx.host, auth, { interactive: mode === 'send' && ctx.caller === 'ui', insecure, network })).token.accessToken;
-  } catch (err) {
-    if (mode === 'optional') return { ...request, auth: { type: 'none' } };
-    throw err;
+  if (mode === 'optional') {
+    const cached = await cachedOAuthToken(ws(ctx), ctx.host, auth);
+    if (!cached) return { ...request, auth: { type: 'none' } };
+    accessToken = cached.accessToken;
+  } else {
+    // `insecure` is the send's own, per-call options included: the token request is trusted as the request is.
+    accessToken = (await getOAuthToken(ws(ctx), ctx.host, auth, { interactive: ctx.caller === 'ui', insecure, network })).token.accessToken;
   }
   const prefix = auth.headerPrefix?.trim() || 'Bearer';
   return {
@@ -364,6 +367,8 @@ const requestSave = defineCommand({
   scope: 'workspace',
   input: z.object({ request: ApiRequestSchema }),
   handler: async ({ request }, ctx) => {
+    // Not for an agent to leave behind for the user's next Send either.
+    refuseInsecureForAgent(ctx.caller, request.options?.insecure);
     // Those prefixes mark a request that lives only in a tab (its sends tied to no saved request), so no new saved request may take one.
     if (isUnsavedRequestId(request.id) && !(await ws(ctx).store.get<ApiRequest>(COLLECTIONS.requests, request.id))) {
       throw new QuiverError('INVALID_INPUT', `A new request's id may not start with "quick-" or "history-"; leave those to unsaved tabs`);
@@ -471,6 +476,22 @@ async function requestToSend(w: WorkspaceApi, input: Pick<z.infer<typeof SendInp
 }
 
 /**
+ * Refuses an agent's send that would accept invalid certificates: `insecure` in the call's options, in an inline
+ * request's or a curl command's (-k), or in a saved request's stored options. A send that cannot be read is left to
+ * the handler to refuse.
+ */
+async function refuseInsecureSend(ctx: CommandContext, input: Pick<z.infer<typeof SendInput>, 'requestId' | 'request' | 'curl' | 'dialect' | 'options'>): Promise<void> {
+  if (ctx.caller !== 'mcp') return;
+  let request: ApiRequest;
+  try {
+    request = await requestToSend(ws(ctx), input);
+  } catch {
+    return;
+  }
+  refuseInsecureForAgent(ctx.caller, effectiveSendOptions(request.options, input.options).insecure);
+}
+
+/**
  * Send a request: resolve, apply OAuth, send through the cookie jar, run captures and checks, and
  * record it in the history. `signal` stops it from outside (a run being cancelled); `recorded` gets
  * the history entry as written, credentials masked, whether or not the send succeeded.
@@ -482,10 +503,12 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
   const w = ws(ctx);
   const request = await requestToSend(w, input);
   const options = effectiveSendOptions(request.options, { ...input.options, ...(input.stream !== undefined ? { stream: input.stream } : {}) });
+  // Checked again at the moment of sending: the saved request may have changed since the call was let through.
+  refuseInsecureForAgent(ctx.caller, options.insecure);
   const { resolved, vars } = await resolveRequest(ctx, request, input.environmentId);
   // The proxy and client certificates, read once for the token request and every hop of the send.
   const network = await resolveNetwork(ctx.host, w);
-  const sendable = await applyOAuth(ctx, resolved, 'send', network);
+  const sendable = await applyOAuth(ctx, resolved, 'send', network, options.insecure);
   const prepared = await prepareRequest(sendable, { baseDir: w.path, agent: ctx.caller === 'mcp' });
   // Known before sending, so a failed send is recorded just as carefully; an OAuth token too.
   const secrets = await knownSecrets(ctx, resolved, input.environmentId);
@@ -587,7 +610,7 @@ const requestSend = defineCommand({
   id: 'api.request.send',
   title: 'Send API request',
   description:
-    'Sends an HTTP request and returns status, headers, body and timings. Pass a saved requestId, an inline request (only method and url are needed) or a curl command (`curl`): an inline request without an id, or a curl command, is a quick request, sent like any other and kept in the history (with no requestId) but never saved. A request\'s `capture` entries write values from the response (a JSON path into the body, a header, a cookie, the status) into the environment; `captured` reports each, secret ones masked for agents. Variables like {{baseUrl}} resolve from global variables and the active (or given) environment. A request\'s `checks` (assertions on the status, a header, the body, a JSON path, the time or the size) are run on the response and reported in `checks`. Send options are the defaults, then the request\'s own `options`, then the `options` given here. Pass a `sendId` to be able to stop the send with api.request.cancel. For agents, the credentials and secret variables in `sent` (what went on the wire) are masked, and the same secrets (what a secret capture read among them) are scrubbed from the response\'s headers and body. A capture that would overwrite a secret stored on this machine needs mutations enabled.',
+    'Sends an HTTP request and returns status, headers, body and timings. Pass a saved requestId, an inline request (only method and url are needed) or a curl command (`curl`): an inline request without an id, or a curl command, is a quick request, sent like any other and kept in the history (with no requestId) but never saved. A request\'s `capture` entries write values from the response (a JSON path into the body, a header, a cookie, the status) into the environment; `captured` reports each, secret ones masked for agents. Variables like {{baseUrl}} resolve from global variables and the active (or given) environment. A request\'s `checks` (assertions on the status, a header, the body, a JSON path, the time or the size) are run on the response and reported in `checks`. Send options are the defaults, then the request\'s own `options`, then the `options` given here. Pass a `sendId` to be able to stop the send with api.request.cancel. For agents, the credentials and secret variables in `sent` (what went on the wire) are masked, and the same secrets (what a secret capture read among them) are scrubbed from the response\'s headers and body. A capture that would overwrite a secret stored on this machine needs mutations enabled. Agents are always refused a send that accepts invalid certificates (`insecure` in the options, the request\'s own options or a curl -k), a saved request with it among them.',
   scope: 'workspace',
   // The request the handler sends: a curl command has no captures, an inline request comes before a saved one.
   mutating: async (input, ctx) => {
@@ -602,6 +625,8 @@ const requestSend = defineCommand({
       return true;
     }
   },
+  // Refused before the user is asked: an approval for a send that can never go out would mislead.
+  beforeApproval: (input, ctx) => refuseInsecureSend(ctx, input),
   input: SendInput,
   handler: (input, ctx) => sendRequest(ctx, input),
 });
@@ -690,9 +715,12 @@ const oauthToken = defineCommand({
   description:
     'Gets the token an OAuth 2.0 auth uses (a request\'s, a collection\'s or one given): the cached one while fresh, else a refresh, else a new one by client credentials. The authorization code grant needs a sign-in in the Quiver window, which agents cannot do: they get SIGN_IN_REQUIRED unless a token is cached or can be refreshed. The token is masked for agents. `force` skips the cache.',
   scope: 'workspace',
+  beforeApproval: async (input, ctx) => refuseInsecureForAgent(ctx.caller, (await oauthFor(ctx, input).catch(() => null))?.insecure),
   input: OAuthRefInput.extend({ force: z.boolean().optional() }),
   handler: async (input, ctx) => {
     const { auth, insecure } = await oauthFor(ctx, input);
+    // A saved request that accepts invalid certificates reaches its token URL that way too: never for an agent.
+    refuseInsecureForAgent(ctx.caller, insecure);
     const { token, source } = await getOAuthToken(ws(ctx), ctx.host, auth, { interactive: ctx.caller === 'ui', force: input.force, insecure, network: await resolveNetwork(ctx.host, ws(ctx)) });
     return {
       source,
@@ -821,9 +849,11 @@ const graphqlIntrospect = defineCommand({
   description:
     'Runs the introspection query against the URL of a request (saved id or inline) with its headers and auth, and caches the schema as SDL on this machine for autocompletion, the schema explorer and api.graphql.schema. Returns the SDL.',
   scope: 'workspace',
+  beforeApproval: async (input, ctx) => refuseInsecureForAgent(ctx.caller, effectiveSendOptions((await requestFrom(ctx, input).catch(() => null))?.options).insecure),
   input: RequestRefInput,
   handler: async (input, ctx) => {
     const request = await requestFrom(ctx, input);
+    refuseInsecureForAgent(ctx.caller, effectiveSendOptions(request.options).insecure);
     const { resolved: written } = await resolveRequest(ctx, request, input.environmentId);
     const network = await resolveNetwork(ctx.host, ws(ctx));
     const resolved = await applyOAuth(ctx, written, 'send', network);
@@ -1357,7 +1387,7 @@ const collectionRun = defineCommand({
   id: 'api.collection.run',
   title: 'Run API collection',
   description:
-    'Sends the requests of a collection one after another, in their order (then its sub-collections\', by name, unless recursive is false), applying each request\'s captures before the next one is sent and running its checks. Returns { runId } at once; follow it with api.run.get, stop it with api.run.cancel. An item passes when a response came back and every check passed, fails when a check failed, and is an error when no response came back. With stopOnFail the run stops at the first failure or error. Every send is recorded in the history; the finished run is kept in api.run.list. A run whose captures would overwrite a secret stored on this machine needs mutations enabled.',
+    'Sends the requests of a collection one after another, in their order (then its sub-collections\', by name, unless recursive is false), applying each request\'s captures before the next one is sent and running its checks. Returns { runId } at once; follow it with api.run.get, stop it with api.run.cancel. An item passes when a response came back and every check passed, fails when a check failed, and is an error when no response came back. With stopOnFail the run stops at the first failure or error. Every send is recorded in the history; the finished run is kept in api.run.list. A run whose captures would overwrite a secret stored on this machine needs mutations enabled. Agents are refused a run with a request that accepts invalid certificates (`insecure`).',
   scope: 'workspace',
   // The requests the handler would send.
   mutating: async (input, ctx) => {
@@ -1370,6 +1400,11 @@ const collectionRun = defineCommand({
     } catch {
       return true;
     }
+  },
+  beforeApproval: async (input, ctx) => {
+    const w = ws(ctx);
+    const requests = runOrder(await listCollections(w), await w.store.list<ApiRequest>(COLLECTIONS.requests), input.collectionId, input.recursive ?? true);
+    refuseInsecureForAgent(ctx.caller, requests.some((r) => effectiveSendOptions(r.options).insecure));
   },
   input: z.object({
     collectionId: z.string(),
@@ -1385,6 +1420,8 @@ const collectionRun = defineCommand({
     if (!collection) throw new QuiverError('NOT_FOUND', `Collection ${input.collectionId} not found`);
     const requests = runOrder(collections, await w.store.list<ApiRequest>(COLLECTIONS.requests), collection.id, input.recursive ?? true);
     if (!requests.length) throw new QuiverError('INVALID_INPUT', `${collection.name} has no requests to run`);
+    // Refused whole rather than item by item: a run an agent starts never accepts invalid certificates (each send checks again).
+    refuseInsecureForAgent(ctx.caller, requests.some((r) => effectiveSendOptions(r.options).insecure));
     const run: ApiRun = {
       id: newId(),
       collectionId: collection.id,
@@ -1731,8 +1768,8 @@ const importHarCommand = defineCommand({
 const ExportInput = z.object({ requestId: z.string().optional(), request: ApiRequestSchema.optional(), environmentId: z.string().nullable().optional() });
 
 /**
- * What a request sends, ready for code: variables resolved, inheritance and a cached OAuth token
- * applied (never a sign-in for a copy), files as references. For agents, credentials and secret
+ * What a request sends, ready for code: variables resolved, inheritance and a fresh cached OAuth token
+ * applied (never a sign-in, a refresh or a token request for a copy), files as references. For agents, credentials and secret
  * variables are masked, as in `sent`: a command an agent asks for is one it reads, not one pasted.
  */
 async function exportInput(ctx: CommandContext, input: z.infer<typeof ExportInput>): Promise<CodeInput> {
@@ -1740,7 +1777,7 @@ async function exportInput(ctx: CommandContext, input: z.infer<typeof ExportInpu
   if (!request) throw new QuiverError('INVALID_INPUT', 'Provide requestId or request');
   const vars = await resolveVariableMap(ws(ctx), ctx.host, input.environmentId);
   const written = resolveDeep(await withInheritance(ws(ctx), request), vars);
-  const resolved = await applyOAuth(ctx, written, 'optional', await resolveNetwork(ctx.host, ws(ctx)));
+  const resolved = await applyOAuth(ctx, written, 'optional');
   const prepared = await prepareRequest(resolved);
   const wire = { method: prepared.method, url: prepared.url, headers: prepared.headers, bodyPreview: typeof prepared.body === 'string' ? prepared.body : null };
   const known = ctx.caller === 'mcp' ? await knownSecrets(ctx, resolved, input.environmentId) : null;
@@ -1774,7 +1811,7 @@ async function exportInput(ctx: CommandContext, input: z.infer<typeof ExportInpu
 const exportCurl = defineCommand({
   id: 'api.export.curl',
   title: 'Copy as curl',
-  description: 'Renders a request as a curl command for bash or zsh with variables resolved (api.export.code has curl for cmd.exe and PowerShell). For agents, credentials and secret variables are masked in it.',
+  description: 'Renders a request as a curl command for bash or zsh with variables resolved (api.export.code has curl for cmd.exe and PowerShell). OAuth 2.0 uses a fresh cached token only, never asking the token URL; without one the command has no auth. For agents, credentials and secret variables are masked in it.',
   scope: 'workspace',
   input: ExportInput,
   handler: async (input, ctx) => ({ command: toCode('curl', await exportInput(ctx, input)) }),
