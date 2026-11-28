@@ -1,4 +1,4 @@
-import { defineModule, type CommandContext, type CommandDefinition } from '@quiver/core';
+import { defineModule, scrubDeep, type CommandContext, type CommandDefinition } from '@quiver/core';
 import { asWorkspaceAccount } from './account';
 import { accountCommands } from './commands-account';
 import { blameCommands } from './commands-blame';
@@ -30,10 +30,19 @@ export function asWorkspaceGit(commands: CommandDefinition[]): CommandDefinition
   }));
 }
 
+/**
+ * What agents read of git: every string of a result with the credentials of the URLs in it masked. A remote URL can
+ * hold a token or a password (`https://user:token@host/repo.git`), and git's own output names it (fetch, pull, push,
+ * a remote branch's message). Errors get the same from the registry.
+ */
+export function asAgentScrubbed(commands: CommandDefinition[]): CommandDefinition[] {
+  return commands.map((command) => (command.redact ? command : { ...command, redact: (result: unknown) => scrubDeep(result) }));
+}
+
 export const gitModule = defineModule({
   id: 'git',
   // Every command runs as the GitHub account its workspace chose (account.ts), down to each git and gh it starts,
   // and the trust gate knows the workspace whose approval it checks.
-  commands: asWorkspaceGit(asWorkspaceAccount([...accountCommands, ...localCommands, ...syncCommands, ...manageCommands, ...prCommands, ...draftCommands, ...blameCommands, ...conflictCommands, ...worktreeCommands])),
+  commands: asAgentScrubbed(asWorkspaceGit(asWorkspaceAccount([...accountCommands, ...localCommands, ...syncCommands, ...manageCommands, ...prCommands, ...draftCommands, ...blameCommands, ...conflictCommands, ...worktreeCommands]))),
   ...localLifecycle,
 });

@@ -162,6 +162,72 @@ export default definePart({
     check('mcp can add a mock route that serves immediately', mcpMockRoute.result?.isError !== true && agentRoute.status === 200 && ((await agentRoute.json()) as { agent: boolean }).agent === true, mcpMockRoute.result?.content?.[0]?.text?.slice(0, 120));
     await fetch(`${base}/from-agent`, { method: 'DELETE' });
 
+    // What an agent reads of a mock server and of what it captured: credentials masked; its save back keeps them.
+    {
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const leaks = (value: unknown) => ['mk-route-12345', 'mk-tok-12345', 'mk-cookie-12345', 'mk-sig-12345'].filter((s) => JSON.stringify(value).includes(s));
+      const masked = await run<MockServerSummary>('mock.server.save', { server: { name: 'smoke masked', routes: [{ id: 'mr', method: 'ANY', path: '/m', status: 200, headers: [{ id: 'mh', key: 'X-Api-Token', value: 'mk-route-12345', enabled: true }], body: 'ok' }] } }, ws.id);
+      const started = await run<MockServerSummary>('mock.server.start', { id: masked.id }, ws.id);
+      await fetch(`${started.url}/m?sig=mk-sig-12345`, { method: 'POST', headers: { authorization: 'Bearer mk-tok-12345', cookie: 'sid=mk-cookie-12345', 'content-type': 'text/plain' }, body: 'echo mk-tok-12345' });
+      const uiCaptured = (await run<MockCapturedRequest[]>('mock.request.list', { serverId: masked.id }, ws.id))[0];
+      const agentCaptured = await asAgent('mock.request.get', { serverId: masked.id, id: uiCaptured.id });
+      const shown = agentCaptured.ok ? (agentCaptured.result as MockCapturedRequest) : null;
+      check(
+        'mock agent masks: mock_request_get shows masks for the Authorization, Cookie and credential query and scrubs the body, the UI the values',
+        shown !== null && leaks(shown).length === 0 && shown.headers.some(([k, v]) => k === 'authorization' && v === 'Bearer ••••••••') && shown.body === 'echo ••••••••' && leaks(uiCaptured).length >= 3,
+        { shown: shown && { headers: shown.headers, url: shown.url, body: shown.body }, ui: leaks(uiCaptured) },
+      );
+      const agentServer = await asAgent('mock.server.get', { id: masked.id });
+      const file = path.join(folder, '.quiver', 'mock-servers', `${masked.id}.json`);
+      const before = await fs.readFile(file, 'utf8');
+      const back = await asAgent('mock.server.save', { server: agentServer.ok ? agentServer.result : {} });
+      const after = await fs.readFile(file, 'utf8');
+      check(
+        'mock agent masks: mock_server_get masks route headers, and an agent saving it back changes nothing on disk',
+        agentServer.ok && leaks(agentServer.result).length === 0 && back.ok && JSON.stringify({ ...JSON.parse(after), updatedAt: '' }) === JSON.stringify({ ...JSON.parse(before), updatedAt: '' }),
+        { back: back.ok || back.error, after: (JSON.parse(after) as MockServerSummary).routes[0]?.headers },
+      );
+      // An agent's path filter looks at the path as the agent reads it: a pattern naming a secret the request carried matches nothing.
+      await fetch(`${started.url}/p/mk-tok-12345`, { headers: { authorization: 'Bearer mk-tok-12345' } });
+      const agentByPath = await asAgent('mock.request.list', { serverId: masked.id, path: '/p/mk-tok-12345' });
+      const uiByPath = await run<MockCapturedRequest[]>('mock.request.list', { serverId: masked.id, path: '/p/mk-tok-12345' }, ws.id);
+      check(
+        'mock agent masks: mock_request_list filters by path after masking, so a path naming a captured secret matches nothing for an agent',
+        agentByPath.ok && (agentByPath.result as MockCapturedRequest[]).length === 0 && uiByPath.length === 1,
+        { agent: agentByPath.ok ? (agentByPath.result as MockCapturedRequest[]).map((r) => r.path) : agentByPath.error, ui: uiByPath.length },
+      );
+      // The secrets of every environment are scrubbed, not only the active one's: an agent that switches to no
+      // environment still reads the secret variable "token" (s3cret) masked in what was captured.
+      {
+        const activeBefore = (await run<{ id: string | null }>('api.environment.active', {}, ws.id)).id;
+        const switched = await asAgent('api.environment.setActive', { id: null });
+        try {
+          await fetch(`${started.url}/env-secret`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'the token is s3cret' });
+          const latest = (await run<MockCapturedRequest[]>('mock.request.list', { serverId: masked.id, path: '/env-secret' }, ws.id))[0];
+          const agentLatest = await asAgent('mock.request.get', { serverId: masked.id, id: latest?.id ?? '' });
+          check(
+            'mock agent masks: with no environment active, an agent still reads a secret variable of another environment masked in a capture',
+            switched.ok && activeBefore !== null && latest?.body === 'the token is s3cret' && agentLatest.ok && (agentLatest.result as MockCapturedRequest).body === 'the token is ••••••••',
+            { switched: switched.ok || switched.error, activeBefore, agent: agentLatest.ok ? (agentLatest.result as MockCapturedRequest).body : agentLatest.error },
+          );
+        } finally {
+          await run('api.environment.setActive', { id: activeBefore }, ws.id);
+        }
+      }
+      await run('mock.server.delete', { id: masked.id }, ws.id);
+      // A forward that fails answers (and captures) a 502 naming the forward URL: without its credentials.
+      const forwarding = await run<MockServerSummary>('mock.server.save', { server: { name: 'smoke forward fails', routes: [], fallback: { type: 'forward', url: 'http://fu:fw-pass-12345@127.0.0.1:1' } } }, ws.id);
+      const fwStarted = await run<MockServerSummary>('mock.server.start', { id: forwarding.id }, ws.id);
+      const answered = await (await fetch(`${fwStarted.url}/anything`)).text();
+      const fwCaptured = (await run<MockCapturedRequest[]>('mock.request.list', { serverId: forwarding.id }, ws.id))[0];
+      check(
+        'mock: a failed forward answers and captures the forward URL without its password',
+        answered.includes('Forward failed') && !answered.includes('fw-pass-12345') && fwCaptured?.response?.body.includes('Forward failed') === true && !JSON.stringify(fwCaptured).includes('fw-pass-12345'),
+        { answered: answered.slice(0, 200) },
+      );
+      await run('mock.server.delete', { id: forwarding.id }, ws.id);
+    }
+
     // Starting by itself: a server a cloned repository ships with autoStart listens only once the user started it here,
     // as it is defined now; an agent never approves one.
     {

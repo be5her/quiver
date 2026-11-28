@@ -195,6 +195,58 @@ const section: SmokeSection = async ({ host, check, run, ws, rpc, toolNames }) =
   }
   const agentSaved = (await run<RunnerTask[]>('runner.task.list', {}, ws.id)).some((t) => t.name === 'agent');
   check('runner: a blocked agent save wrote nothing', !agentSaved);
+
+  // ---------- what an agent reads of a task's credential env, and what the output shows ----------
+  const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+  const env = [
+    { id: 'n', key: 'ELECTRON_RUN_AS_NODE', value: '1', enabled: true },
+    { id: 'p', key: 'DB_PASSWORD', value: 'rn-pw-12345', enabled: true },
+  ];
+  const maskedTask = await run<RunnerTask>('runner.task.save', { task: { name: 'masked', command: `"${process.execPath}" -e "console.log('pw=' + process.env.DB_PASSWORD)"`, env } }, ws.id);
+  const agentTask = await asAgent('runner.task.get', { id: maskedTask.id });
+  const uiTask = await run<RunnerTask>('runner.task.get', { id: maskedTask.id }, ws.id);
+  check(
+    'runner agent masks: runner_task_get masks a credential-named env value, the UI shows it',
+    agentTask.ok && !JSON.stringify(agentTask.result).includes('rn-pw-12345') && (agentTask.result as RunnerTask).env[1].value === '••••••••' && uiTask.env[1].value === 'rn-pw-12345',
+    agentTask.ok ? (agentTask.result as RunnerTask).env : agentTask.error,
+  );
+  const permsBefore = host.config.get().mcp;
+  await run('config.update', { patch: { mcp: { ...permsBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+  try {
+    const file = path.join(ws.path, '.quiver', 'runner', `${maskedTask.id}.json`);
+    const before = await fs.readFile(file, 'utf8');
+    const back = await asAgent('runner.task.save', { task: agentTask.ok ? agentTask.result : {} });
+    check('runner agent masks: an agent saving back the task it read changes nothing on disk', back.ok && (await fs.readFile(file, 'utf8')) === before, back.ok || back.error);
+  } finally {
+    await run('config.update', { patch: { mcp: { ...host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
+  }
+  await run('runner.proc.start', { taskId: maskedTask.id }, ws.id);
+  let printed: RunnerOutputChunk | null = null;
+  await until(async () => {
+    printed = await run<RunnerOutputChunk>('runner.proc.output', { taskId: maskedTask.id, after: 0, limit: 100 }, ws.id);
+    return printed.lines.some((l) => l.text.startsWith('pw='));
+  }, 15_000);
+  const lines = (printed as RunnerOutputChunk | null)?.lines.map((l) => l.text) ?? [];
+  const agentOutput = await asAgent('runner.proc.output', { taskId: maskedTask.id, after: 0, limit: 100 });
+  const agentLines = agentOutput.ok ? (agentOutput.result as RunnerOutputChunk).lines.map((l) => l.text) : [];
+  const agentWait = await asAgent('runner.proc.wait', { taskId: maskedTask.id, pattern: 'pw=•', timeoutMs: 2000 });
+  const waited = agentWait.ok ? (agentWait.result as { matched: boolean; line?: { text: string } }) : null;
+  // An agent's pattern sees the line as the agent reads it: matching the secret itself would let it binary-search it.
+  const probe = await asAgent('runner.proc.wait', { taskId: maskedTask.id, pattern: 'pw=rn-pw', timeoutMs: 300 });
+  const probed = probe.ok ? (probe.result as { matched: boolean; timedOut: boolean }) : null;
+  const userWait = await run<{ matched: boolean }>('runner.proc.wait', { taskId: maskedTask.id, pattern: 'pw=rn-pw', timeoutMs: 2000 }, ws.id);
+  // Recorded as printed (the user's view, ready patterns); masked only where an agent reads it, its pattern matched against the line as it reads it.
+  check(
+    'runner: the output keeps a credential-named env value for the user and masks it for runner_proc_output and runner_proc_wait',
+    lines.includes('pw=rn-pw-12345') && agentLines.includes('pw=••••••••') && !agentLines.some((l) => l.includes('rn-pw-12345')) && waited?.matched === true && waited.line?.text === 'pw=••••••••',
+    { ui: lines, agent: agentLines, wait: waited ?? (agentWait.ok ? null : agentWait.error) },
+  );
+  check(
+    'runner: an agent pattern on runner_proc_wait never matches the secret as printed; the user wait still does',
+    probed?.matched === false && userWait.matched === true,
+    { agent: probed ?? (probe.ok ? null : probe.error), user: userWait },
+  );
+  await run('runner.task.delete', { id: maskedTask.id }, ws.id);
 };
 
 export default section;

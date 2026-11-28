@@ -33,6 +33,8 @@ A stored API key is bound on this machine to the origin it was set for: when you
 
 ## Agents
 
+An error Metabase answered with has the connection's API key scrubbed where it is built, so no command returns it, `metabase_session` and `metabase_connection_test` among them.
+
 Allowed:
 - `metabase_connection_list`, `metabase_connection_get` and `metabase_connection_test`
 - `metabase_session`, which says whether this machine can reach the server and as whom

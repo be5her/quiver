@@ -1,6 +1,7 @@
 import { maskArguments, type AgentCallDecision } from './approvals';
 import { QuiverError } from './errors';
 import { decideAgentPermission, workspaceRulesFor } from './permissions';
+import { scrubDeep, scrubText } from './redact';
 import type { AnyZodObject, CommandActionsInfo, CommandContext, CommandDefinition, CommandMeta, ModuleMain } from './types';
 
 /** Filled in by `execute` for an `mcp` call: how the call got past the permissions, or why it did not. */
@@ -108,7 +109,30 @@ export class CommandRegistry {
     // Agents only: the UI is the user, and the CLI is the user's own process.
     if (ctx.caller !== 'mcp') return (await command.handler(parsed.data, ctx)) as O;
     const mutatingAuthorized = await this.authorize(command, parsed.data, ctx, trace);
-    return (await command.handler(parsed.data, { ...ctx, mutatingAuthorized })) as O;
+    const callCtx: CommandContext = { ...ctx, mutatingAuthorized };
+    let result: unknown;
+    try {
+      result = await command.handler(parsed.data, callCtx);
+    } catch (err) {
+      // A scrubber that fails itself never lets the error through as it was: the default scrub still applies.
+      let scrubbed: unknown = err;
+      if (command.scrubError) {
+        try {
+          scrubbed = await command.scrubError(err, parsed.data, callCtx);
+        } catch {
+          scrubbed = err;
+        }
+      }
+      throw scrubAgentError(scrubbed);
+    }
+    // Secrets are masked for agents: what the command returns of a saved definition, by its own redactor.
+    if (!command.redact) return result as O;
+    try {
+      return (await command.redact(result, parsed.data, callCtx)) as O;
+    } catch {
+      // Fails closed: a result its redactor could not mask is never handed over, nor what the redactor's error quotes.
+      throw new QuiverError('INTERNAL', `The result of ${id} could not be masked for an agent, so it is not returned`);
+    }
   }
 
   /**
@@ -186,6 +210,25 @@ export class CommandRegistry {
     if (outcome.reason === 'cancelled') refuse('cancelled', 'cancelled', `Command ${what} stopped waiting for the user's approval because the call was cancelled.`, actionDetails);
     return refuse('denied', 'denied', `The user denied ${what}.`, actionDetails);
   }
+}
+
+/**
+ * An error as an agent gets it: the credentials of every URL in its message and in the strings of its details masked
+ * (a password before `@`, credential query parameters), and `values` scrubbed. Its code (and for a plain Error its
+ * name) stays, so the agent still learns what went wrong.
+ */
+export function scrubAgentError(err: unknown, values: string[] = []): unknown {
+  if (err instanceof QuiverError) {
+    return new QuiverError(err.code, scrubText(err.message, values), err.details === undefined ? undefined : scrubDeep(err.details, values));
+  }
+  if (err instanceof Error) {
+    const message = scrubText(err.message, values);
+    if (message === err.message) return err;
+    const scrubbed = new Error(message);
+    scrubbed.name = err.name;
+    return scrubbed;
+  }
+  return typeof err === 'string' ? scrubText(err, values) : err;
 }
 
 /** Typed helper so module authors get inference on `handler` from `input`. */

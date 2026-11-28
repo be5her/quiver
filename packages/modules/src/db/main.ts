@@ -36,12 +36,18 @@ import {
   redisCommandsAction,
   redisScriptIsReadOnly,
   reorderDbConnections,
+  scrubAgentError,
+  scrubDeep,
+  scrubText,
+  secretMatcher,
+  withSecretsDropped,
   scriptAction,
   scriptIsReadOnly,
   tableEditsAction,
   usesVariables,
   withSchemaFilter,
   type CommandContext,
+  type CommandDefinition,
   type DbConnection,
   type DbConnectionDraft,
   type DbConnectionSummary,
@@ -62,7 +68,8 @@ import {
 import { z } from 'zod';
 import { approveAutoRun, forgetAutoRun } from '../auto-run';
 import { bindSecret, forgetSecret } from '../secret-binding';
-import { COLLECTIONS, DriverPool, HISTORY_LOG, connectionOrder, explainAccessError, getConnection, hasPassword, listConnections, resolvedConnection, tunnelAutoRunSpec, withTemporaryDriver, writePassword, type DriverPassword } from './connections';
+import { COLLECTIONS, DriverPool, HISTORY_LOG, connectionOrder, explainAccessError, getConnection, hasPassword, listConnections, readPassword, resolvedConnection, tunnelAutoRunSpec, withTemporaryDriver, writePassword, type DriverPassword } from './connections';
+import { agentSecretValues } from '../api/env';
 import { grafanaSessions } from '../grafana/sessions';
 import { loginForUse } from '../teleport/runtime';
 import { grafanaRedisDatasources, type Driver, type RedisDriverApi } from './drivers';
@@ -158,9 +165,11 @@ function dialled(c: DbConnection): Omit<DbConnection, 'id' | 'name' | 'productio
  * secrets, which would be sent to wherever the draft points). A stored connection dialled as it is
  * saved, or only renamed, is none of these.
  */
-async function draftNeedsMutations(w: WorkspaceApi, draft: DbConnectionDraft, password: string | undefined, clearPassword = false): Promise<boolean> {
-  const stored = draft.id ? await w.store.get<DbConnection>(COLLECTIONS.connections, draft.id) : undefined;
+async function draftNeedsMutations(w: WorkspaceApi, given: DbConnectionDraft, password: string | undefined, clearPassword = false): Promise<boolean> {
+  const stored = given.id ? await w.store.get<DbConnection>(COLLECTIONS.connections, given.id) : undefined;
   const existing = stored ? DbConnectionSchema.parse(stored) : undefined;
+  // The access exactly as an agent was shown it (URL credentials masked) is the stored one, as the save keeps it.
+  const draft = existing && given.access && JSON.stringify(connectionForAgent(existing.access)) === JSON.stringify(given.access) ? { ...given, access: existing.access } : given;
   const parsed = DbConnectionSchema.safeParse({ ...(existing ?? newDbConnection(draft.kind)), ...draft, id: draft.id ?? 'draft', createdAt: 'draft', updatedAt: 'draft' });
   // The handler refuses what does not parse.
   if (!parsed.success) return false;
@@ -194,6 +203,34 @@ async function approveTunnel(ctx: CommandContext, connection: DbConnection, save
 
 const ConnectionIdInput = z.object({ connectionId: z.string().describe('Id of a saved connection (see db.connection.list)') });
 
+/**
+ * What an agent reads of a connection: the credentials of the URLs in it masked (a tunnel command, a Grafana URL). A
+ * password is never in it: it is stored encrypted on this machine.
+ */
+function connectionForAgent<T>(result: T): T {
+  return scrubDeep(result);
+}
+
+/**
+ * What an agent's error from a db command is scrubbed with: the stored password of the connection it names (and a
+ * password it passed), and the secret variables a connection's fields resolve from. A driver's error can quote them.
+ */
+async function dbErrorSecrets(ctx: CommandContext, input: unknown): Promise<string[]> {
+  const w = ws(ctx);
+  const given = (input ?? {}) as { id?: unknown; connectionId?: unknown; connection?: { id?: unknown }; password?: unknown };
+  const out = await agentSecretValues(w, ctx.host).catch(() => [] as string[]);
+  for (const id of new Set([given.connectionId, given.id, given.connection?.id])) {
+    if (typeof id === 'string' && id) out.push(await readPassword(w, ctx.host, id).catch(() => ''));
+  }
+  if (typeof given.password === 'string') out.push(given.password);
+  return out.filter(Boolean);
+}
+
+/** Every db command's errors, as an agent gets them, scrubbed with `dbErrorSecrets` (the registry masks URL credentials on top). */
+function withDbErrorScrub(commands: CommandDefinition[]): CommandDefinition[] {
+  return commands.map((command) => (command.scrubError ? command : { ...command, scrubError: async (err: unknown, input: unknown, ctx: CommandContext) => scrubAgentError(err, await dbErrorSecrets(ctx, input)) }));
+}
+
 // ---------- connections ----------
 
 const connectionList = defineCommand({
@@ -208,6 +245,7 @@ const connectionList = defineCommand({
     const all = await listConnections(w);
     return (kind ? all.filter((c) => c.kind === kind) : all).map((c) => ({ ...c, connected: pool.isOpen(w.id, c.id), inTransaction: pool.isInTransaction(w.id, c.id) }));
   },
+  redact: connectionForAgent,
 });
 
 const connectionGet = defineCommand({
@@ -217,6 +255,7 @@ const connectionGet = defineCommand({
   scope: 'workspace',
   input: z.object({ id: z.string() }),
   handler: async ({ id }, ctx) => getConnection(ws(ctx), id),
+  redact: connectionForAgent,
 });
 
 const connectionSave = defineCommand({
@@ -232,9 +271,16 @@ const connectionSave = defineCommand({
   }),
   // A new tunnel command starts a process, and repointing a connection with a stored password would send it elsewhere.
   mutating: async ({ connection, password, clearPassword }, ctx) => draftNeedsMutations(ws(ctx), connection, password, clearPassword),
-  handler: async ({ connection, password, clearPassword }, ctx): Promise<DbConnectionSummary> => {
+  handler: async ({ connection: given, password, clearPassword }, ctx): Promise<DbConnectionSummary & { secretsDropped?: string[] }> => {
     const w = ws(ctx);
-    const existing = connection.id ? await w.store.get<DbConnection>(COLLECTIONS.connections, connection.id) : undefined;
+    const stored = given.id ? await w.store.get<DbConnection>(COLLECTIONS.connections, given.id) : undefined;
+    // Read through the schema, as the input is: a file written with another key order or without a default still
+    // compares equal to what the agent was shown and saves back.
+    const parsedStored = stored ? DbConnectionSchema.safeParse(stored) : null;
+    const existing = parsedStored?.success ? parsedStored.data : stored;
+    // An agent read the access with its URL credentials masked: saving exactly that back keeps the stored one.
+    const keepAccess = ctx.caller === 'mcp' && existing?.access && given.access && JSON.stringify(connectionForAgent(existing.access)) === JSON.stringify(given.access);
+    const connection = keepAccess ? { ...given, access: existing.access } : given;
     const ts = nowIso();
     const merged: DbConnection = checkedAccess(
       DbConnectionSchema.parse({
@@ -257,8 +303,11 @@ const connectionSave = defineCommand({
       await bindSecret(ctx, 'db-secret', merged.id, async () => dbSecretTarget(await resolvedConnection(merged, w, ctx.host)));
     }
     await pool.close(w.id, merged.id, ctx.host, { immediate: false });
-    return getConnection(w, merged.id);
+    const summary = await getConnection(w, merged.id);
+    // An agent's save that changed the access keeps the masks it was shown: the stored credentials they replaced, named.
+    return ctx.caller === 'mcp' && existing ? withSecretsDropped(summary, existing, merged) : summary;
   },
+  redact: connectionForAgent,
 });
 
 const connectionReorder = defineCommand({
@@ -507,6 +556,15 @@ const schemaSearch = defineCommand({
       if (matches.length >= limit) break;
     }
     return { matches: matches.slice(0, limit), errors };
+  },
+  // Driver errors land in the result, not in a thrown error: scrubbed for agents as `withDbErrorScrub` scrubs errors,
+  // with the stored password of each connection that failed.
+  redact: async (result, input, ctx) => {
+    if (!result.errors.length) return result;
+    const values = await dbErrorSecrets(ctx, input);
+    for (const id of new Set(result.errors.map((e) => e.connectionId))) values.push(await readPassword(ws(ctx), ctx.host, id).catch(() => ''));
+    const matcher = secretMatcher(values.filter(Boolean));
+    return { ...result, errors: result.errors.map((e) => ({ ...e, message: scrubText(e.message, matcher) })) };
   },
 });
 
@@ -941,7 +999,7 @@ const redisInfo = defineCommand({
 export const dbModule = defineModule({
   id: 'db',
   collections: { [COLLECTIONS.connections]: DbConnectionSchema, [COLLECTIONS.queries]: SavedQuerySchema },
-  commands: [
+  commands: withDbErrorScrub([
     connectionList,
     connectionGet,
     connectionSave,
@@ -975,6 +1033,6 @@ export const dbModule = defineModule({
     grafanaSession,
     grafanaSignIn,
     grafanaRedisSources,
-  ],
+  ]),
   onWorkspaceClose: (workspace, host) => pool.closeWorkspace(workspace.id, host),
 });

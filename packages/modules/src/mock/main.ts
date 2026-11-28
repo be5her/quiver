@@ -4,7 +4,17 @@ import {
   MockServerDraftSchema,
   MockServerSchema,
   QuiverError,
+  capturedSecretValues,
   compact,
+  redactCapturedRequest,
+  redactMockRoute,
+  redactMockServer,
+  redactReplayResult,
+  restoreMaskedMockRoute,
+  restoreMaskedMockServer,
+  scrubAgentError,
+  urlScrubValues,
+  withSecretsDropped,
   defineCommand,
   defineModule,
   matchPath,
@@ -27,6 +37,7 @@ import {
 } from '@quiver/core';
 import { fetch as undiciFetch } from 'undici';
 import { z } from 'zod';
+import { agentSecretValues } from '../api/env';
 import { approveAutoRun, autoRunEnabled, forgetAutoRun, mayAutoRun } from '../auto-run';
 import { MockRuntime, pickPort } from './server';
 
@@ -104,6 +115,19 @@ async function saveServer(ctx: CommandContext, draft: MockServerDraft, byHand = 
   return runtime.summary(w, merged);
 }
 
+/** What captured requests are scrubbed with for an agent, besides their own credentials: the workspace's secret variables and the credentials of the server's forward URL. */
+async function captureSecrets(ctx: CommandContext, serverId: string): Promise<string[]> {
+  const stored = await ws(ctx).store.get<MockServer>(MOCK_COLLECTION, serverId).catch(() => undefined);
+  const parsed = stored ? MockServerSchema.safeParse(stored) : null;
+  const forward = parsed?.success && parsed.data.fallback.type === 'forward' ? urlScrubValues(parsed.data.fallback.url) : [];
+  return [...forward, ...(await agentSecretValues(ws(ctx), ctx.host))];
+}
+
+/** A captured request as an agent reads it (`redactCapturedRequest`), with the workspace's secret variables and the forward URL's credentials scrubbed from it too. */
+async function capturedForAgent(ctx: CommandContext, serverId: string, request: MockCapturedRequest): Promise<MockCapturedRequest> {
+  return redactCapturedRequest(request, await captureSecrets(ctx, serverId));
+}
+
 const ServerIdInput = z.object({ serverId: z.string().describe('Id of a mock server (see mock.server.list)') });
 
 // ---------- servers ----------
@@ -118,6 +142,7 @@ const serverList = defineCommand({
     const w = ws(ctx);
     return Promise.all((await listServers(w)).map((s) => runtime.summary(w, s)));
   },
+  redact: (summaries) => summaries.map(redactMockServer),
 });
 
 const serverGet = defineCommand({
@@ -127,16 +152,26 @@ const serverGet = defineCommand({
   scope: 'workspace',
   input: z.object({ id: z.string() }),
   handler: async ({ id }, ctx) => runtime.summary(ws(ctx), await getServer(ws(ctx), id)),
+  redact: redactMockServer,
 });
 
 const serverSave = defineCommand({
   id: 'mock.server.save',
   title: 'Save mock server',
   description:
-    'Creates or updates a mock server (omit id to create). Port 0 picks a random free port that no other Quiver mock server on this machine uses. Routes match in order, first enabled match wins; `:name` captures a path segment and a trailing `*` the rest. Response bodies and headers may use {{params.x}}, {{query.x}}, {{headers.x}}, {{body.field}} and {{$uuid}}. A running server picks up changes immediately; a new port or host restarts it.',
+    'Creates or updates a mock server (omit id to create). Port 0 picks a random free port that no other Quiver mock server on this machine uses. Routes match in order, first enabled match wins; `:name` captures a path segment and a trailing `*` the rest. Response bodies and headers may use {{params.x}}, {{query.x}}, {{headers.x}}, {{body.field}} and {{$uuid}}. A running server picks up changes immediately; a new port or host restarts it. For agents, headers shown masked (••••••••) keep their stored values only while the fallback keeps its `type` and (forwarding) its `url` exactly as shown; otherwise the masks are saved as written (`secretsDropped` in the answer names the fields whose stored secret they replaced, for the user to enter again) and the user has to enter those values again.',
   scope: 'workspace',
   input: z.object({ server: MockServerDraftSchema }),
-  handler: async ({ server }, ctx) => saveServer(ctx, server, true),
+  handler: async ({ server }, ctx) => {
+    // What an agent read had its credentials masked: saving it back keeps the stored ones.
+    const existing = ctx.caller === 'mcp' && server.id ? await ws(ctx).store.get<MockServer>(MOCK_COLLECTION, server.id) : undefined;
+    const parsed = existing ? MockServerSchema.safeParse(existing) : null;
+    const restored = parsed?.success ? restoreMaskedMockServer(parsed.data, server) : server;
+    const summary = await saveServer(ctx, restored, true);
+    // The stored secrets a save that restored nothing replaced with masks, named for the agent to pass on to the user.
+    return parsed?.success ? withSecretsDropped(summary, parsed.data, restored) : summary;
+  },
+  redact: redactMockServer,
 });
 
 const serverDelete = defineCommand({
@@ -167,6 +202,7 @@ const serverStart = defineCommand({
     await approveAutoRun(ctx, 'mock-server', server.id, () => mockAutoRunSpec(server));
     return runtime.start(ws(ctx), ctx.host, server);
   },
+  redact: redactMockServer,
 });
 
 const serverStop = defineCommand({
@@ -182,6 +218,7 @@ const serverStop = defineCommand({
     await runtime.stop(w, id);
     return runtime.summary(w, server);
   },
+  redact: redactMockServer,
 });
 
 // ---------- routes ----------
@@ -192,16 +229,21 @@ const routeSave = defineCommand({
   description: 'Adds or updates one route of a mock server (omit route.id to add). Position inserts a new route at that index; routes match in order.',
   scope: 'workspace',
   input: ServerIdInput.extend({ route: MockRouteDraftSchema, position: z.number().int().min(0).optional() }),
-  handler: async ({ serverId, route, position }, ctx) => {
+  handler: async ({ serverId, route: given, position }, ctx) => {
     const w = ws(ctx);
     const server = await getServer(w, serverId);
-    const existing = route.id ? server.routes.find((r) => r.id === route.id) : undefined;
+    const existing = given.id ? server.routes.find((r) => r.id === given.id) : undefined;
+    // What an agent read had its credentials masked: saving it back keeps the stored ones.
+    const route = ctx.caller === 'mcp' ? restoreMaskedMockRoute(existing, given) : given;
     const merged = MockRouteSchema.parse({ ...(existing ?? {}), ...compact(route), id: route.id ?? newId() });
     const routes = existing ? server.routes.map((r) => (r.id === merged.id ? merged : r)) : [...server.routes];
     if (!existing) routes.splice(position ?? routes.length, 0, merged);
     const summary = await saveServer(ctx, { ...server, routes });
-    return { route: merged, server: summary };
+    const result = { route: merged, server: summary };
+    // The stored header values an agent's save could not put back (a renamed header) replaced with masks, named.
+    return ctx.caller === 'mcp' && existing ? withSecretsDropped(result, { route: existing }, { route: merged }) : result;
   },
+  redact: ({ route, server, ...rest }) => ({ ...rest, route: redactMockRoute(route), server: redactMockServer(server) }),
 });
 
 const routeDelete = defineCommand({
@@ -216,6 +258,7 @@ const routeDelete = defineCommand({
     if (!server.routes.some((r) => r.id === routeId)) throw new QuiverError('NOT_FOUND', `Route ${routeId} not found`);
     return saveServer(ctx, { ...server, routes: server.routes.filter((r) => r.id !== routeId) });
   },
+  redact: redactMockServer,
 });
 
 // ---------- captured requests ----------
@@ -232,7 +275,13 @@ const requestList = defineCommand({
     method: z.string().optional(),
     path: z.string().optional().describe('Path pattern such as /hooks/:kind'),
   }),
-  handler: async ({ serverId, ...opts }, ctx) => runtime.requests(ws(ctx), await getServer(ws(ctx), serverId), opts),
+  handler: async ({ serverId, ...opts }, ctx) => {
+    const server = await getServer(ws(ctx), serverId);
+    // For an agent the path pattern looks at the requests as the agent reads them, redacted.
+    const values = ctx.caller === 'mcp' ? await captureSecrets(ctx, serverId) : null;
+    return runtime.requests(ws(ctx), server, { ...opts, ...(values ? { scrub: (r: MockCapturedRequest) => redactCapturedRequest(r, values) } : {}) });
+  },
+  redact: (requests, { serverId }, ctx) => Promise.all(requests.map((r) => capturedForAgent(ctx, serverId, r))),
 });
 
 const requestGet = defineCommand({
@@ -246,6 +295,7 @@ const requestGet = defineCommand({
     if (!found) throw new QuiverError('NOT_FOUND', `Captured request ${id} not found`);
     return found;
   },
+  redact: (request, { serverId }, ctx) => capturedForAgent(ctx, serverId, request),
 });
 
 const requestClear = defineCommand({
@@ -271,9 +321,13 @@ const requestWait = defineCommand({
   handler: async ({ serverId, timeoutMs, method, path }, ctx): Promise<{ request: MockCapturedRequest | null; timedOut: boolean }> => {
     const server = await getServer(ws(ctx), serverId);
     const wanted = method?.toUpperCase();
-    const request = await runtime.wait(ws(ctx), server, (r) => (!wanted || r.method === wanted) && (!path || matchPath(path, r.path) !== null), timeoutMs);
+    // For an agent the path pattern looks at the request as the agent reads it, redacted.
+    const values = ctx.caller === 'mcp' ? await captureSecrets(ctx, serverId) : null;
+    const pathOf = (r: MockCapturedRequest) => (values ? redactCapturedRequest(r, values).path : r.path);
+    const request = await runtime.wait(ws(ctx), server, (r) => (!wanted || r.method === wanted) && (!path || matchPath(path, pathOf(r)) !== null), timeoutMs);
     return { request, timedOut: request === null };
   },
+  redact: async (result, { serverId }, ctx) => ({ ...result, request: result.request && (await capturedForAgent(ctx, serverId, result.request)) }),
 });
 
 const requestReplay = defineCommand({
@@ -335,7 +389,19 @@ const requestReplay = defineCommand({
       clearTimeout(timer);
     }
   },
+  // The captured credentials went out again: an echo of them in the answer, or the URL in an error, is masked for an agent.
+  redact: async (result, { serverId, requestId }, ctx) => redactReplayResult(result, await replaySecrets(ctx, serverId, requestId)),
+  scrubError: async (err, { serverId, requestId }, ctx) => scrubAgentError(err, await replaySecrets(ctx, serverId, requestId)),
 });
+
+/** The credentials a replay sends again (those the captured request carried) and the workspace's secret variables. */
+async function replaySecrets(ctx: CommandContext, serverId: string, requestId: string): Promise<string[]> {
+  const w = ws(ctx);
+  const server = await w.store.get<MockServer>(MOCK_COLLECTION, serverId);
+  const parsed = server ? MockServerSchema.safeParse(server) : null;
+  const captured = parsed?.success ? await runtime.request(w, parsed.data, requestId) : undefined;
+  return [...(captured ? capturedSecretValues(captured) : []), ...(await agentSecretValues(w, ctx.host))];
+}
 
 export const mockModule = defineModule({
   id: 'mock',

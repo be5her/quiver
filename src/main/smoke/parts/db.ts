@@ -17,6 +17,76 @@ export default definePart({
     check('db: sqlite connection saved', sqlite.kind === 'sqlite' && sqlite.hasPassword === false && sqlite.file === 'data/smoke.db');
     const sqliteTest = await run<DbConnectionTest>('db.connection.test', { id: sqlite.id }, ws.id);
     check('db: sqlite connects', sqliteTest.ok && sqliteTest.serverVersion.startsWith('SQLite'), sqliteTest.serverVersion);
+
+    // An agent reads a tunnel command with the credentials of a URL in it masked; saving it back keeps the stored one.
+    {
+      const tunnel = await run<DbConnectionSummary>('db.connection.save', { connection: { kind: 'redis', name: 'smoke masked tunnel', access: { type: 'command', command: 'tunnel --via https://u:db-cmd-pw-1@bastion.test {port}' } } }, ws.id);
+      const agentGet = await host.invoke('db.connection.get', { id: tunnel.id }, { caller: 'mcp', workspaceId: ws.id });
+      const shownAccess = agentGet.ok ? (agentGet.result as DbConnectionSummary).access : null;
+      const file = path.join(folder, '.quiver', 'db-connections', `${tunnel.id}.json`);
+      const before = await fs.readFile(file, 'utf8').catch(() => '');
+      const back = await host.invoke('db.connection.save', { connection: { ...(agentGet.ok ? (agentGet.result as DbConnectionSummary) : {}), name: 'smoke masked tunnel renamed' } }, { caller: 'mcp', workspaceId: ws.id });
+      const after = await fs.readFile(file, 'utf8').catch(() => '');
+      check(
+        'db agent masks: db_connection_get masks URL credentials in a tunnel command, and an agent saving it back keeps the command',
+        shownAccess?.type === 'command' && shownAccess.command === 'tunnel --via https://u:••••••••@bastion.test {port}' && back.ok && !JSON.stringify(back.result).includes('db-cmd-pw-1') && before.includes('db-cmd-pw-1') && after.includes('db-cmd-pw-1') && after.includes('renamed'),
+        { shownAccess, back: back.ok || back.error, after: after.slice(0, 300) },
+      );
+      await run('db.connection.delete', { id: tunnel.id }, ws.id);
+    }
+
+    // A connection file written by hand (another key order, defaults left out): an agent's rename still keeps the
+    // credentials in its access, and an agent's save that changes the access names what the masks replaced.
+    {
+      const made = await run<DbConnectionSummary>('db.connection.save', { connection: { kind: 'redis', name: 'smoke hand-written', access: { type: 'command', command: 'tunnel --via https://u:db-hand-pw-1@bastion.test {port}' } } }, ws.id);
+      const file = path.join(folder, '.quiver', 'db-connections', `${made.id}.json`);
+      const written = JSON.parse(await fs.readFile(file, 'utf8')) as Record<string, unknown>;
+      const handWritten = { updatedAt: written.updatedAt, createdAt: written.createdAt, access: { command: 'tunnel --via https://u:db-hand-pw-1@bastion.test {port}', type: 'command' }, kind: 'redis', name: 'smoke hand-written', id: made.id };
+      await fs.writeFile(file, JSON.stringify(handWritten, null, 2));
+      const asAgent = { caller: 'mcp' as const, workspaceId: ws.id };
+      const shown = await host.invoke('db.connection.get', { id: made.id }, asAgent);
+      const renamed = await host.invoke('db.connection.save', { connection: { ...(shown.ok ? (shown.result as DbConnectionSummary) : {}), name: 'smoke hand-written renamed' } }, asAgent);
+      const afterRename = await fs.readFile(file, 'utf8');
+      check(
+        'db agent masks: an agent renaming a hand-written connection file (other key order, defaults left out) keeps the credentials in its access',
+        shown.ok && renamed.ok && afterRename.includes('db-hand-pw-1') && afterRename.includes('renamed') && !(renamed.result as { secretsDropped?: string[] }).secretsDropped,
+        { renamed: renamed.ok ? renamed.result : renamed.error, afterRename: afterRename.slice(0, 300) },
+      );
+      const permsBefore = host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...permsBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+      try {
+        const access = shown.ok ? (shown.result as DbConnectionSummary).access : null;
+        const changed = access?.type === 'command' ? { ...access, command: access.command.replace('bastion.test', 'other.test') } : access;
+        const repointed = await host.invoke('db.connection.save', { connection: { ...(shown.ok ? (shown.result as DbConnectionSummary) : {}), access: changed } }, asAgent);
+        check(
+          'db agent masks: an agent save that changes the access reports the credential the mask replaced (secretsDropped)',
+          repointed.ok && JSON.stringify((repointed.result as { secretsDropped?: string[] }).secretsDropped) === JSON.stringify(['access.command']) && !(await fs.readFile(file, 'utf8')).includes('db-hand-pw-1'),
+          repointed.ok ? repointed.result : repointed.error,
+        );
+      } finally {
+        await run('config.update', { patch: { mcp: { ...host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
+      }
+      await run('db.connection.delete', { id: made.id }, ws.id);
+    }
+
+    // db.schema.search reports unreachable connections in its result: their messages are scrubbed for agents with the
+    // secrets of every environment (not only the active one).
+    {
+      const secretHost = 'smoke-db-secret-host-4321.invalid';
+      const env = await run<{ id: string; name: string }>('api.environment.create', { name: 'smoke db inactive secrets' }, ws.id);
+      await run('api.environment.save', { environment: { ...env, variables: [{ id: 'h', key: 'dbHost', value: secretHost, enabled: true, secret: true }] } }, ws.id);
+      const unreachable = await run<DbConnectionSummary>('db.connection.save', { connection: { kind: 'mysql', name: 'smoke unreachable', host: secretHost, port: 3306 } }, ws.id);
+      const uiSearch = await run<{ errors: { message: string }[] }>('db.schema.search', { query: 'x', connectionId: unreachable.id }, ws.id);
+      const agentSearch = await host.invoke('db.schema.search', { query: 'x', connectionId: unreachable.id }, { caller: 'mcp', workspaceId: ws.id });
+      const agentErrors = agentSearch.ok ? (agentSearch.result as { errors: { message: string }[] }).errors : [];
+      check(
+        'db agent masks: db_schema_search scrubs the errors it reports with the secrets of every environment; the UI reads them as they are',
+        uiSearch.errors.some((e) => e.message.includes(secretHost)) && agentErrors.length === uiSearch.errors.length && !JSON.stringify(agentErrors).includes(secretHost),
+        { ui: uiSearch.errors, agent: agentSearch.ok ? agentErrors : agentSearch.error },
+      );
+      await run('db.connection.delete', { id: unreachable.id }, ws.id);
+      await run('api.environment.delete', { id: env.id }, ws.id);
+    }
     const seeded = await run<DbQueryResult[]>(
       'db.query.run',
       {

@@ -1,5 +1,6 @@
 import {
   QuiverError,
+  scrubText,
   datasetError,
   datasetToResult,
   mbqlTableQuery,
@@ -105,14 +106,18 @@ export async function metabaseRaw(host: HostApi, ws: WorkspaceApi, conn: Metabas
   const headers: Record<string, string> = { Accept: 'application/json', ...(contentType ? { 'Content-Type': contentType } : {}) };
 
   let res: MetabaseRawResponse;
+  /** The connection's own secret: what Metabase's answer is scrubbed of before an error quotes it (errors are returned inside results too). */
+  let secret = '';
+  const scrub = (text: string) => scrubText(text, secret ? [secret] : []);
   if (conn.auth === 'apikey') {
     const apiKey = await readApiKey(ws, host, conn.id);
+    secret = apiKey ?? '';
     if (!apiKey) throw new QuiverError('AUTH_REQUIRED', `"${conn.name}" has no API key on this machine. Ask the user to add one in the connection's tab in Quiver's Metabase view.`, { connectionId: conn.id });
     // The key only goes to the address the user set it for.
     await assertSecretBound(host, ws, 'metabase-secret', conn.id, metabaseSecretTarget(conn), conn.name, 'API key');
     res = await nodeFetch(`${base}${path}`, { method, headers: { ...headers, 'x-api-key': apiKey }, body, timeoutMs });
     if (res.status === 401 || res.status === 403) {
-      throw new QuiverError('AUTH_FAILED', `Metabase at ${hostOf(base)} refused the API key of "${conn.name}" (${res.status}): ${answerMessage(res.bytes.toString('utf8')) || 'revoked or mistyped'}`, { connectionId: conn.id });
+      throw new QuiverError('AUTH_FAILED', `Metabase at ${hostOf(base)} refused the API key of "${conn.name}" (${res.status}): ${scrub(answerMessage(res.bytes.toString('utf8'))) || 'revoked or mistyped'}`, { connectionId: conn.id });
     }
   } else {
     const web = await sessions.fetch(host, base, path, { method, body, contentType, timeoutMs, binary: init.binary, connectionId: conn.id });
@@ -120,7 +125,7 @@ export async function metabaseRaw(host: HostApi, ws: WorkspaceApi, conn: Metabas
   }
 
   if (res.status >= 200 && res.status < 300) return res;
-  const message = answerMessage(res.bytes.toString('utf8'));
+  const message = scrub(answerMessage(res.bytes.toString('utf8')));
   if (res.status === 404) throw new QuiverError('NOT_FOUND', `Metabase at ${hostOf(base)} has no ${path.split('?')[0]}${message ? `: ${message}` : ''}`);
   throw new QuiverError('REQUEST_FAILED', `Metabase answered ${res.status}${message ? `: ${message}` : ''}`, { status: res.status });
 }

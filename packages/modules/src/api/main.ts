@@ -33,8 +33,22 @@ import {
   newQuickRequest,
   redactHistoryEntry,
   redactLiteral,
-  redactRequest,
   redactSent,
+  redactCollection,
+  redactStoredRequest,
+  restoreMaskedCollection,
+  restoreMaskedProxyUrl,
+  restoreMaskedRequest,
+  secretMatcher,
+  maskCookie,
+  scrubAgentError,
+  scrubDeep,
+  scrubText,
+  urlScrubValues,
+  oauthClientBasicForms,
+  withSecretsDropped,
+  requestHoldsLiteralCredentials,
+  collectionHoldsLiteralCredentials,
   redactUrl,
   refuseInsecureForAgent,
   hopCarriesKnownSecret,
@@ -73,6 +87,7 @@ import {
   type ApiCollection,
   type ApiRequest,
   type ApiAuth,
+  type FormField,
   type OAuth2Auth,
   type JarCookie,
   type ApiResponse,
@@ -99,6 +114,7 @@ import {
   environmentSaveTouchesSecrets,
   variableOverwritesSecret,
   secretVariableValues,
+  agentSecretValues,
   secretVariableNames,
   setActiveEnvironmentId,
   listResolvedVariables,
@@ -253,13 +269,37 @@ function sendGuard(ctx: CommandContext, material: SecretMaterial, knownValues: (
 async function knownSecrets(ctx: CommandContext, resolved: ApiRequest, environmentId?: string | null): Promise<RedactUrlOptions> {
   return {
     names: resolved.auth.type === 'apikey' && resolved.auth.in === 'query' ? [resolved.auth.key] : [],
-    values: [...requestSecretValues(resolved), ...(await secretVariableValues(ws(ctx), ctx.host, environmentId))],
+    values: [
+      ...requestSecretValues(resolved),
+      ...secretFieldValues(resolved),
+      ...(await secretVariableValues(ws(ctx), ctx.host, environmentId)),
+      // What an agent reads is scrubbed of every environment's secrets, not only the one sent with: it can switch.
+      ...(ctx.caller === 'mcp' ? await agentSecretValues(ws(ctx), ctx.host).catch(() => [] as string[]) : []),
+    ],
   };
 }
 
-/** A response as an agent gets it: the known secrets scrubbed from its headers, body and the cookies it set. */
-function scrubForAgent(response: ApiResponse, known: RedactUrlOptions): ApiResponse {
-  return { ...scrubResponse(response, known), setCookies: response.setCookies.map((c) => scrubSecrets(c, known.values)) };
+/** The values of a urlencoded or multipart body's text fields named like a credential (`password`, `client_secret`). */
+function secretFieldValues(request: ApiRequest): string[] {
+  const b = request.body;
+  if (b.type !== 'urlencoded' && b.type !== 'form') return [];
+  return (b.fields as FormField[]).filter((f) => f.enabled && f.kind !== 'file' && isSecretName(f.key)).map((f) => f.value.trim()).filter(Boolean);
+}
+
+/** `Set-Cookie` headers with their values masked, as the history keeps them: the name and attributes say what was set. */
+function maskSetCookies(headers: [string, string][]): [string, string][] {
+  return headers.map(([name, value]): [string, string] => [name, name.trim().toLowerCase() === 'set-cookie' ? maskCookie(value) : value]);
+}
+
+/**
+ * A response as an agent gets it: the known secrets scrubbed from its headers, body and the cookies it set, and the
+ * values of the cookies it set masked (`keepCookies` leaves them, for a secret capture, whose value the agent never reads).
+ */
+function scrubForAgent(response: ApiResponse, known: RedactUrlOptions, keepCookies = false): ApiResponse {
+  const scrubbed = scrubResponse(response, known);
+  const setCookies = response.setCookies.map((c) => scrubSecrets(c, known.values));
+  if (keepCookies) return { ...scrubbed, setCookies };
+  return { ...scrubbed, headers: maskSetCookies(scrubbed.headers), setCookies: setCookies.map(maskCookie) };
 }
 
 interface CaptureOutcome {
@@ -284,12 +324,14 @@ async function runCaptures(ctx: CommandContext, request: ApiRequest, response: A
   const env = envId ? await getEnvironment(w, ctx.host, envId, true) : undefined;
   // An agent's send reads the response it is shown: unscrubbed, a capture into a plain variable would hand it a
   // secret the server echoed, to read back and send anywhere.
+  // A secret capture reads the cookies as set: what it reads goes into a stored secret, which the agent sees masked.
   const source = ctx.caller === 'mcp' ? scrubForAgent(response, known) : response;
+  const secretSource = ctx.caller === 'mcp' ? scrubForAgent(response, known, true) : response;
   const results: CapturedValue[] = captures.map((capture) => {
     const variable = capture.variable.trim();
     // Marked secret, named like a credential, or already secret in the environment: never in the committed file.
     const secret = captureIsSecret(capture, env?.variables);
-    const read = extractCapture(capture, source);
+    const read = extractCapture(capture, secret ? secretSource : source);
     return read.ok ? { variable, value: read.value, ok: true, secret } : { variable, value: null, ok: false, error: read.error, secret };
   });
   const secretsRead = results.filter((r) => r.ok && r.secret && r.value !== null).map((r) => r.value as string);
@@ -380,14 +422,34 @@ async function tokenFor(ctx: CommandContext, auth: OAuth2Auth, options: { insecu
  * request resolved to can be in any of them).
  */
 function errorForAgent(err: unknown, secrets: RedactUrlOptions): unknown {
-  if (!(err instanceof QuiverError)) return err;
+  // A plain Error (a failed fetch, a parser's) quotes URLs and values just the same.
+  if (!(err instanceof QuiverError)) return scrubAgentError(err, secrets.values ?? []);
   const details = err.details && typeof err.details === 'object' ? (err.details as { url?: unknown; redirects?: unknown }) : null;
   const masked = details && {
     ...details,
     ...(typeof details.url === 'string' ? { url: redactUrl(details.url, secrets) } : {}),
     ...(Array.isArray(details.redirects) ? { redirects: details.redirects.map((hop) => (typeof hop === 'string' ? redactUrl(hop, secrets) : hop)) } : {}),
   };
-  return new QuiverError(err.code, scrubSecrets(err.message, secrets.values), masked ?? err.details);
+  const kept = masked ?? err.details;
+  // Anything else the details quote (a body, the output of a server) is scrubbed the same way.
+  return new QuiverError(err.code, scrubText(err.message, secrets.values), kept === undefined ? undefined : scrubDeep(kept, secrets.values));
+}
+
+/**
+ * What an agent's error from a send (or an introspection) is scrubbed with when it came before the send's own
+ * try/catch (the OAuth 2.0 token request, a variable that would not resolve): the request's credentials as resolved,
+ * its OAuth client secret and token URL credentials, and the secret variables.
+ */
+async function sendErrorSecrets(ctx: CommandContext, request: () => Promise<ApiRequest>, environmentId?: string | null): Promise<string[]> {
+  const out = await agentSecretValues(ws(ctx), ctx.host).catch(() => [] as string[]);
+  try {
+    const { resolved } = await resolveRequest(ctx, await request(), environmentId);
+    out.push(...requestSecretValues(resolved), ...secretFieldValues(resolved));
+    if (resolved.auth.type === 'oauth2') out.push(...urlScrubValues(resolved.auth.tokenUrl), ...(resolved.auth.authUrl ? urlScrubValues(resolved.auth.authUrl) : []));
+  } catch {
+    // A request that cannot be read or resolved: the secret variables and the URL credentials still go.
+  }
+  return out;
 }
 
 // ---------- requests ----------
@@ -403,6 +465,7 @@ const requestList = defineCommand({
     const filtered = collectionId === undefined ? all : all.filter((r) => (r.collectionId ?? null) === collectionId);
     return filtered.sort((a, b) => a.name.localeCompare(b.name));
   },
+  redact: (requests) => requests.map(redactStoredRequest),
 });
 
 const requestGet = defineCommand({
@@ -415,9 +478,9 @@ const requestGet = defineCommand({
   handler: async ({ id, effective }, ctx) => {
     const request = await requireRequest(ws(ctx), id);
     if (!effective) return request;
-    const sent = await withInheritance(ws(ctx), request);
-    return { ...request, effective: ctx.caller === 'mcp' ? redactRequest(sent) : sent };
+    return { ...request, effective: await withInheritance(ws(ctx), request) };
   },
+  redact: (result) => ('effective' in result ? { ...redactStoredRequest(result), effective: redactStoredRequest(result.effective) } : redactStoredRequest(result)),
 });
 
 const requestCreate = defineCommand({
@@ -444,23 +507,31 @@ const requestCreate = defineCommand({
     });
     return ws(ctx).store.put(COLLECTIONS.requests, req);
   },
+  redact: redactStoredRequest,
 });
 
 const requestSave = defineCommand({
   id: 'api.request.save',
   title: 'Save API request',
-  description: 'Saves a full request definition (creates or replaces by id).',
+  description:
+    'Saves a full request definition (creates or replaces by id). For agents, the credentials shown masked (••••••••) keep their stored values only while the request still points where it did: the same `url` (exactly as shown), the same `collectionId` and the same kind of auth (an API key name and place, the OAuth 2.0 token and authorize URLs); then each mask left in the same slot (the same header, parameter or field row and key, not newly enabled; the same auth field) gets its value back. If any of those changed, nothing is restored: the masks are saved as written (`secretsDropped` in the answer names the fields whose stored secret they replaced, for the user to enter again), those credentials are gone from the request and the user has to enter them again.',
   scope: 'workspace',
   input: z.object({ request: ApiRequestSchema }),
-  handler: async ({ request }, ctx) => {
+  handler: async ({ request: given }, ctx) => {
+    // What an agent read had its credentials masked: saving it back keeps the stored ones.
+    const stored = ctx.caller === 'mcp' ? await ws(ctx).store.get<ApiRequest>(COLLECTIONS.requests, given.id) : undefined;
+    const request = ctx.caller === 'mcp' ? restoreMaskedRequest(stored, given) : given;
     // Not for an agent to leave behind for the user's next Send either.
     refuseInsecureForAgent(ctx.caller, request.options?.insecure);
     // Those prefixes mark a request that lives only in a tab (its sends tied to no saved request), so no new saved request may take one.
     if (isUnsavedRequestId(request.id) && !(await ws(ctx).store.get<ApiRequest>(COLLECTIONS.requests, request.id))) {
       throw new QuiverError('INVALID_INPUT', `A new request's id may not start with "quick-" or "history-"; leave those to unsaved tabs`);
     }
-    return ws(ctx).store.put(COLLECTIONS.requests, { ...request, updatedAt: nowIso() });
+    const saved = await ws(ctx).store.put(COLLECTIONS.requests, { ...request, updatedAt: nowIso() });
+    // The stored credentials a save that restored nothing replaced with masks, named for the agent to pass on to the user.
+    return stored ? withSecretsDropped(saved, stored, request) : saved;
   },
+  redact: redactStoredRequest,
 });
 
 const requestDuplicate = defineCommand({
@@ -474,18 +545,30 @@ const requestDuplicate = defineCommand({
     const ts = nowIso();
     return ws(ctx).store.put(COLLECTIONS.requests, { ...src, id: newId(), name: `${src.name} copy`, createdAt: ts, updatedAt: ts });
   },
+  redact: redactStoredRequest,
 });
 
 const requestMove = defineCommand({
   id: 'api.request.move',
   title: 'Move API request',
-  description: 'Moves a request into a collection (null for the root).',
+  description:
+    'Moves a request into a collection (null for the root). For agents, moving a request that holds credentials typed into it (not {{variables}}) to another collection, whose base URL it then goes to, needs the permission to change data.',
   scope: 'workspace',
   input: z.object({ id: z.string(), collectionId: z.string().nullable() }),
+  // Its literal credentials would go wherever the new collection's base URL points.
+  mutating: async ({ id, collectionId }, ctx) => {
+    try {
+      const req = await requireRequest(ws(ctx), id);
+      return (req.collectionId ?? null) !== collectionId && requestHoldsLiteralCredentials(req);
+    } catch {
+      return true;
+    }
+  },
   handler: async ({ id, collectionId }, ctx) => {
     const req = await requireRequest(ws(ctx), id);
     return ws(ctx).store.put(COLLECTIONS.requests, { ...req, collectionId, updatedAt: nowIso() });
   },
+  redact: redactStoredRequest,
 });
 
 const requestDelete = defineCommand({
@@ -621,6 +704,8 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
     error: null,
     request,
   };
+  /** The values of the jar's cookies the send carried, once it has a jar. */
+  let jarValues: string[] | undefined;
   const key = input.sendId ? inflightKey(w, input.sendId) : null;
   if (key && inflight.has(key)) throw new QuiverError('INVALID_INPUT', `A send with id ${input.sendId} is already running`);
   const controller = new AbortController();
@@ -631,6 +716,7 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
     // The cookie jar, unless the request or the call turns it off: cookies go out on every hop and answers' cookies are kept.
     // What an agent's send stores is marked as the agent's: it never counts as the user's secret (`userCookies`).
     const jar = options.cookies ? jarSession(await readJar(w, ctx.host), { byAgent: forAgent }) : null;
+    jarValues = jar?.sentValues;
     // A big download says how far it got (to the UI, which gives a sendId); a streamed body is handed to the stream registry.
     let streamId: string | undefined;
     const progress = input.sendId ? throttled(() => ctx.host.emit('api.changed', { workspaceId: w.id, reason: 'progress', sendId: input.sendId, received })) : null;
@@ -642,7 +728,7 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
             progress.call();
           }
         : undefined,
-      onStream: streams ? (kind, chunks) => (streamId = startStream(ctx, w.id, kind, chunks, controller)) : undefined,
+      onStream: streams ? (kind, chunks) => (streamId = startStream(ctx, w.id, kind, chunks, controller, () => [...(secrets.values ?? []), ...(jar?.sentValues ?? [])])) : undefined,
     }, network, guard);
     await trustAddressed();
     if (jar) {
@@ -653,14 +739,18 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
     entry.status = response.status;
     entry.durationMs = Math.round(response.timings.total);
     // Each hop's URL is one Quiver sent, so it can carry a secret the request resolved to, like `sent`; its headers are scrubbed like the response's.
-    const hopsForAgent = () => response.redirects.map((hop) => ({ ...hop, url: redactUrl(hop.url, secrets), location: redactUrl(hop.location, secrets), headers: scrubResponse({ headers: hop.headers, body: '', bodyEncoding: 'utf8' as const }, secrets).headers }));
+    // An agent never reads the values of the jar's cookies the send carried, wherever the server echoes them.
+    const forAgentSecrets = (): RedactUrlOptions => ({ ...secrets, values: [...(secrets.values ?? []), ...(jar?.sentValues ?? [])] });
+    const hopsForAgent = (known: RedactUrlOptions) =>
+      response.redirects.map((hop) => ({ ...hop, url: redactUrl(hop.url, known), location: redactUrl(hop.location, known), headers: maskSetCookies(scrubResponse({ headers: hop.headers, body: '', bodyEncoding: 'utf8' as const }, known).headers) }));
     if (streamId) {
       // Captures and checks read a whole body; a stream has none yet.
       response.streamId = streamId;
       if (!forAgent) return response;
-      return { ...scrubForAgent(response, secrets), url: redactUrl(response.url, secrets), redirects: hopsForAgent(), sent: redactSent(response.sent, secrets) };
+      const known = forAgentSecrets();
+      return { ...scrubForAgent(response, known), url: redactUrl(response.url, known), redirects: hopsForAgent(known), sent: redactSent(response.sent, known) };
     }
-    const captures = await runCaptures(ctx, request, response, input.environmentId, secrets);
+    const captures = await runCaptures(ctx, request, response, input.environmentId, forAgent ? forAgentSecrets() : secrets);
     if (captures) {
       response.captured = captures.captured;
       // What a secret capture read is a credential now: masked wherever this send is written down or handed to an agent.
@@ -673,22 +763,25 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
       entry.checks = checkSummary(checks);
     }
     // The response goes into the history too, small ones and unless the workspace turned it off, to open or compare later.
-    if (await w.getState<boolean>(KEEP_RESPONSES, true)) entry.response = toHistoryResponse(response, secrets.values ?? []);
+    if (await w.getState<boolean>(KEEP_RESPONSES, true)) entry.response = toHistoryResponse(response, [...(secrets.values ?? []), ...(jar?.sentValues ?? [])]);
     if (!forAgent) return response;
     // An agent gets the response with the known secrets scrubbed from its headers and body (a secret capture's value among them), as the history keeps it.
     const maskedCaptures = response.captured?.map((c) => (c.secret && c.value !== null ? { ...c, value: REDACTED } : c));
     // What a check read quotes the response, so a check on a token's JSON path would hand the agent the token.
-    const maskedChecks = response.checks ? scrubCheckResults(response.checks, secrets.values ?? []) : undefined;
-    return { ...scrubForAgent(response, secrets), url: redactUrl(response.url, secrets), redirects: hopsForAgent(), sent: redactSent(response.sent, secrets), ...(maskedCaptures ? { captured: maskedCaptures } : {}), ...(maskedChecks ? { checks: maskedChecks } : {}) };
+    const known = forAgentSecrets();
+    const maskedChecks = response.checks ? scrubCheckResults(response.checks, known.values ?? []) : undefined;
+    return { ...scrubForAgent(response, known), url: redactUrl(response.url, known), redirects: hopsForAgent(known), sent: redactSent(response.sent, known), ...(maskedCaptures ? { captured: maskedCaptures } : {}), ...(maskedChecks ? { checks: maskedChecks } : {}) };
   } catch (err) {
     entry.error = err instanceof Error ? err.message : String(err);
-    throw forAgent ? errorForAgent(err, secrets) : err;
+    throw forAgent ? errorForAgent(err, { ...secrets, values: [...(secrets.values ?? []), ...(jarValues ?? [])] }) : err;
   } finally {
     if (key) inflight.delete(key);
     // The log is a plain file: credentials typed into the request, and secrets the URL resolved to, are masked before they reach it.
-    const masked = redactHistoryEntry(entry, secrets);
+    // The values of the jar's cookies the send carried are masked in it too, wherever the server echoed them.
+    const recordKnown: RedactUrlOptions = { ...secrets, values: [...(secrets.values ?? []), ...(jarValues ?? [])] };
+    const masked = redactHistoryEntry(entry, recordKnown);
     // A run keeps more than the entry (check results); it gets the secrets to mask them the same way.
-    recorded?.(masked, secrets.values ?? []);
+    recorded?.(masked, recordKnown.values ?? []);
     if (input.record !== false) {
       await historyReady.get(w.id);
       await withHistory(w, async () => {
@@ -727,6 +820,8 @@ const requestSend = defineCommand({
   beforeApproval: (input, ctx) => refuseInsecureSend(ctx, input),
   input: SendInput,
   handler: (input, ctx) => sendRequest(ctx, input),
+  // The OAuth 2.0 token request (and the resolving) runs before the send's own try/catch: its error is scrubbed here.
+  scrubError: async (err, input, ctx) => errorForAgent(err, { values: await sendErrorSecrets(ctx, () => requestToSend(ws(ctx), input), input.environmentId) }),
 });
 
 /** Sends that were given a sendId, by workspace and id, so api.request.cancel can stop them. */
@@ -826,6 +921,12 @@ const oauthToken = defineCommand({
     }
   },
   beforeApproval: async (input, ctx) => refuseInsecureForAgent(ctx.caller, (await oauthFor(ctx, input).catch(() => null))?.insecure),
+  // The token URL an error names, and the server's answer it quotes, may hold the client secret or a secret variable.
+  scrubError: async (err, input, ctx) => {
+    const found = await oauthFor(ctx, input).catch(() => null);
+    const values = [...(found ? [found.auth.clientSecret, ...oauthClientBasicForms(found.auth.clientId, found.auth.clientSecret), ...urlScrubValues(found.auth.tokenUrl)] : []), ...(await agentSecretValues(ws(ctx), ctx.host))];
+    return scrubAgentError(err, values);
+  },
   input: OAuthRefInput.extend({ force: z.boolean().optional() }),
   handler: async (input, ctx) => {
     const { auth, insecure } = await oauthFor(ctx, input);
@@ -850,6 +951,12 @@ const oauthStatusCommand = defineCommand({
   scope: 'workspace',
   input: OAuthRefInput,
   handler: async (input, ctx) => oauthStatus(ws(ctx), ctx.host, (await oauthFor(ctx, input)).auth),
+  // An auth that will not resolve names what it could not read: the client secret and token URL credentials are scrubbed.
+  scrubError: async (err, input, ctx) => {
+    const found = await oauthFor(ctx, input).catch(() => null);
+    const values = [...(found ? [found.auth.clientSecret, ...oauthClientBasicForms(found.auth.clientId, found.auth.clientSecret), ...urlScrubValues(found.auth.tokenUrl)] : []), ...(await agentSecretValues(ws(ctx), ctx.host))];
+    return scrubAgentError(err, values);
+  },
 });
 
 const oauthClear = defineCommand({
@@ -868,10 +975,6 @@ const oauthClear = defineCommand({
 
 // ---------- cookie jar ----------
 
-function jarForCaller(ctx: CommandContext, jar: JarCookie[]): JarCookie[] {
-  return ctx.caller === 'mcp' ? jar.map((c) => ({ ...c, value: REDACTED })) : jar;
-}
-
 const cookieList = defineCommand({
   id: 'api.cookie.list',
   title: 'List cookies',
@@ -882,8 +985,9 @@ const cookieList = defineCommand({
   handler: async ({ url }, ctx) => {
     const jar = await readJar(ws(ctx), ctx.host);
     const list = url ? cookiesFor(jar, url, Date.now()) : [...jar].sort((a, b) => a.domain.localeCompare(b.domain) || a.path.localeCompare(b.path) || a.name.localeCompare(b.name));
-    return jarForCaller(ctx, list);
+    return list;
   },
+  redact: (jar: JarCookie[]) => jar.map((c) => ({ ...c, value: REDACTED })),
 });
 
 const cookieSet = defineCommand({
@@ -996,6 +1100,8 @@ const graphqlIntrospect = defineCommand({
       throw errorForAgent(err, secrets);
     }
   },
+  // The OAuth 2.0 step (and the resolving) runs before the handler's own try/catch.
+  scrubError: async (err, input, ctx) => errorForAgent(err, { values: await sendErrorSecrets(ctx, () => requestFrom(ctx, input), input.environmentId) }),
 });
 
 const graphqlSchema = defineCommand({
@@ -1012,6 +1118,8 @@ const graphqlSchema = defineCommand({
     const doc = await readSchema(ws(ctx), graphqlEndpoint((await prepareRequest(resolved)).url));
     return doc && ctx.caller === 'mcp' ? { ...doc, url: redactUrl(doc.url, await knownSecrets(ctx, resolved, input.environmentId)) } : doc;
   },
+  // A `url` looked up directly is masked too: its credentials and the secret variables it may have resolved.
+  redact: async (doc, _input, ctx) => doc && { ...doc, url: redactUrl(doc.url, { values: await agentSecretValues(ws(ctx), ctx.host) }) },
 });
 
 // ---------- collections ----------
@@ -1023,6 +1131,7 @@ const collectionList = defineCommand({
   scope: 'workspace',
   input: z.object({}),
   handler: async (_i, ctx) => (await listCollections(ws(ctx))).sort((a, b) => a.name.localeCompare(b.name)),
+  redact: (collections) => collections.map(redactCollection),
 });
 
 const collectionGet = defineCommand({
@@ -1036,24 +1145,65 @@ const collectionGet = defineCommand({
     if (!col) throw new QuiverError('NOT_FOUND', `Collection ${id} not found`);
     return col;
   },
+  redact: redactCollection,
 });
 
 const collectionSave = defineCommand({
   id: 'api.collection.save',
   title: 'Save API collection',
   description:
-    'Saves a collection: name, parent, and what the requests inside inherit. `baseUrl` prefixes request URLs that start with "/" (the nearest non-empty one wins); `headers` are sent below those of the collections above, a request\'s own header of the same name winning; `auth` is used by requests whose auth is `inherit` (`inherit` here passes on the parent\'s).',
+    'Saves a collection: name, parent, and what the requests inside inherit. For agents, masked credentials (••••••••) keep their stored values only while `baseUrl` (exactly as shown), `parentId` and the kind of auth are unchanged; otherwise the masks are saved as written (`secretsDropped` in the answer names the fields whose stored secret they replaced, for the user to enter again) and the user has to enter those credentials again. `baseUrl` prefixes request URLs that start with "/" (the nearest non-empty one wins); `headers` are sent below those of the collections above, a request\'s own header of the same name winning; `auth` is used by requests whose auth is `inherit` (`inherit` here passes on the parent\'s).',
   scope: 'workspace',
   input: z.object({ collection: ApiCollectionSchema }),
-  handler: async ({ collection }, ctx) => {
+  // A new base URL or parent sends the literal credentials of the collection and of everything inside it elsewhere.
+  mutating: async ({ collection: given }, ctx) => {
+    try {
+      const w = ws(ctx);
+      const collections = await w.store.list<ApiCollection>(COLLECTIONS.collections);
+      const stored = collections.find((c) => c.id === given.id);
+      if (!stored) return false;
+      const repointed = (given.baseUrl ?? '') !== (stored.baseUrl ?? '') && given.baseUrl !== redactCollection(stored).baseUrl;
+      if (!repointed && (given.parentId ?? null) === (stored.parentId ?? null)) return false;
+      return await treeHoldsLiteralCredentials(w, collections, stored.id);
+    } catch {
+      return true;
+    }
+  },
+  handler: async ({ collection: given }, ctx) => {
     const w = ws(ctx);
     const collections = await listCollections(w);
+    // What an agent read had its credentials masked: saving it back keeps the stored ones.
+    const stored = ctx.caller === 'mcp' ? collections.find((c) => c.id === given.id) : undefined;
+    const collection = ctx.caller === 'mcp' ? restoreMaskedCollection(stored, given) : given;
     const parentId = collection.parentId ?? null;
     if (parentId !== null && !collections.some((c) => c.id === parentId)) throw new QuiverError('NOT_FOUND', `Collection ${parentId} not found`);
     if (!canMoveCollection(collections, collection.id, parentId)) throw new QuiverError('INVALID_INPUT', `"${collection.name}" cannot go inside itself or one of its own sub-collections`);
-    return w.store.put(COLLECTIONS.collections, { ...collection, parentId });
+    const saved = await w.store.put(COLLECTIONS.collections, { ...collection, parentId });
+    // The stored credentials a save that restored nothing replaced with masks, named for the agent to pass on to the user.
+    return stored ? withSecretsDropped(saved, stored, collection) : saved;
   },
+  redact: redactCollection,
 });
+
+/**
+ * Whether a collection, a sub-collection of it or a request in any of them holds literal credentials: what moving or
+ * repointing it sends elsewhere.
+ */
+async function treeHoldsLiteralCredentials(w: WorkspaceApi, collections: ApiCollection[], rootId: string): Promise<boolean> {
+  const tree = new Set<string>([rootId]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const c of collections) {
+      if (c.parentId && tree.has(c.parentId) && !tree.has(c.id)) {
+        tree.add(c.id);
+        grew = true;
+      }
+    }
+  }
+  if (collections.some((c) => tree.has(c.id) && collectionHoldsLiteralCredentials(c))) return true;
+  const requests = await w.store.list<ApiRequest>(COLLECTIONS.requests);
+  return requests.some((r) => r.collectionId && tree.has(r.collectionId) && requestHoldsLiteralCredentials(r));
+}
 
 const collectionCreate = defineCommand({
   id: 'api.collection.create',
@@ -1062,6 +1212,7 @@ const collectionCreate = defineCommand({
   scope: 'workspace',
   input: z.object({ name: z.string().min(1), parentId: z.string().nullable().optional() }),
   handler: async ({ name, parentId }, ctx) => ws(ctx).store.put(COLLECTIONS.collections, newCollection(name, parentId ?? null)),
+  redact: redactCollection,
 });
 
 const collectionRename = defineCommand({
@@ -1075,14 +1226,26 @@ const collectionRename = defineCommand({
     if (!col) throw new QuiverError('NOT_FOUND', `Collection ${id} not found`);
     return ws(ctx).store.put(COLLECTIONS.collections, { ...col, name });
   },
+  redact: redactCollection,
 });
 
 const collectionMove = defineCommand({
   id: 'api.collection.move',
   title: 'Move API collection',
-  description: 'Moves a collection, with everything inside it, under another collection (parentId null for the root). A move into itself or one of its own sub-collections is refused.',
+  description:
+    'Moves a collection, with everything inside it, under another collection (parentId null for the root). A move into itself or one of its own sub-collections is refused. For agents, moving a collection that holds credentials typed in (not {{variables}}), itself or anything inside it, needs the permission to change data: they would go to the base URL of the new parent.',
   scope: 'workspace',
   input: z.object({ id: z.string(), parentId: z.string().nullable() }),
+  mutating: async ({ id, parentId }, ctx) => {
+    try {
+      const collections = await ws(ctx).store.list<ApiCollection>(COLLECTIONS.collections);
+      const col = collections.find((c) => c.id === id);
+      if (!col) return false;
+      return (col.parentId ?? null) !== parentId && (await treeHoldsLiteralCredentials(ws(ctx), collections, id));
+    } catch {
+      return true;
+    }
+  },
   handler: async ({ id, parentId }, ctx) => {
     const w = ws(ctx);
     const collections = await w.store.list<ApiCollection>(COLLECTIONS.collections);
@@ -1092,6 +1255,7 @@ const collectionMove = defineCommand({
     if (!canMoveCollection(collections, id, parentId)) throw new QuiverError('INVALID_INPUT', `"${col.name}" cannot go inside itself or one of its own sub-collections`);
     return w.store.put(COLLECTIONS.collections, { ...col, parentId });
   },
+  redact: redactCollection,
 });
 
 const collectionDelete = defineCommand({
@@ -1321,6 +1485,8 @@ interface LiveStream {
   /** Why Quiver closed it, when it did (too many open at once); the error the read then reports. */
   stopReason: string | null;
   controller: AbortController;
+  /** The secret values the send knew of (its credentials, secret variables, the jar's cookies): scrubbed from what an agent reads. */
+  secrets: () => string[];
 }
 
 const streams = new Map<string, LiveStream>();
@@ -1349,14 +1515,14 @@ function throttled(fn: () => void): { call(): void; flush(): void } {
 }
 
 /** Read a streamed body into items as it arrives, announcing new ones; returns the stream's id. */
-function startStream(ctx: CommandContext, workspaceId: string, kind: StreamKind, chunks: AsyncGenerator<string>, controller: AbortController): string {
+function startStream(ctx: CommandContext, workspaceId: string, kind: StreamKind, chunks: AsyncGenerator<string>, controller: AbortController, secrets: () => string[]): string {
   // Too many open at once (an agent that never stops them): the oldest close, and their last read says why.
   const open = [...streams.values()].filter((s) => s.workspaceId === workspaceId && !s.done);
   for (const old of open.slice(0, Math.max(0, open.length - (MAX_OPEN_STREAMS - 1)))) {
     old.stopReason = `Stopped: more than ${MAX_OPEN_STREAMS} streams were open at once; stop the ones you are done with`;
     old.controller.abort();
   }
-  const live: LiveStream = { id: newId(), workspaceId, kind, started: Date.now(), items: [], nextSeq: 0, dropped: 0, done: false, error: null, bytes: 0, keptBytes: 0, stopReason: null, controller };
+  const live: LiveStream = { id: newId(), workspaceId, kind, started: Date.now(), items: [], nextSeq: 0, dropped: 0, done: false, error: null, bytes: 0, keptBytes: 0, stopReason: null, controller, secrets };
   streams.set(live.id, live);
   const announce = throttled(() => ctx.host.emit('api.changed', { workspaceId, reason: 'stream', streamId: live.id }));
   const add = (items: Omit<StreamItem, 'seq' | 'at'>[]) => {
@@ -1398,6 +1564,17 @@ function liveStream(ctx: CommandContext, streamId: string): LiveStream {
   return live;
 }
 
+/** Stream items as an agent reads them: the send's secrets and URL credentials scrubbed from the data, the event name and the id. */
+function scrubStreamItems(items: StreamItem[], values: string[]): StreamItem[] {
+  const matcher = secretMatcher(values);
+  return items.map((item) => ({
+    ...item,
+    data: scrubText(item.data, matcher),
+    ...(typeof item.event === 'string' ? { event: scrubText(item.event, matcher) } : {}),
+    ...(item.id ? { id: scrubText(item.id, matcher) } : {}),
+  }));
+}
+
 const streamRead = defineCommand({
   id: 'api.request.stream.read',
   title: 'Read a streamed response',
@@ -1410,12 +1587,14 @@ const streamRead = defineCommand({
     const from = since ?? 0;
     const firstSeq = live.items[0]?.seq ?? live.nextSeq;
     const items = live.items.filter((item) => item.seq >= from).slice(0, limit ?? STREAM_BUFFER);
+    // A server that echoes the request's credentials (or a secret variable) in its stream: never to an agent.
+    const values = ctx.caller === 'mcp' ? live.secrets() : null;
     return {
-      items,
+      items: values ? scrubStreamItems(items, values) : items,
       next: items.length ? items[items.length - 1].seq + 1 : Math.max(from, firstSeq),
       done: live.done && (items.length === 0 || items[items.length - 1].seq === live.nextSeq - 1),
       dropped: Math.max(0, firstSeq - from),
-      error: live.error,
+      error: values && live.error ? scrubText(live.error, values) : live.error,
       bytes: live.bytes,
     };
   },
@@ -1489,7 +1668,10 @@ async function executeRun(ctx: CommandContext, live: LiveRun, options: { environ
     } catch (err) {
       const cancelled = controller.signal.aborted;
       item.status = cancelled ? 'cancelled' : 'error';
-      item.error = entry?.error ?? (err instanceof Error ? err.message : String(err));
+      // A send that failed before its history entry existed (the OAuth 2.0 token request) quotes what it was given: scrubbed, the run is a plain file agents read.
+      item.error =
+        entry?.error ??
+        scrubText(err instanceof Error ? err.message : String(err), await sendErrorSecrets(ctx, () => requestToSend(w, { requestId: item.requestId }), options.environmentId));
     }
     item.url = entry?.url ?? null;
     if (item.status === 'passed') run.passed++;
@@ -1662,12 +1844,13 @@ const networkGet = defineCommand({
   scope: 'global',
   input: z.object({}),
   handler: async (_i, ctx) => proxyView(networkConfig(ctx.host)),
+  redact: (view) => ({ ...view, url: redactUrl(view.url) }),
 });
 
 const networkSave = defineCommand({
   id: 'api.network.save',
   title: 'Save network settings',
-  description: 'Sets the proxy for this machine: none, system or manual (url, username, and a password kept encrypted; omit password to keep it, an empty one clears it), and the hosts that bypass it.',
+  description: 'Sets the proxy for this machine: none, system or manual (url, username, and a password kept encrypted; omit password to keep it, an empty one clears it), and the hosts that bypass it. For agents, the URL exactly as api.network.get showed it (a password in it masked) keeps the stored one; any other URL is saved as written, masks and all.',
   scope: 'global',
   mutating: true,
   input: z.object({
@@ -1689,10 +1872,13 @@ const networkSave = defineCommand({
     }
     const current = networkConfig(ctx.host);
     const passwordCipher = password === undefined ? current.passwordCipher : password ? ctx.host.secrets.encrypt(password) : '';
-    const next: NetworkConfig = { proxy, url: url.trim(), noProxy: noProxy.map((h) => h.trim()).filter(Boolean), username: username.trim(), passwordCipher };
+    // An agent read the URL with its password masked: saving exactly that back keeps the stored one; any other URL is saved as written.
+    const nextUrl = ctx.caller === 'mcp' ? restoreMaskedProxyUrl(current.url, url.trim()) : url.trim();
+    const next: NetworkConfig = { proxy, url: nextUrl, noProxy: noProxy.map((h) => h.trim()).filter(Boolean), username: username.trim(), passwordCipher };
     await ctx.host.config.update({ network: next });
     return proxyView(next);
   },
+  redact: (view) => ({ ...view, url: redactUrl(view.url) }),
 });
 
 /** A certificate as callers see it: no passphrase; for agents, file names without the folders they sit in. */
@@ -1815,6 +2001,7 @@ const importCurl = defineCommand({
     if (name) parsed.name = name;
     return ws(ctx).store.put(COLLECTIONS.requests, parsed);
   },
+  redact: redactStoredRequest,
 });
 
 /** Files larger than this are refused before they are read: an API description or a recording is far smaller. */
@@ -1941,7 +2128,7 @@ async function exportInput(ctx: CommandContext, input: z.infer<typeof ExportInpu
   const known = ctx.caller === 'mcp' ? await knownSecrets(ctx, resolved, input.environmentId) : null;
   const shown = known ? redactSent(wire, known) : wire;
   // A multipart text field is masked like a header: by its name, and wherever a secret the request resolved to appears.
-  const fieldValue = (name: string, value: string) => (!known ? value : isSecretName(name) ? redactLiteral(value) : scrubSecrets(value, known.values));
+  const fieldValue = (name: string, value: string) => (!known ? value : isSecretName(name) ? redactLiteral(value) : scrubText(value, known.values));
   const b = resolved.body;
   const body: CodeBody =
     b.type === 'form'

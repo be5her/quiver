@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { keyValue, newApiRequest, type ApiRequest, type HistoryEntry } from './models/api';
-import { REDACTED, isSecretName, redactHistoryEntry, redactLiteral, redactRequest, redactSent, redactUrl, requestSecretValues, scrubResponse, scrubSecrets, urlSecretValues } from './redact';
+import { REDACTED, isSecretName, redactHistoryEntry, redactLiteral, redactRequest, redactSent, redactUrl, requestSecretValues, scrubDeep, scrubResponse, scrubSecrets, scrubText, secretMatcher, urlSecretValues, urlScrubValues, textUrlScrubValues, basicAuthForms } from './redact';
 
 const M = REDACTED;
 
@@ -173,7 +173,8 @@ describe('requestSecretValues', () => {
       headers: [keyValue('Authorization', 'Bearer abc.def'), keyValue('X-Api-Key', ' k-123 '), keyValue('Accept', '*/*')],
       params: [keyValue('token', 'tok-9'), keyValue('page', '2'), keyValue('sig', '')],
     });
-    expect(requestSecretValues(resolved)).toEqual(['hunter2', 'abc.def', 'k-123', 'tok-9']);
+    // A Basic password in its base64 wire forms too (standard, URL-safe without padding).
+    expect(requestSecretValues(resolved)).toEqual(['hunter2', 'YWRhOmh1bnRlcjI=', 'YWRhOmh1bnRlcjI', 'abc.def', 'k-123', 'tok-9']);
     expect(requestSecretValues(request({ auth: { type: 'bearer', token: 't0ken' } }))).toEqual(['t0ken']);
     expect(requestSecretValues(request({ auth: { type: 'apikey', key: 'k', value: 'v4lue', in: 'query' } }))).toEqual(['v4lue']);
   });
@@ -240,6 +241,12 @@ describe('redactHistoryEntry', () => {
     expect(out).toMatchObject({ id: 'h1', status: 200, durationMs: 12 });
   });
 
+  it('masks the credential fields of a urlencoded or multipart body', () => {
+    const req = request({ body: { type: 'urlencoded', fields: [keyValue('password', 'pw-777777'), keyValue('user', 'ada')] } });
+    const out = redactHistoryEntry(entry(req, 'https://x.test/login'));
+    expect(out.request.body).toEqual({ type: 'urlencoded', fields: [{ ...req.body.type === 'urlencoded' ? req.body.fields[0] : {}, value: M }, req.body.type === 'urlencoded' ? req.body.fields[1] : null] });
+  });
+
   it('masks a secret an error message quotes', () => {
     const failed = { ...entry(request({ url: '{{baseUrl}}/x?ref={{secretRef}}' }), 'htp:/bad/x?ref=s3cr3t-ref'), status: null, error: 'Failed to parse URL from htp:/bad/x?ref=s3cr3t-ref' };
     const out = redactHistoryEntry(failed, { values: ['s3cr3t-ref'] });
@@ -283,5 +290,100 @@ describe('scrubResponse', () => {
   it('leaves a binary body alone, and the response as it is when nothing is known', () => {
     expect(scrubResponse({ ...response, bodyEncoding: 'base64' as const }, { values: ['tok-secret-1'] }).body).toBe(response.body);
     expect(scrubResponse(response)).toBe(response);
+  });
+});
+
+describe('scrubText and scrubDeep', () => {
+  it('masks the credentials of every URL in a text and the given values', () => {
+    expect(scrubText('GET https://u:pw-1234@h.test/a?token=tttt9999&x=1 failed: sekret-99', ['sekret-99'])).toBe(`GET https://u:${M}@h.test/a?token=${M}&x=1 failed: ${M}`);
+    expect(scrubText('no url here')).toBe('no url here');
+    expect(scrubText('redis://:pass-777@cache:6379 refused')).toBe(`redis://:${M}@cache:6379 refused`);
+  });
+
+  it('walks arrays and plain objects, and leaves the value given as it is', () => {
+    const details = { url: 'https://h.test/?api_key=kkkk1111', output: ['line with vvvv2222'], nested: { status: 401, body: '"vvvv2222"' } };
+    const copy = structuredClone(details);
+    expect(scrubDeep(details, ['vvvv2222'])).toEqual({ url: `https://h.test/?api_key=${M}`, output: [`line with ${M}`], nested: { status: 401, body: `"${M}"` } });
+    expect(details).toEqual(copy);
+    const cyclic: Record<string, unknown> = { a: 'x' };
+    cyclic.self = cyclic;
+    expect(scrubDeep(cyclic)).toEqual({ a: 'x', self: M });
+  });
+
+  it('scrubs an object referenced twice in both places, and objects with toJSON as their JSON form', () => {
+    const shared = { type: 'string', description: 'has vvvv2222' };
+    expect(scrubDeep({ properties: { a: shared, b: shared }, list: [shared, shared] }, ['vvvv2222'])).toEqual({
+      properties: { a: { type: 'string', description: `has ${M}` }, b: { type: 'string', description: `has ${M}` } },
+      list: [
+        { type: 'string', description: `has ${M}` },
+        { type: 'string', description: `has ${M}` },
+      ],
+    });
+    const at = new Date('2026-01-02T03:04:05.000Z');
+    expect(scrubDeep({ url: new URL('https://u:pw-12345@h.test/'), at })).toEqual({ url: `https://u:${M}@h.test/`, at: '2026-01-02T03:04:05.000Z' });
+  });
+
+  it('takes the secret values prepared once', () => {
+    const matcher = secretMatcher(['vvvv2222', 'tok-abcdef', 'ab']);
+    expect(scrubSecrets('vvvv2222 tok-abcdef ab', matcher)).toBe(`${M} ${M} ab`);
+    expect(scrubText('https://h.test/?q=tok-abcdef', matcher)).toBe(`https://h.test/?q=${M}`);
+    expect(scrubDeep(['vvvv2222'], matcher)).toEqual([M]);
+    expect(secretMatcher([]).pattern).toBeNull();
+  });
+});
+
+describe('redactUrl and userinfo', () => {
+  it('masks everything after the first colon up to the last @ before the path', () => {
+    expect(redactUrl('https://alice@corp.com:hunter22@host.test/a')).toBe(`https://alice@corp.com:${M}@host.test/a`);
+    expect(redactUrl('https://alice:p@ssword@host.test/a')).toBe(`https://alice:${M}@host.test/a`);
+    expect(redactUrl('https://alice:p@ssword@host.test/a')).not.toContain('ssword');
+  });
+
+  it('masks a userinfo without a colon whole: a token', () => {
+    expect(redactUrl('https://ghp_xxxx1234@github.com/o/r.git')).toBe(`https://${M}@github.com/o/r.git`);
+    expect(redactUrl('https://{{token}}@github.com/o/r.git')).toBe('https://{{token}}@github.com/o/r.git');
+  });
+
+  it('leaves an @ after the path, or after a backslash, alone', () => {
+    expect(redactUrl('https://x.test/a@b:c')).toBe('https://x.test/a@b:c');
+    expect(redactUrl('https://evil.com\\@api.example.com/')).toBe('https://evil.com\\@api.example.com/');
+  });
+});
+
+describe('what agents read is scrubbed of every form a credential takes', () => {
+  it('urlScrubValues adds a token used as the whole userinfo, not a user name', () => {
+    expect(urlScrubValues('https://ghp_abcdef123456@github.com/o/r.git')).toEqual(['ghp_abcdef123456']);
+    expect(urlScrubValues('wss://tok-1234567@ws.test/')).toEqual(['tok-1234567']);
+    expect(urlScrubValues('https://git@github.com/o/r')).toEqual([]);
+    expect(urlScrubValues('https://{{token}}@github.com/')).toEqual([]);
+    expect(urlSecretValues('https://ghp_abcdef123456@github.com/')).toEqual([]);
+    expect(urlScrubValues('https://u:p%40ss-word@h.test/')).toEqual(expect.arrayContaining(['p@ss-word', 'p%40ss-word']));
+    expect(textUrlScrubValues('upstream postgres://u:pw-12345@db/app and https://tok-abcdefgh@h.test')).toEqual(['pw-12345', 'tok-abcdefgh']);
+  });
+
+  it('basicAuthForms gives the base64 user:password, standard and URL-safe', () => {
+    const forms = basicAuthForms('user', 'p>?~p>?~');
+    expect(forms).toContain(btoa('user:p>?~p>?~'));
+    expect(forms.some((f) => /[-_]/.test(f) && !/[+/]/.test(f))).toBe(true);
+    expect(basicAuthForms('user', '')).toEqual([]);
+  });
+
+  it('requestSecretValues collects the URL passwords of any row and the Basic wire forms', () => {
+    const request = newApiRequest({
+      url: 'https://api.test/x',
+      headers: [keyValue('X-Upstream', 'postgres://u:pw-upstream@db/app')],
+      params: [keyValue('next', 'https://u:pw-callback@h.test/cb')],
+      body: { type: 'urlencoded', fields: [keyValue('target', 'https://u:pw-field1@h.test')] },
+      auth: { type: 'basic', username: 'user', password: 'pw-basic1' },
+    } as Partial<ApiRequest>);
+    const values = requestSecretValues(request);
+    expect(values).toEqual(expect.arrayContaining(['pw-upstream', 'pw-callback', 'pw-field1', 'pw-basic1', btoa('user:pw-basic1')]));
+    // Percent-encoded into the URL, the by-value scrub still finds it.
+    expect(redactUrl(`https://api.test/x?next=${encodeURIComponent('https://u:pw-callback@h.test/cb')}`, { values })).not.toContain('pw-callback');
+  });
+
+  it('redactSent masks URL credentials in other headers and the body', () => {
+    const sent = redactSent({ method: 'POST', url: 'https://api.test/', headers: [['X-Upstream', 'postgres://u:pw-upstream@db/app']], bodyPreview: 'go to https://u:pw-body12@h.test' });
+    expect(JSON.stringify(sent)).not.toMatch(/pw-upstream|pw-body12/);
   });
 });

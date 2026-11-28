@@ -389,3 +389,91 @@ describe('CommandRegistry and command actions', () => {
     expect(registry.listActions()).toEqual([{ commandId: 'test.sql', actions: ['select', 'ddl', 'other'], describe: { ddl: 'schema changes' } }]);
   });
 });
+
+describe('CommandRegistry and what agents read', () => {
+  const registry = new CommandRegistry();
+  const reveal = defineCommand({
+    id: 'test.reveal',
+    title: 'Reveal',
+    description: 'returns a secret',
+    scope: 'global',
+    input: z.object({ fail: z.boolean().default(false), plain: z.boolean().default(false) }),
+    handler: async ({ fail, plain }) => {
+      if (fail && plain) throw new Error('could not reach https://u:pw-12345@h.test/');
+      if (fail) throw new QuiverError('REQUEST_FAILED', 'GET https://h.test/?token=tttt1111 said sekret-42', { url: 'https://u:pw-12345@h.test/', output: ['sekret-42'] });
+      return { token: 'sekret-42' };
+    },
+    redact: (result) => ({ ...result, token: REDACTED }),
+    scrubError: (err) => (err instanceof QuiverError ? new QuiverError(err.code, err.message.replace('sekret-42', REDACTED), err.details) : err),
+  });
+  const bare = defineCommand({
+    id: 'test.bare',
+    title: 'Bare',
+    description: 'throws with a URL',
+    scope: 'global',
+    input: z.object({}),
+    handler: async () => {
+      throw new QuiverError('NOT_FOUND', 'nothing at https://h.test/?api_key=kkkk2222');
+    },
+  });
+  const brokenScrub = defineCommand({
+    id: 'test.brokenScrub',
+    title: 'Broken scrubber',
+    description: 'a scrubError that throws',
+    scope: 'global',
+    input: z.object({}),
+    handler: async () => {
+      throw new QuiverError('REQUEST_FAILED', 'GET https://u:pw-12345@h.test/ failed');
+    },
+    scrubError: () => {
+      throw new Error('scrubber broke');
+    },
+  });
+  const brokenRedact = defineCommand({
+    id: 'test.brokenRedact',
+    title: 'Broken redactor',
+    description: 'a redact that throws',
+    scope: 'global',
+    input: z.object({}),
+    handler: async () => ({ token: 'sekret-42' }),
+    redact: () => {
+      throw new Error('redactor broke on sekret-42');
+    },
+  });
+  registry.registerModule({ id: 'test', commands: [reveal, bare, brokenScrub, brokenRedact] });
+
+  it('a scrubError that throws still lets the default scrub mask the original error', async () => {
+    await expect(registry.execute('test.brokenScrub', {}, { caller: 'mcp', host: fakeHost() })).rejects.toMatchObject({ code: 'REQUEST_FAILED', message: `GET https://u:${REDACTED}@h.test/ failed` });
+  });
+
+  it('a redact that throws fails the call closed, the result and the redactor’s error not handed over', async () => {
+    const err = await registry.execute('test.brokenRedact', {}, { caller: 'mcp', host: fakeHost() }).then(() => { throw new Error('resolved'); }, (e: unknown) => e as QuiverError);
+    expect(err.code).toBe('INTERNAL');
+    expect(err.message).not.toContain('sekret-42');
+    await expect(registry.execute('test.brokenRedact', {}, { caller: 'ui', host: fakeHost() })).resolves.toEqual({ token: 'sekret-42' });
+  });
+
+  it('applies a command’s redactor to an agent’s result only', async () => {
+    await expect(registry.execute('test.reveal', {}, { caller: 'mcp', host: fakeHost() })).resolves.toEqual({ token: REDACTED });
+    await expect(registry.execute('test.reveal', {}, { caller: 'ui', host: fakeHost() })).resolves.toEqual({ token: 'sekret-42' });
+    await expect(registry.execute('test.reveal', {}, { caller: 'cli', host: fakeHost() })).resolves.toEqual({ token: 'sekret-42' });
+  });
+
+  it('scrubs an agent’s errors (the command’s values, then URL credentials) and keeps the code', async () => {
+    const err = await registry.execute('test.reveal', { fail: true }, { caller: 'mcp', host: fakeHost() }).then(() => { throw new Error('resolved'); }, (e: unknown) => e as QuiverError);
+    expect(err).toBeInstanceOf(QuiverError);
+    expect(err.code).toBe('REQUEST_FAILED');
+    expect(err.message).toBe(`GET https://h.test/?token=${REDACTED} said ${REDACTED}`);
+    expect(err.details).toEqual({ url: `https://u:${REDACTED}@h.test/`, output: ['sekret-42'] });
+    const plain = await registry.execute('test.reveal', { fail: true, plain: true }, { caller: 'mcp', host: fakeHost() }).then(() => { throw new Error('resolved'); }, (e: unknown) => e as QuiverError);
+    expect(plain).toBeInstanceOf(Error);
+    expect(plain.message).toBe(`could not reach https://u:${REDACTED}@h.test/`);
+    await expect(registry.execute('test.bare', {}, { caller: 'mcp', host: fakeHost() })).rejects.toMatchObject({ code: 'NOT_FOUND', message: `nothing at https://h.test/?api_key=${REDACTED}` });
+  });
+
+  it('leaves the UI’s errors as they are', async () => {
+    const err = await registry.execute('test.reveal', { fail: true }, { caller: 'ui', host: fakeHost() }).then(() => { throw new Error('resolved'); }, (e: unknown) => e as QuiverError);
+    expect(err.message).toBe('GET https://h.test/?token=tttt1111 said sekret-42');
+    await expect(registry.execute('test.bare', {}, { caller: 'ui', host: fakeHost() })).rejects.toMatchObject({ message: 'nothing at https://h.test/?api_key=kkkk2222' });
+  });
+});

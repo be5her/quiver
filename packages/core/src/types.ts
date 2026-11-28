@@ -310,6 +310,19 @@ export interface CommandDefinition<S extends AnyZodObject = AnyZodObject, O = un
   hidden?: boolean;
   input: S;
   handler(input: z.infer<S>, ctx: CommandContext): Promise<O>;
+  /**
+   * The result as an agent (`mcp` caller) gets it: the credentials of what it returns masked. Applied by the registry
+   * to every agent's call, never to the UI's or the CLI's. A command that returns a saved definition (a request, a
+   * server, a connection) declares it; `packages/mcp/src/redact-coverage.test.ts` fails for a visible command that neither declares it
+   * nor says why it needs none.
+   */
+  redact?: (result: O, input: z.infer<S>, ctx: CommandContext) => O | Promise<O>;
+  /**
+   * An error the handler threw, as an agent gets it: the secret values this command knows of scrubbed from it. The
+   * registry then masks the credentials of the URLs in its message and details (`scrubAgentError`) for every
+   * agent's call, this hook or not. Must keep the error's code.
+   */
+  scrubError?: (err: unknown, input: z.infer<S>, ctx: CommandContext) => unknown | Promise<unknown>;
 }
 
 /** The actions a command declares, for agent rules (`CommandDefinition.actions`). */

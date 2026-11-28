@@ -1,10 +1,20 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { connect, createServer } from 'node:net';
-import { QuiverError, isBrowserLoginLine, isLoginRequiredMessage, newId, normalizeProxy, nowIso, sameProxy, tokenizeShell, type TeleportTunnel } from '@quiver/core';
+import { QuiverError, isBrowserLoginLine, isLoginRequiredMessage, newId, normalizeProxy, nowIso, sameProxy, scrubText, secretMatcher, tokenizeShell, type SecretMatcher, type TeleportTunnel } from '@quiver/core';
 import { lineSplitter, type TshCommand } from './tsh';
 
 /** `dbName` is the database inside the server, which tsh needs (`--db-name`) for PostgreSQL. */
-export type TunnelSpec = { kind: 'teleport'; proxy: string; database: string; dbUser: string; dbName?: string | null } | { kind: 'command'; command: string };
+export type TunnelSpec = { kind: 'teleport'; proxy: string; database: string; dbUser: string; dbName?: string | null } | {
+      kind: 'command';
+      command: string;
+      /** The command as saved, `{{variables}}` unresolved: what the tunnel shows and its errors name, since the resolved one can hold secrets. */
+      display?: string;
+      /**
+       * What the command's `{{variables}}` resolved to (the caller resolves them), and other secrets to keep out of its
+       * errors and of what agents read of it. Not part of the tunnel's identity.
+       */
+      secrets?: string[];
+    };
 
 interface LiveTunnel {
   key: string;
@@ -19,6 +29,20 @@ interface LiveTunnel {
   graceTimer: ReturnType<typeof setTimeout> | null;
   /** tsh started a login of its own (its certificate ended under it) and was stopped for it. */
   loginPrompted: boolean;
+  /** The values `{{variables}}` resolved to in a command tunnel's command: scrubbed from its errors and from what agents read of it. */
+  secrets: SecretMatcher;
+}
+
+/**
+ * What a command tunnel's `{{variables}}` resolved to, as the caller passed them (`--token={{tok}}` gives the token,
+ * not the whole word `--token=secret`), and the words of the resolved command its saved form does not have.
+ */
+function resolvedValues(spec: TunnelSpec): string[] {
+  if (spec.kind !== 'command') return [];
+  const out = [...(spec.secrets ?? [])];
+  if (spec.display === undefined || spec.display === spec.command) return out;
+  const saved = new Set(tokenizeShell(spec.display));
+  return [...out, ...tokenizeShell(spec.command).filter((word) => !saved.has(word))];
 }
 
 export interface TunnelManagerOptions {
@@ -56,6 +80,12 @@ export class TunnelManager {
 
   list(): TeleportTunnel[] {
     return [...this.tunnels.values()].map(toInfo);
+  }
+
+  /** A tunnel as an agent reads it: the credentials of the URLs in its target and output, and the values its command's variables resolved to, masked. */
+  forAgent(tunnel: TeleportTunnel): TeleportTunnel {
+    const secrets = [...this.tunnels.values()].find((l) => l.info.id === tunnel.id)?.secrets ?? secretMatcher([]);
+    return { ...tunnel, target: scrubText(tunnel.target, secrets), output: tunnel.output.map((line) => scrubText(line, secrets)) };
   }
 
   find(spec: TunnelSpec): TeleportTunnel | null {
@@ -205,11 +235,13 @@ export class TunnelManager {
       if (!spec.command.includes('{port}')) throw new QuiverError('INVALID_INPUT', 'Tunnel command needs a {port} placeholder for the local port');
     }
 
+    const secrets = secretMatcher(resolvedValues(spec));
+    const scrub = (text: string) => scrubText(text, secrets);
     let child: ChildProcess;
     try {
       child = spawn(argv[0], argv.slice(1), { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env: process.env });
     } catch (err) {
-      throw new QuiverError('REQUEST_FAILED', `Could not start tunnel: ${(err as Error).message}`);
+      throw new QuiverError('REQUEST_FAILED', scrub(`Could not start tunnel: ${(err as Error).message}`));
     }
 
     const live: LiveTunnel = {
@@ -219,7 +251,7 @@ export class TunnelManager {
         id: newId(),
         kind: spec.kind,
         proxy,
-        target: spec.kind === 'teleport' ? spec.database : spec.command,
+        target: spec.kind === 'teleport' ? spec.database : (spec.display ?? spec.command),
         dbUser: spec.kind === 'teleport' ? spec.dbUser : null,
         dbName: spec.kind === 'teleport' ? (spec.dbName ?? null) : null,
         port,
@@ -233,6 +265,7 @@ export class TunnelManager {
       ready: Promise.resolve(),
       graceTimer: null,
       loginPrompted: false,
+      secrets,
     };
     const push = (line: string) => {
       if (!line.trim()) return;
@@ -253,16 +286,18 @@ export class TunnelManager {
     let exitError: QuiverError | null = null;
     const exited = new Promise<never>((_, reject) => {
       child.on('error', (err) => {
-        exitError = new QuiverError('REQUEST_FAILED', `Could not start ${argv[0]}: ${err.message}`);
+        exitError = new QuiverError('REQUEST_FAILED', scrub(`Could not start ${argv[0]}: ${err.message}`));
         reject(exitError);
       });
       child.on('close', (code) => {
         const text = live.output.join('\n');
         const detail = live.output.findLast((l) => /error/i.test(l)) ?? live.output[live.output.length - 1] ?? `exited with code ${code ?? 'null'}`;
-        const message = detail.replace(/^ERROR:\s*/i, '');
+        const message = scrub(detail.replace(/^ERROR:\s*/i, ''));
+        // What a variable resolved to (a password on the command line, echoed back) is never in the error.
+        const output = live.output.map(scrub);
         exitError = live.loginPrompted || isLoginRequiredMessage(text)
-          ? new QuiverError('TELEPORT_LOGIN_REQUIRED', `Teleport tunnel for ${live.info.target} could not start: ${message}`, { output: live.output, proxy })
-          : new QuiverError('REQUEST_FAILED', `Tunnel for ${live.info.target} exited: ${message}`, { output: live.output, code, proxy });
+          ? new QuiverError('TELEPORT_LOGIN_REQUIRED', `Teleport tunnel for ${live.info.target} could not start: ${message}`, { output, proxy })
+          : new QuiverError('REQUEST_FAILED', `Tunnel for ${live.info.target} exited: ${message}`, { output, code, proxy });
         reject(exitError);
       });
     });

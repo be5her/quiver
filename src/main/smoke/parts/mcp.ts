@@ -194,6 +194,50 @@ const inspector = definePart({
     await run('mcp.server.delete', { id: deadMcp.id }, ws.id);
     check('mcp inspector: delete removes the definition', !(await run<McpServerSummary[]>('mcp.server.list', {}, ws.id)).some((s) => s.id === deadMcp.id));
 
+    // What an agent reads of a server: credentials masked in the definition, the resolved secrets never in the log.
+    {
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const masked = await run<McpServerSummary>(
+        'mcp.server.save',
+        { server: { name: 'smoke masked', transport: 'http', url: 'http://127.0.0.1:1/mcp?token={{token}}&plain=1', headers: [{ id: 'mh', key: 'Authorization', value: 'Bearer mcp-hdr-12345', enabled: true }], env: [{ id: 'me', key: 'API_TOKEN', value: 'mcp-env-12345', enabled: true }] } },
+        ws.id,
+      );
+      const failed = await run<McpServerSummary>('mcp.connect', { id: masked.id }, ws.id);
+      const leaks = (value: unknown) => ['s3cret', 'mcp-hdr-12345', 'mcp-env-12345'].filter((s) => JSON.stringify(value).includes(s));
+      const agentLog = await asAgent('mcp.log.list', { id: masked.id, limit: 50 });
+      const agentSearch = await asAgent('mcp.log.list', { id: masked.id, contains: 's3cret' });
+      const uiLog = await run<McpLogEntry[]>('mcp.log.list', { id: masked.id, limit: 50 }, ws.id);
+      check(
+        'mcp agent masks: after a failed connect of a server with {{secret}} in its URL, mcp_log_list holds no secret, and a search for it finds nothing',
+        failed.status === 'disconnected' && agentLog.ok && (agentLog.result as McpLogEntry[]).some((e) => e.data.includes('Connecting: HTTP http://127.0.0.1:1/mcp?token={{token}}')) && leaks(agentLog.result).length === 0 && leaks(uiLog).length === 0 && agentSearch.ok && (agentSearch.result as McpLogEntry[]).length === 0,
+        { agent: agentLog.ok ? (agentLog.result as McpLogEntry[]).map((e) => e.data) : agentLog.error, search: agentSearch.ok ? agentSearch.result : agentSearch.error },
+      );
+      const agentGet = await asAgent('mcp.server.get', { id: masked.id });
+      const uiGet = await run<McpServerSummary>('mcp.server.get', { id: masked.id }, ws.id);
+      check(
+        'mcp agent masks: mcp_server_get shows masks for the headers and env, the UI the values',
+        agentGet.ok && leaks(agentGet.result).length === 0 && (agentGet.result as McpServerSummary).headers[0].value === 'Bearer ••••••••' && uiGet.headers[0].value === 'Bearer mcp-hdr-12345' && uiGet.env[0].value === 'mcp-env-12345',
+        agentGet.ok ? { headers: (agentGet.result as McpServerSummary).headers, env: (agentGet.result as McpServerSummary).env } : agentGet.error,
+      );
+      // Saving the server is a change of data: let the agent, then put the permissions back.
+      const permsBefore = host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...permsBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+      try {
+        const file = path.join(folder, '.quiver', 'mcp-servers', `${masked.id}.json`);
+        const before = JSON.parse(await fs.readFile(file, 'utf8')) as McpServerSummary;
+        const back = await asAgent('mcp.server.save', { server: agentGet.ok ? agentGet.result : {} });
+        const after = JSON.parse(await fs.readFile(file, 'utf8')) as McpServerSummary;
+        check(
+          'mcp agent masks: an agent saving back the server it read changes nothing on disk',
+          back.ok && JSON.stringify({ ...after, updatedAt: '' }) === JSON.stringify({ ...before, updatedAt: '' }) && leaks(back.result).length === 0,
+          { back: back.ok || back.error, headers: after.headers, env: after.env },
+        );
+      } finally {
+        await run('config.update', { patch: { mcp: { ...host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
+      }
+      await run('mcp.server.delete', { id: masked.id }, ws.id);
+    }
+
     const selfServer = await run<McpServerSummary>('mcp.server.save', { server: { name: 'Quiver (this app)', transport: 'http', url: `http://127.0.0.1:${mcpPort}/mcp?workspace=${encodeURIComponent(folder)}` } }, ws.id);
     const selfOpen = await run<McpServerSummary>('mcp.connect', { id: selfServer.id }, ws.id);
     const selfTools = selfOpen.status === 'connected' ? await run<McpTool[]>('mcp.tool.list', { id: selfServer.id }, ws.id) : [];

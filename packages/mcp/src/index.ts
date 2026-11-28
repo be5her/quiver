@@ -6,6 +6,7 @@ import {
   CLI_PATH,
   QuiverError,
   decideAgentPermission,
+  maskArguments,
   toErrorPayload,
   workspaceRulesFor,
   type AgentCallDecision,
@@ -189,7 +190,8 @@ function observeCalls(observer: McpCallObserver, messages: RpcMessage[], agent: 
       agent,
       workspace: workspace ? { id: workspace.id, name: workspace.name, path: workspace.path } : null,
       tool: String(message.params?.name ?? ''),
-      arguments: message.params?.arguments ?? {},
+      // A recording is a file the user shares: the credentials an agent passed (a token header, a password) are masked in it.
+      arguments: maskArguments(message.params?.arguments ?? {}),
     });
     if (id) pending.set(message.id, { id, started: performance.now() });
   }

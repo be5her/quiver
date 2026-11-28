@@ -1,4 +1,5 @@
 import {
+  scrubText,
   CommittedUrlSchema,
   QueueConnectionSchema,
   QueueConsumeInputSchema,
@@ -333,12 +334,17 @@ const connectionTest = defineCommand({
     const stored = base ? await readSecrets(w, ctx.host, base.id) : {};
     // The secrets given for this test replace or remove stored ones; the stored ones left go by their binding to where the target points.
     for (const name of Object.keys(secrets ?? {})) delete stored[name];
+    // The message is returned inside a normal result: the secrets it was tested with (as they are and as a Basic
+    // auth header's base64 `user:password`) and URL credentials are never in it, whatever the broker quoted back.
+    const values = [...Object.values(stored), ...Object.values(secrets ?? {})].filter((v): v is string => typeof v === 'string' && v !== '');
+    const scrub = (text: string) => scrubText(text, [...values, ...values.map((v) => Buffer.from(`${target.username ?? ''}:${v}`).toString('base64'))]);
     try {
       const merged: QueueSecrets = base ? await boundSecrets(ctx, base.id, base.name, target, stored) : {};
       for (const [name, value] of Object.entries(secrets ?? {})) if (value) merged[name] = value;
-      return await driverFor(target).test(target, merged);
+      const result = await driverFor(target).test(target, merged);
+      return { ...result, message: scrub(result.message) };
     } catch (err) {
-      return { ok: false, message: (err as Error).message || String(err) };
+      return { ok: false, message: scrub((err as Error).message || String(err)) };
     }
   },
 });

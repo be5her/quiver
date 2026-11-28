@@ -1,5 +1,5 @@
 import { connect, type Channel, type ChannelModel, type ConfirmChannel, type Message } from 'amqplib';
-import { QuiverError, newId, type QueueConnection, type QueueDestination, type QueueDriver, type QueueMessage, type QueueSecrets } from '@quiver/core';
+import { QuiverError, newId, scrubText, type QueueConnection, type QueueDestination, type QueueDriver, type QueueMessage, type QueueSecrets } from '@quiver/core';
 import {
   RABBIT_TAIL_NO_DLX,
   RABBIT_TAIL_PREFIX,
@@ -237,23 +237,26 @@ async function exists(fn: () => Promise<unknown>): Promise<boolean> {
 async function api<T>(c: QueueConnection, s: QueueSecrets, path: string, missing = 'Not found'): Promise<T> {
   const base = rabbitManagementUrl(c);
   const { username, password } = amqpOptions(c, s);
+  const basic = Buffer.from(`${username}:${password}`).toString('base64');
+  // What the broker answers can quote the credentials back; the error is returned inside results (queues.connection.test).
+  const scrub = (text: string) => scrubText(text, [password, basic]);
   let res: Response;
   try {
     res = await fetch(base + path, {
-      headers: { authorization: `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`, accept: 'application/json' },
+      headers: { authorization: `Basic ${basic}`, accept: 'application/json' },
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
       // The basic auth header must go nowhere but the URL the connection names.
       redirect: 'error',
     });
   } catch (err) {
     const cause = (err as { cause?: { message?: string } }).cause?.message ?? (err as Error).message;
-    throw new QuiverError('REQUEST_FAILED', `Cannot reach the RabbitMQ management API at ${base}: ${cause}`, { reason: 'unreachable' });
+    throw new QuiverError('REQUEST_FAILED', scrub(`Cannot reach the RabbitMQ management API at ${base}: ${cause}`), { reason: 'unreachable' });
   }
   if (res.status === 401) throw new QuiverError('AUTH_FAILED', `The RabbitMQ management API refused user ${username}`);
   if (res.status === 404) throw new QuiverError('NOT_FOUND', missing);
   if (!res.ok) {
     const body = await res.text().catch(() => '');
-    throw new QuiverError('REQUEST_FAILED', `RabbitMQ management API: ${res.status} ${body.slice(0, 300)}`.trim());
+    throw new QuiverError('REQUEST_FAILED', scrub(`RabbitMQ management API: ${res.status} ${body.slice(0, 300)}`.trim()));
   }
   return (await res.json()) as T;
 }

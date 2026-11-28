@@ -26,6 +26,8 @@ There is no session, so `logs.session` checks the server instead (field names ov
 
 ## Agents
 
+An error a VictoriaLogs server answered with (returned inside `logs_connection_test` and the session state too) has the connection's password or token, as it is and in the Basic auth header's base64 form, and URL credentials scrubbed where it is built, so no caller gets them.
+
 Allowed:
 - `logs_connection_list`, `logs_connection_get` and `logs_connection_save`; a `secret` given to save is stored like one from the view, is masked wherever the call is shown (the approval dialog), and never comes back (`hasSecret` says whether one is stored). A save that moves a connection with a stored password or token to another address without giving a new one is gated, since the next query would send the stored secret there; a secret an agent saves is never bound to an address, so it is not sent until you enter it in Quiver, and a connection whose binding does not match is refused with `secret-unbound` for agents too
 - `logs_connection_test`, which checks that a connection answers

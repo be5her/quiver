@@ -43,12 +43,23 @@ export function toHistoryResponse(response: ApiResponse, secretValues: string[] 
 }
 
 /** `sid=abc; Path=/` → `sid=••••; Path=/`: the name and attributes say what was set, the value is a credential. */
-function maskCookie(header: string): string {
+export function maskCookie(header: string): string {
   const semi = header.indexOf(';');
   const pair = semi < 0 ? header : header.slice(0, semi);
   const eq = pair.indexOf('=');
   if (eq < 0) return header;
   return `${pair.slice(0, eq + 1)}${REDACTED}${semi < 0 ? '' : header.slice(semi)}`;
+}
+
+/** A `Cookie` request header, `a=1; b=2` → `a=••••; b=••••`: every cookie's name kept, its value masked. */
+export function maskCookieHeader(header: string): string {
+  return header
+    .split(';')
+    .map((pair) => {
+      const eq = pair.indexOf('=');
+      return eq < 0 || !pair.slice(eq + 1).trim() ? pair : `${pair.slice(0, eq + 1)}${REDACTED}`;
+    })
+    .join(';');
 }
 
 /** A kept response as the response pane shows one, with what the history does not keep left empty. */

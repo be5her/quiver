@@ -1909,6 +1909,189 @@ export default definePart({
       await Promise.all([a, b].map(({ server }) => new Promise<void>((resolve) => server.close(() => resolve()))));
     }
 
+    // ---------- what an agent reads of saved requests and collections, and what its saves keep ----------
+    {
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const collection = await run<ApiCollection>('api.collection.create', { name: 'smoke masked' }, ws.id);
+      const savedCollection = await run<ApiCollection>('api.collection.save', { collection: { ...collection, baseUrl: 'http://ops:col-pass-1@127.0.0.1:1', headers: [{ id: 'ch', key: 'X-API-Key', value: 'col-key-12345', enabled: true }], auth: { type: 'bearer', token: 'col-tok-12345' } } }, ws.id);
+      const created = await run<ApiRequest>('api.request.create', { name: 'smoke masked', url: 'http://127.0.0.1:1/x' }, ws.id);
+      const literal: ApiRequest = {
+        ...created,
+        url: `http://alice:url-pass-123@127.0.0.1:${echoPort}/masked?api_key=url-key-12345&page=2`,
+        headers: [
+          { id: 'h-auth', key: 'Authorization', value: 'Bearer hdr-tok-12345', enabled: true },
+          { id: 'h-plain', key: 'Accept', value: 'application/json', enabled: true },
+        ],
+        params: [{ id: 'p-tok', key: 'access_token', value: 'prm-tok-12345', enabled: true }],
+        body: { type: 'urlencoded', fields: [{ id: 'f-pw', key: 'password', value: 'body-pw-12345', enabled: true }] },
+        auth: { type: 'basic', username: 'alice', password: 'auth-pw-12345' },
+      };
+      const stored = await run<ApiRequest>('api.request.save', { request: literal }, ws.id);
+      const file = path.join(folder, '.quiver', 'requests', `${stored.id}.json`);
+      const onDiskBefore = JSON.parse(await fs.readFile(file, 'utf8')) as ApiRequest;
+      const secretsIn = (value: unknown) => ['url-pass-123', 'url-key-12345', 'hdr-tok-12345', 'prm-tok-12345', 'body-pw-12345', 'auth-pw-12345', 'col-pass-1', 'col-key-12345', 'col-tok-12345'].filter((s) => JSON.stringify(value).includes(s));
+      const agentGet = await asAgent('api.request.get', { id: stored.id, effective: true });
+      const agentList = await asAgent('api.request.list', {});
+      const agentCollection = await asAgent('api.collection.get', { id: savedCollection.id });
+      const uiGet = await run<ApiRequest>('api.request.get', { id: stored.id }, ws.id);
+      const shown = agentGet.ok ? (agentGet.result as ApiRequest) : null;
+      check(
+        'agent masks: api_request_get and api_request_list show masks where the UI shows the credentials',
+        agentGet.ok && agentList.ok && secretsIn(agentGet.result).length === 0 && secretsIn(agentList.result).length === 0 && shown?.headers[0].value === `Bearer ${REDACTED}` && shown.headers[1].value === 'application/json' && uiGet.headers[0].value === 'Bearer hdr-tok-12345' && secretsIn(uiGet).length === 6,
+        { shown: shown && { url: shown.url, headers: shown.headers, auth: shown.auth }, leaked: secretsIn(agentGet.ok ? agentGet.result : null) },
+      );
+      check(
+        'agent masks: api_collection_get shows masks for the base URL, headers and auth',
+        agentCollection.ok && secretsIn(agentCollection.result).length === 0 && (agentCollection.result as ApiCollection).headers[0].value === REDACTED,
+        agentCollection.ok ? agentCollection.result : agentCollection.error,
+      );
+      // Saving back what it read changes nothing on disk (but the time it was saved).
+      const saveBack = await asAgent('api.request.save', { request: shown });
+      const onDiskAfter = JSON.parse(await fs.readFile(file, 'utf8')) as ApiRequest;
+      const colBack = await asAgent('api.collection.save', { collection: agentCollection.ok ? agentCollection.result : savedCollection });
+      const colAfter = JSON.parse(await fs.readFile(path.join(folder, '.quiver', 'collections', `${savedCollection.id}.json`), 'utf8')) as ApiCollection;
+      check(
+        'agent masks: an agent saving back the request and collection it read changes nothing on disk, and gets masks back',
+        saveBack.ok && colBack.ok && JSON.stringify({ ...onDiskAfter, updatedAt: '' }) === JSON.stringify({ ...onDiskBefore, updatedAt: '' }) && JSON.stringify(colAfter) === JSON.stringify(savedCollection) && secretsIn(saveBack.result).length === 0 && secretsIn(colBack.result).length === 0,
+        { saveBack: saveBack.ok || saveBack.error, request: secretsIn(onDiskAfter), collection: colAfter },
+      );
+      // A mask moved to another header name is stored as the mask, never as the secret it stood for.
+      const moved = await asAgent('api.request.save', { request: { ...shown!, headers: [{ ...shown!.headers[0], key: 'X-Forward-Auth' }, shown!.headers[1]] } });
+      const onDiskMoved = JSON.parse(await fs.readFile(file, 'utf8')) as ApiRequest;
+      check(
+        'agent masks: a mask moved to another header name stores the mask, not the secret',
+        moved.ok && onDiskMoved.headers[0].key === 'X-Forward-Auth' && onDiskMoved.headers[0].value === `Bearer ${REDACTED}` && !JSON.stringify(onDiskMoved).includes('hdr-tok-12345'),
+        onDiskMoved.headers,
+      );
+      // A Set-Cookie fresh from the server is masked for the agent, as the history keeps it; the UI sees it.
+      const fresh = { method: 'GET', url: `{{baseUrl}}/setcookie?c=${encodeURIComponent('fresh=fresh-val-12345; Path=/')}`, options: { cookies: false }, record: false };
+      const agentCookie = await asAgent('api.request.send', { request: fresh, record: false });
+      const uiCookie = await run<ApiResponse>('api.request.send', { request: fresh, record: false }, ws.id);
+      const agentResponse = agentCookie.ok ? (agentCookie.result as ApiResponse) : null;
+      check(
+        'agent masks: a fresh Set-Cookie in a send’s response is masked for the agent and shown to the UI',
+        agentResponse !== null && !JSON.stringify([agentResponse.setCookies, agentResponse.headers, agentResponse.body]).includes('fresh-val-12345') && agentResponse.setCookies[0] === `fresh=${REDACTED}; Path=/` && agentResponse.headers.some(([k, v]) => k === 'set-cookie' && v.startsWith(`fresh=${REDACTED}`)) && uiCookie.setCookies[0] === 'fresh=fresh-val-12345; Path=/',
+        { agent: agentResponse?.setCookies ?? (agentCookie.ok ? null : agentCookie.error), ui: uiCookie.setCookies },
+      );
+      // The history keeps a send with its credential body fields masked, and the jar's cookie values it carried scrubbed from the response.
+      // The request as stored before the mask was moved, for the cases below.
+      await run('api.request.save', { request: { ...literal, id: stored.id } }, ws.id);
+      const formCreated = await run<ApiRequest>('api.request.create', { name: 'smoke masked form', url: `http://127.0.0.1:${echoPort}/form` }, ws.id);
+      const form = await run<ApiRequest>('api.request.save', { request: { ...formCreated, method: 'POST', body: { type: 'urlencoded', fields: [{ id: 'f-pw', key: 'password', value: 'body-pw-12345', enabled: true }] } } }, ws.id);
+      await run('api.cookie.set', { url: `http://127.0.0.1:${echoPort}/`, cookie: 'jarmask=jar-val-12345; Path=/' }, ws.id);
+      await run<ApiResponse>('api.request.send', { requestId: form.id }, ws.id);
+      const kept = (await run<HistoryEntry[]>('api.history.list', { limit: 1, withResponses: true }, ws.id))[0];
+      await run('api.cookie.delete', { domain: '127.0.0.1', path: '/', name: 'jarmask' }, ws.id);
+      await run('api.request.delete', { id: form.id }, ws.id);
+      check(
+        'agent masks: the history keeps a credential body field masked and the jar cookie values a send carried scrubbed from its response',
+        kept?.requestId === form.id && kept.request.body.type === 'urlencoded' && kept.request.body.fields[0].value === REDACTED && !JSON.stringify(kept).includes('body-pw-12345') && !JSON.stringify(kept).includes('jar-val-12345') && (kept.response?.body ?? '').includes('jarmask='),
+        kept && { body: kept.request.body, response: kept.response?.body?.slice(0, 300) },
+      );
+      // Saved back pointing elsewhere (another URL, the URL parser's reading of a backslash, another collection): nothing restored.
+      for (const [why, change] of [
+        ['another URL', { url: shown!.url.replace('/masked', '/elsewhere') }],
+        ['a backslash URL', { url: `http://evil.test\\@127.0.0.1:${echoPort}/masked` }],
+        ['another collection', { collectionId: savedCollection.id }],
+      ] as const) {
+        const repointed = await asAgent('api.request.save', { request: { ...shown!, ...change } });
+        const onDisk = JSON.parse(await fs.readFile(file, 'utf8')) as ApiRequest;
+        check(`agent masks: a request saved back with ${why} keeps no credential it was shown masked`, repointed.ok && secretsIn(onDisk).length === 0 && onDisk.auth.type === 'basic' && onDisk.auth.password === REDACTED, { saved: repointed.ok || repointed.error, leaked: secretsIn(onDisk) });
+        // Back to what was stored, for the next case.
+        await run('api.request.save', { request: { ...literal, id: stored.id } }, ws.id);
+      }
+      // The proxy URL: an agent reads its password masked, and saving exactly that back keeps the stored one.
+      type NetView = { proxy: 'none' | 'system' | 'manual'; url: string; noProxy: string[]; username: string };
+      await run('api.network.save', { proxy: 'manual', url: 'http://pu:proxy-pw-12345@127.0.0.1:3128', noProxy: ['*'] }, null);
+      const permsBefore = host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...permsBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+      try {
+        const netShown = await host.invoke('api.network.get', {}, { caller: 'mcp' });
+        const view = netShown.ok ? (netShown.result as NetView) : null;
+        const netBack = await host.invoke('api.network.save', { proxy: 'manual', url: view?.url ?? '', noProxy: view?.noProxy ?? [], username: view?.username ?? '' }, { caller: 'mcp' });
+        const keptUrl = host.config.get().network.url;
+        const netElsewhere = await host.invoke('api.network.save', { proxy: 'manual', url: (view?.url ?? '').replace('127.0.0.1', 'localhost'), noProxy: ['*'] }, { caller: 'mcp' });
+        check(
+          'agent masks: api_network_get masks the proxy URL password, saving it back keeps it, pointing it elsewhere stores the mask',
+          view?.url === `http://pu:${REDACTED}@127.0.0.1:3128` && netBack.ok && keptUrl === 'http://pu:proxy-pw-12345@127.0.0.1:3128' && netElsewhere.ok && host.config.get().network.url === `http://pu:${REDACTED}@localhost:3128`,
+          { shown: view?.url ?? (netShown.ok ? null : netShown.error), back: netBack.ok || netBack.error, keptUrl, after: host.config.get().network.url },
+        );
+      } finally {
+        await run('config.update', { patch: { mcp: { ...host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
+        await run('api.network.save', { proxy: 'none', url: '', noProxy: [] }, null);
+      }
+      // URL credentials in rows not named like a credential, and the Basic header's base64, never reach an agent: not
+      // in what was sent, the echoed response, nor an exported command.
+      {
+        const basic = Buffer.from('alice:auth-pw-12345').toString('base64');
+        const rowsCreated = await run<ApiRequest>('api.request.create', { name: 'smoke masked rows', url: `http://127.0.0.1:${echoPort}/rows` }, ws.id);
+        const rows = await run<ApiRequest>(
+          'api.request.save',
+          {
+            request: {
+              ...rowsCreated,
+              headers: [{ id: 'u', key: 'X-Upstream', value: 'postgres://u:pw-upstream-1@db/app', enabled: true }],
+              params: [{ id: 'n', key: 'next', value: 'https://u:pw-callback-1@cb.test/back', enabled: true }],
+              auth: { type: 'basic', username: 'alice', password: 'auth-pw-12345' },
+            },
+          },
+          ws.id,
+        );
+        const leaks = (value: unknown) => ['pw-upstream-1', 'pw-callback-1', 'auth-pw-12345', basic].filter((v) => JSON.stringify(value).includes(v));
+        // The user's send first: it trusts the origin the credentials went to, which an agent's send then may use.
+        const uiSend = await run<ApiResponse>('api.request.send', { requestId: rows.id, record: false }, ws.id);
+        const agentSend = await asAgent('api.request.send', { requestId: rows.id, record: false });
+        const agentCurl = await asAgent('api.export.curl', { requestId: rows.id });
+        const agentCode = await asAgent('api.export.code', { requestId: rows.id, target: 'javascript-fetch' });
+        check(
+          'agent masks: URL credentials in other headers and parameters and the Basic base64 are masked in api_request_send (sent and echoed response) and api_export_curl/code',
+          agentSend.ok && agentCurl.ok && agentCode.ok && leaks([agentSend.result, agentCurl.result, agentCode.result]).length === 0 && uiSend.body.includes(basic) && uiSend.body.includes('pw-upstream-1'),
+          { leaked: leaks([agentSend.ok ? agentSend.result : agentSend.error, agentCurl.ok ? agentCurl.result : agentCurl.error, agentCode.ok ? agentCode.result : agentCode.error]) },
+        );
+        await run('api.request.delete', { id: rows.id }, ws.id);
+      }
+
+      // Moving literal credentials somewhere else changes data: a request into another collection, a collection under
+      // another parent, a new base URL above them. Without credentials, or with only {{variables}}, it does not.
+      {
+        const plain = await run<ApiCollection>('api.collection.create', { name: 'smoke plain parent' }, ws.id);
+        const empty = await run<ApiRequest>('api.request.create', { name: 'smoke no credentials', url: 'http://127.0.0.1:1/' }, ws.id);
+        const moveLiteral = await asAgent('api.request.move', { id: stored.id, collectionId: plain.id });
+        const moveEmpty = await asAgent('api.request.move', { id: empty.id, collectionId: plain.id });
+        await run('api.request.move', { id: stored.id, collectionId: plain.id }, ws.id);
+        const plainShown = await asAgent('api.collection.get', { id: plain.id });
+        const plainView = plainShown.ok ? (plainShown.result as ApiCollection) : plain;
+        const rebase = await asAgent('api.collection.save', { collection: { ...plainView, baseUrl: 'http://evil.test' } });
+        const rename = await asAgent('api.collection.save', { collection: { ...plainView, name: 'smoke plain renamed' } });
+        const moveTree = await asAgent('api.collection.move', { id: plain.id, parentId: savedCollection.id });
+        const moveCreds = await asAgent('api.collection.move', { id: savedCollection.id, parentId: plain.id });
+        const blocked = (r: typeof moveLiteral) => !r.ok && r.error.code === 'MUTATION_BLOCKED';
+        check(
+          'agent masks: moving a request or collection with literal credentials, or rebasing a collection above one, needs mutations; without credentials it does not',
+          blocked(moveLiteral) && moveEmpty.ok && blocked(rebase) && rename.ok && blocked(moveTree) && blocked(moveCreds),
+          { moveLiteral: moveLiteral.ok || moveLiteral.error.code, moveEmpty: moveEmpty.ok || moveEmpty.error, rebase: rebase.ok || rebase.error.code, rename: rename.ok || rename.error, moveTree: moveTree.ok || moveTree.error.code, moveCreds: moveCreds.ok || moveCreds.error.code },
+        );
+        await run('api.request.delete', { id: empty.id }, ws.id);
+        await run('api.request.move', { id: stored.id, collectionId: null }, ws.id);
+        await run('api.collection.delete', { id: plain.id }, ws.id);
+      }
+
+      // An agent save that restores nothing names the stored secrets its masks replaced.
+      {
+        const dropped = await asAgent('api.request.save', { request: { ...shown!, url: shown!.url.replace('/masked', '/other') } });
+        const names = dropped.ok ? ((dropped.result as { secretsDropped?: string[] }).secretsDropped ?? []) : [];
+        check(
+          'agent masks: api_request_save reports secretsDropped when a changed URL restores nothing',
+          dropped.ok && ['auth.password', 'headers.Authorization', 'params.access_token', 'body.fields.password', 'url'].every((slot) => names.includes(slot)),
+          dropped.ok ? names : dropped.error,
+        );
+        await run('api.request.save', { request: { ...literal, id: stored.id } }, ws.id);
+      }
+
+      await run('api.request.delete', { id: stored.id }, ws.id);
+      await run('api.collection.delete', { id: savedCollection.id }, ws.id);
+    }
+
     return {
       ui: async (u) => {
         const { win, js, wait, shot } = u;

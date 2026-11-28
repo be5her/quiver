@@ -54,6 +54,8 @@ import {
   type TeleportPin,
   type TeleportStatus,
   type TeleportTunnel,
+  type CommandContext,
+  type CommandDefinition,
 } from '@quiver/core';
 import { z } from 'zod';
 import { COLLECTIONS, getConnection, listConnections } from '../db/connections';
@@ -152,6 +154,8 @@ const status = defineCommand({
     const { session } = getTeleport(ctx.host);
     return refresh ? session.refresh() : session.getStatus();
   },
+  // A command tunnel's target and output: URL credentials and what its variables resolved to, never to an agent.
+  redact: (status, _input, ctx) => ({ ...status, tunnels: status.tunnels.map((t) => getTeleport(ctx.host).tunnels.forAgent(t)) }),
 });
 
 const login = defineCommand({
@@ -835,9 +839,24 @@ const kubeHistoryClear = defineCommand({
   },
 });
 
+/** Every command that answers with the status (log in, log out, a cluster's settings): its tunnels as `teleport.status` gives them to agents. */
+function withTunnelsForAgent(commands: CommandDefinition[]): CommandDefinition[] {
+  return commands.map((command) =>
+    command.redact
+      ? command
+      : {
+          ...command,
+          redact: (result: unknown, _input: unknown, ctx: CommandContext) => {
+            const tunnels = (result as { tunnels?: unknown } | null)?.tunnels;
+            return Array.isArray(tunnels) ? { ...(result as object), tunnels: (tunnels as TeleportTunnel[]).map((t) => getTeleport(ctx.host).tunnels.forAgent(t)) } : result;
+          },
+        },
+  );
+}
+
 export const teleportModule = defineModule({
   id: 'teleport',
-  commands: [
+  commands: withTunnelsForAgent([
     status,
     login,
     loginCancel,
@@ -868,7 +887,7 @@ export const teleportModule = defineModule({
     kubeHistoryPin,
     kubeHistoryDelete,
     kubeHistoryClear,
-  ],
+  ]),
   onStart: (host) => {
     const { session } = getTeleport(host);
     // Never block startup on tsh; the UI polls status as soon as it mounts.

@@ -610,6 +610,50 @@ export default definePart({
     check('teleport: command tunnel with {port} placeholder', cmdTest.serverVersion === 'Redis 7.2.0-fake', cmdTest.serverVersion);
     const status3 = await run<TeleportStatus>('teleport.status', {}, null);
     check('teleport: command tunnel listed', status3.tunnels.some((t) => t.kind === 'command' && t.target.includes('__forward')), status3.tunnels.map((t) => t.kind));
+    // A tunnel command with a secret variable in it is shown, and named in errors, as saved: never with the secret resolved.
+    const secretCmd = await run<DbConnectionSummary>(
+      'db.connection.save',
+      { connection: { kind: 'redis', name: 'via secret command', access: { type: 'command', command: `${fakeTsh.command} __forward {port} ${fakeRedis.port} --key={{token}}` } } },
+      ws.id,
+    );
+    const secretTest = await run<DbConnectionTest>('db.connection.test', { id: secretCmd.id }, ws.id);
+    const secretStatus = await run<TeleportStatus>('teleport.status', {}, null);
+    const secretTunnel = secretStatus.tunnels.find((t) => t.kind === 'command' && t.target.includes('--key='));
+    check(
+      'teleport: a command tunnel shows its command as saved, {{variables}} unresolved, so teleport_status holds no secret',
+      secretTest.serverVersion === 'Redis 7.2.0-fake' && secretTunnel?.target.endsWith('--key={{token}}') === true && !JSON.stringify(secretStatus).includes('s3cret'),
+      secretStatus.tunnels.map((t) => t.target),
+    );
+    // For an agent the tunnel's target and output are scrubbed of URL credentials and of what its variables resolved to.
+    const agentStatus = await host.invoke('teleport.status', {}, { caller: 'mcp' });
+    const agentTunnel = agentStatus.ok ? (agentStatus.result as TeleportStatus).tunnels.find((t) => t.kind === 'command' && t.target.includes('--key=')) : undefined;
+    check(
+      'teleport: teleport_status gives an agent the command tunnel without the values its variables resolved to',
+      agentStatus.ok && agentTunnel?.target.endsWith('--key={{token}}') === true && !JSON.stringify(agentStatus.result).includes('s3cret'),
+      agentStatus.ok ? (agentStatus.result as TeleportStatus).tunnels.map((t) => ({ target: t.target, output: t.output })) : agentStatus.error,
+    );
+    await run('db.connection.delete', { id: secretCmd.id }, ws.id);
+    // A program that prints the value of `--key={{token}}` alone: what the variable resolved to is scrubbed for an
+    // agent, not only the whole word `--key=<value>`.
+    {
+      const echoing = await run<DbConnectionSummary>(
+        'db.connection.save',
+        { connection: { kind: 'redis', name: 'via echoing command', access: { type: 'command', command: `${fakeTsh.command} __forward {port} ${fakeRedis.port} --key={{token}} --echo-values` } } },
+        ws.id,
+      );
+      await run<DbConnectionTest>('db.connection.test', { id: echoing.id }, ws.id);
+      const target = (t: TeleportTunnel) => t.kind === 'command' && t.target.includes('--echo-values');
+      await until(async () => (await run<TeleportStatus>('teleport.status', {}, null)).tunnels.some((t) => target(t) && t.output.some((l) => l.startsWith('values '))), 5000);
+      const uiStatus = await run<TeleportStatus>('teleport.status', {}, null);
+      const agentEcho = await host.invoke('teleport.status', {}, { caller: 'mcp' });
+      const agentOutput = agentEcho.ok ? ((agentEcho.result as TeleportStatus).tunnels.find(target)?.output ?? []) : [];
+      check(
+        'teleport: a command tunnel printing a resolved variable value alone gives an agent the output with that value masked',
+        uiStatus.tunnels.find(target)?.output.includes('values s3cret') === true && agentOutput.includes('values ••••••••') && !JSON.stringify(agentEcho.ok ? agentEcho.result : null).includes('s3cret'),
+        { ui: uiStatus.tunnels.find(target)?.output, agent: agentOutput },
+      );
+      await run('db.connection.delete', { id: echoing.id }, ws.id);
+    }
     const badCmd = await host.invoke('db.connection.test', { connection: { kind: 'redis', name: 'x', access: { type: 'command', command: 'definitely-not-a-program-xyz {port}' } } }, { caller: 'ui', workspaceId: ws.id });
     check('teleport: missing tunnel program is reported', !badCmd.ok && /definitely-not-a-program-xyz/.test(badCmd.error.message), badCmd.ok ? 'ok?' : badCmd.error.message);
     // Expired certificate on one cluster only: its tunnel is down, so the next query must ask for a login while the other cluster keeps working.

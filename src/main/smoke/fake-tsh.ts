@@ -591,7 +591,11 @@ switch (args[0]) {
     }
     break;
   case '__forward':
-    forward(Number(args[1]), Number(args[2]), () => out('forwarding ' + args[1] + ' -> ' + args[2]));
+    forward(Number(args[1]), Number(args[2]), () => {
+      out('forwarding ' + args[1] + ' -> ' + args[2]);
+      // Prints the values of its --name=value options alone, as a program quoting its settings would.
+      if (args.includes('--echo-values')) out('values ' + args.slice(3).filter((a) => a !== '--echo-values').map((a) => a.replace(/^--[^=]+=/, '')).join(' '));
+    });
     break;
   default:
     err('ERROR: unknown command ' + args.join(' '));

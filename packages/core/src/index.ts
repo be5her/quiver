@@ -11,6 +11,7 @@ export * from './approvals';
 export * from './auto-run';
 export * from './variables';
 export * from './redact';
+export * from './agent-redact';
 export * from './curl';
 export * from './quick-request';
 export * from './command-score';

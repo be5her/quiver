@@ -5,6 +5,17 @@ import {
   applyAuth,
   compact,
   connectionCarriesSecrets,
+  isSecretName,
+  redactRealtimeConnection,
+  restoreMaskedRealtimeConnection,
+  scrubAgentError,
+  scrubText,
+  basicAuthForms,
+  secretMatcher,
+  textUrlScrubValues,
+  urlScrubValues,
+  withSecretsDropped,
+  type SecretValues,
   defineCommand,
   defineModule,
   findUnresolved,
@@ -26,7 +37,7 @@ import {
   type WorkspaceApi,
 } from '@quiver/core';
 import { z } from 'zod';
-import { resolveVariableMap, secretVariableNames } from '../api/env';
+import { agentSecretValues, resolveVariableMap, secretVariableNames, secretVariableValues } from '../api/env';
 import { certificateFingerprint, presentsCertificate, readCertificates } from '../api/network';
 import { approveAutoRun, autoRunEnabled, forgetAutoRun, mayAutoRun } from '../auto-run';
 import { guardsSecretOrigins, isTrustedOrigin, refuseUntrustedSecret, trustOrigin } from '../secret-origins';
@@ -124,6 +135,73 @@ function messageText(conn: RealtimeConnection, data: string | undefined, message
   return data ?? null;
 }
 
+/**
+ * The secret values a resolved connection carries: its credential headers (without a scheme), its auth's token,
+ * password or key (a Basic one in its base64 wire forms too), the credentials in its URL (`url`: the address as
+ * connected), and every secret variable of the environment it was resolved with.
+ */
+async function resolvedSecretValues(w: WorkspaceApi, host: HostApi, resolved: RealtimeConnection, url: string, environmentId?: string | null): Promise<string[]> {
+  const out = await secretVariableValues(w, host, environmentId);
+  return [...new Set([...out, ...connectionSecretValues(resolved, url)])];
+}
+
+/** The credentials written into a connection (as it is, or resolved): see `resolvedSecretValues`. */
+function connectionSecretValues(conn: RealtimeConnection, url: string): string[] {
+  const out: string[] = [];
+  for (const row of conn.headers) {
+    if (isSecretName(row.key)) out.push(row.value.replace(/^\s*(bearer|basic|token)[ \t]+/i, ''));
+    out.push(...textUrlScrubValues(row.value));
+  }
+  const auth = conn.auth;
+  if (auth.type === 'bearer') out.push(auth.token);
+  if (auth.type === 'basic') out.push(auth.password, ...basicAuthForms(auth.username, auth.password));
+  if (auth.type === 'apikey') out.push(auth.value);
+  out.push(...urlScrubValues(url), ...urlScrubValues(toHttpUrl(url.trim())));
+  return [...new Set(out.map((v) => v.trim()).filter(Boolean))];
+}
+
+/**
+ * What an agent's reads of a connection are scrubbed with: the secrets it was opened and sent with, and the
+ * workspace's secret variables now. Those are remembered in memory only: after a restart (a log read from disk, a
+ * connection not opened since) they are worked out from the stored definition instead.
+ */
+async function agentSecrets(ctx: CommandContext, connectionId: string): Promise<string[]> {
+  const w = ws(ctx);
+  let remembered = runtime.secretsOf(w, connectionId);
+  if (!remembered.length) {
+    const stored = await w.store.get<RealtimeConnection>(REALTIME_COLLECTION, connectionId).catch(() => undefined);
+    const parsed = stored ? RealtimeConnectionSchema.safeParse(stored) : null;
+    if (parsed?.success) {
+      // Resolved leniently (a variable that does not resolve stays as written), and the connection's literal
+      // credentials kept whatever happens: a missing variable must not drop the token typed into it.
+      const literal = connectionSecretValues(parsed.data, parsed.data.url).filter((v) => !v.includes('{{'));
+      const resolved = await resolveVariableMap(w, ctx.host)
+        .then((vars) => resolveDeep(parsed.data, vars))
+        .then((r) => connectionSecretValues(r, r.url))
+        .catch(() => [] as string[]);
+      remembered = [...literal, ...resolved];
+    }
+  }
+  return [...remembered, ...(await agentSecretValues(w, ctx.host))];
+}
+
+/** A message as an agent reads it: the secrets scrubbed from a text frame and its event fields; a binary frame stays as it is. */
+function scrubMessage(message: RealtimeMessage, values: SecretValues): RealtimeMessage {
+  if (!message) return message;
+  const text = (t: string | null) => (t === null ? t : scrubText(t, values));
+  return { ...message, data: message.encoding === 'utf8' ? scrubText(message.data, values) : message.data, event: text(message.event), eventId: text(message.eventId) };
+}
+
+async function summaryForAgent(ctx: CommandContext, summary: RealtimeConnectionSummary): Promise<RealtimeConnectionSummary> {
+  return redactRealtimeConnection(summary, await agentSecrets(ctx, summary.id));
+}
+
+/** An error, as an agent gets it: the connection's secrets scrubbed (the registry masks URL credentials on top). */
+async function scrubErrorForAgent(err: unknown, input: object, ctx: CommandContext): Promise<unknown> {
+  const id = (input as { id?: unknown }).id ?? (input as { connection?: { id?: unknown } }).connection?.id;
+  return scrubAgentError(err, typeof id === 'string' ? await agentSecrets(ctx, id) : await agentSecretValues(ws(ctx), ctx.host));
+}
+
 const ConnectionIdInput = z.object({ id: z.string().describe('Id of a connection (see realtime.connection.list)') });
 
 // ---------- connections ----------
@@ -138,6 +216,8 @@ const connectionList = defineCommand({
     const w = ws(ctx);
     return Promise.all((await listConnections(w)).map((c) => runtime.summary(w, c)));
   },
+  redact: (summaries, _input, ctx) => Promise.all(summaries.map((s) => summaryForAgent(ctx, s))),
+  scrubError: scrubErrorForAgent,
 });
 
 const connectionGet = defineCommand({
@@ -147,17 +227,30 @@ const connectionGet = defineCommand({
   scope: 'workspace',
   input: ConnectionIdInput,
   handler: async ({ id }, ctx) => runtime.summary(ws(ctx), await getConnection(ws(ctx), id)),
+  redact: (summary, _input, ctx) => summaryForAgent(ctx, summary),
+  scrubError: scrubErrorForAgent,
 });
 
 const connectionSave = defineCommand({
   id: 'realtime.connection.save',
   title: 'Save realtime connection',
   description:
-    'Creates or updates a WebSocket (`kind: websocket`) or Server-Sent Events (`kind: sse`) connection; omit id to create. URL, headers, auth and body accept {{variables}}. Only the fields given are changed. An open connection keeps running until reconnected. Agents cannot set `insecure` (accept invalid certificates) or change a connection that has it, even with mutations allowed.',
+    'Creates or updates a WebSocket (`kind: websocket`) or Server-Sent Events (`kind: sse`) connection; omit id to create. URL, headers, auth and body accept {{variables}}. Only the fields given are changed. An open connection keeps running until reconnected. For agents, credentials shown masked (••••••••) keep their stored values only while `url` (exactly as shown), `kind` and the kind of auth are unchanged; otherwise the masks are saved as written (`secretsDropped` in the answer names the fields whose stored secret they replaced, for the user to enter again) and the user has to enter those credentials again. Agents cannot set `insecure` (accept invalid certificates) or change a connection that has it, even with mutations allowed.',
   scope: 'workspace',
   beforeApproval: async ({ connection }, ctx) => refuseInsecureForAgent(ctx.caller, connection.insecure),
   input: z.object({ connection: RealtimeConnectionDraftSchema }),
-  handler: async ({ connection }, ctx) => saveConnection(ctx, connection),
+  handler: async ({ connection }, ctx) => {
+    // What an agent read had its credentials masked: saving it back keeps the stored ones.
+    const existing = ctx.caller === 'mcp' && connection.id ? await ws(ctx).store.get<RealtimeConnection>(REALTIME_COLLECTION, connection.id) : undefined;
+    const parsed = existing ? RealtimeConnectionSchema.safeParse(existing) : null;
+    // Compared with what the agent was shown: the definition redacted with the same values its reads are scrubbed with.
+    const restored = parsed?.success ? restoreMaskedRealtimeConnection(parsed.data, connection, await agentSecrets(ctx, parsed.data.id)) : connection;
+    const summary = await saveConnection(ctx, restored);
+    // The stored secrets a save that restored nothing replaced with masks, named for the agent to pass on to the user.
+    return parsed?.success ? withSecretsDropped(summary, parsed.data, restored) : summary;
+  },
+  redact: (summary, _input, ctx) => summaryForAgent(ctx, summary),
+  scrubError: scrubErrorForAgent,
 });
 
 const connectionDelete = defineCommand({
@@ -208,12 +301,14 @@ const connect = defineCommand({
     if (destination) await refuseUntrustedSecret(ctx, destination.url, true);
     // The user connecting it here approves it, as it is now, to connect by itself when the workspace opens.
     await approveAutoRun(ctx, 'realtime-connection', conn.id, () => autoRunSpec(w, ctx.host, conn, environmentId));
-    const summary = await runtime.connect(w, ctx.host, conn, target);
+    const summary = await runtime.connect(w, ctx.host, conn, target, await resolvedSecretValues(w, ctx.host, resolved, target.url, environmentId));
     // The user sent a secret there: an origin it may go to from then on (the URL addressed, never a redirect). Only
     // when this call opened it with that address: one already open with an older one connected nothing.
     if (destination?.credentials && runtime.openedWith(w, conn.id, target)) await trustOrigin(ctx, destination.url);
     return summary;
   },
+  redact: (summary, _input, ctx) => summaryForAgent(ctx, summary),
+  scrubError: scrubErrorForAgent,
 });
 
 const disconnect = defineCommand({
@@ -229,6 +324,8 @@ const disconnect = defineCommand({
     await runtime.disconnect(w, id);
     return runtime.summary(w, conn);
   },
+  redact: (summary, _input, ctx) => summaryForAgent(ctx, summary),
+  scrubError: scrubErrorForAgent,
 });
 
 const send = defineCommand({
@@ -270,11 +367,18 @@ const send = defineCommand({
     const url = runtime.openUrl(w, id);
     const secret = !binary && url !== null && textUsesSecret(text, await secretVariableNames(w, ctx.host, environmentId));
     if (secret && url && guardsSecretOrigins(ctx)) await refuseUntrustedSecret(ctx, toHttpUrl(url), true);
-    if (!binary) text = resolveTemplate(text, await resolveVariableMap(w, ctx.host, environmentId));
+    if (!binary) {
+      const template = text;
+      text = resolveTemplate(text, await resolveVariableMap(w, ctx.host, environmentId));
+      // The secret values resolved into it, remembered as it is sent: an agent reads the frame (and an echo of it) with them masked.
+      if (text !== template) runtime.addSecrets(w, id, (await secretVariableValues(w, ctx.host, environmentId)).filter((v) => text!.includes(v)));
+    }
     const sent = runtime.send(w, conn, text, binary === true);
     if (secret && url) await trustOrigin(ctx, toHttpUrl(url));
     return sent;
   },
+  redact: async (message, input, ctx) => scrubMessage(message, await agentSecrets(ctx, input.id)),
+  scrubError: scrubErrorForAgent,
 });
 
 // ---------- messages ----------
@@ -292,7 +396,15 @@ const messageList = defineCommand({
     contains: z.string().optional(),
     event: z.string().optional(),
   }),
-  handler: async ({ id, ...opts }, ctx) => runtime.messages(ws(ctx), await getConnection(ws(ctx), id), opts),
+  handler: async ({ id, ...opts }, ctx) => {
+    const w = ws(ctx);
+    const conn = await getConnection(w, id);
+    // For an agent the messages are scrubbed with the connection's secrets (and the workspace's) before `contains`
+    // looks at them; a log read from disk after a restart with those worked out from the stored definition.
+    const matcher = ctx.caller === 'mcp' ? secretMatcher(await agentSecrets(ctx, id)) : null;
+    return runtime.messages(w, conn, { ...opts, ...(matcher ? { scrub: (m: RealtimeMessage) => scrubMessage(m, matcher) } : {}) });
+  },
+  scrubError: scrubErrorForAgent,
 });
 
 const messageClear = defineCommand({
@@ -320,15 +432,21 @@ const messageWait = defineCommand({
   handler: async ({ id, timeoutMs, direction, contains, event }, ctx) => {
     const conn = await getConnection(ws(ctx), id);
     const needle = contains?.toLowerCase();
+    // An agent's filter looks at the message as the agent would read it, scrubbed: a search for a secret never matches.
+    const matcher = ctx.caller === 'mcp' ? secretMatcher(await agentSecrets(ctx, id)) : null;
+    const shown = (m: RealtimeMessage) => (matcher ? scrubMessage(m, matcher) : m);
     const message = await runtime.wait(
       ws(ctx),
       conn,
-      (m: RealtimeMessage) =>
-        m.direction === direction && (!event || m.event === event) && (!needle || (m.encoding === 'utf8' && m.data.toLowerCase().includes(needle))),
+      (raw: RealtimeMessage) => {
+        const m = shown(raw);
+        return m.direction === direction && (!event || m.event === event) && (!needle || (m.encoding === 'utf8' && m.data.toLowerCase().includes(needle)));
+      },
       timeoutMs,
     );
-    return { message, timedOut: message === null };
+    return { message: message && shown(message), timedOut: message === null };
   },
+  scrubError: scrubErrorForAgent,
 });
 
 export const realtimeModule = defineModule({
@@ -341,8 +459,8 @@ export const realtimeModule = defineModule({
       if (!conn.autoConnect) continue;
       if (!(await mayAutoRun(workspace, host, 'realtime-connection', conn.id, `realtime connection "${conn.name}"`, () => autoRunSpec(workspace, host, conn)))) continue;
       try {
-        const { target } = await resolveTarget(workspace, host, conn);
-        await runtime.connect(workspace, host, conn, target);
+        const { target, resolved } = await resolveTarget(workspace, host, conn);
+        await runtime.connect(workspace, host, conn, target, await resolvedSecretValues(workspace, host, resolved, target.url));
       } catch (err) {
         console.warn(`[quiver] connection "${conn.name}" did not open: ${(err as Error).message}`);
       }

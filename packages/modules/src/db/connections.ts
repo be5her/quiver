@@ -10,6 +10,8 @@ import {
   dotenvToMap,
   findCluster,
   findUnresolved,
+  findVariableSpans,
+  textUrlScrubValues,
   isLoginRequiredMessage,
   newId,
   parseDotenv,
@@ -23,7 +25,7 @@ import {
   type WorkspaceApi,
   withStableDynamics,
 } from '@quiver/core';
-import { resolveVariableMap } from '../api/env';
+import { agentSecretValues, resolveVariableMap } from '../api/env';
 import { assertSecretBound } from '../secret-binding';
 import { getTeleport } from '../teleport/runtime';
 import type { TunnelSpec } from '../teleport/tunnels';
@@ -193,8 +195,27 @@ export async function resolveAccess(connection: DbConnection, host: HostApi, use
     return { ...connection, host: '127.0.0.1', port: tunnel.port, ssl: false, user: dialUser };
   }
   if (!origin.userRan) await assertTunnelApproved(origin.template, origin.ws, host);
-  const tunnel = await tunnels.ensure({ kind: 'command', command: access.command }, user);
+  // Shown (teleport.status) and named in errors as saved: the resolved command can hold a secret variable's value.
+  const saved = origin.template.access.type === 'command' ? origin.template.access.command : undefined;
+  const tunnel = await tunnels.ensure({ kind: 'command', command: access.command, display: saved, secrets: await tunnelSecrets(saved, origin.ws, host) }, user);
   return { ...connection, host: '127.0.0.1', port: tunnel.port };
+}
+
+/**
+ * What a command tunnel's errors and what agents read of it are scrubbed with: the values the `{{variables}}` its saved
+ * command references resolve to (`--token={{tok}}` gives the token itself, not the whole word), and the workspace's
+ * secret variables.
+ */
+async function tunnelSecrets(saved: string | undefined, ws: WorkspaceApi, host: HostApi): Promise<string[]> {
+  const out = await agentSecretValues(ws, host).catch(() => [] as string[]);
+  if (!saved) return out;
+  out.push(...textUrlScrubValues(saved));
+  const vars = await connectionVariables(ws, host);
+  for (const span of findVariableSpans(saved)) {
+    const value = vars[span.name] ?? vars[span.name.trim()];
+    if (value?.trim()) out.push(value);
+  }
+  return out;
 }
 
 /** Let go of the tunnel a driver was using. */

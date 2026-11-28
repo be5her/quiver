@@ -158,6 +158,28 @@ export async function secretVariableValues(ws: WorkspaceApi, host: HostApi, envi
 }
 
 /**
+ * The values of every secret variable of the workspace, in all its environments, and the global secret variables: what
+ * is scrubbed from what agents read. Not only the active environment's: an agent can switch environments (or to none)
+ * and must not read another environment's secrets unmasked. One that cannot be decrypted here is left out.
+ */
+export async function agentSecretValues(ws: WorkspaceApi, host: HostApi): Promise<string[]> {
+  const out = host.config.get().globalVariables.filter((v) => v.enabled && v.secret && v.value).map((v) => v.value);
+  const secrets = await ws.store.readLocal<SecretsDoc>(SECRETS_DOC, {}).catch(() => ({}) as SecretsDoc);
+  for (const env of await ws.store.list<Environment>(COLLECTIONS.environments).catch(() => [] as Environment[])) {
+    for (const v of env.variables ?? []) {
+      if (!v.secret) continue;
+      try {
+        const value = hydrateEnvironment({ ...env, variables: [v] }, secrets, host, false).variables[0]?.value;
+        if (value) out.push(value);
+      } catch {
+        // Encrypted for another machine: not readable here, so not sent from here either.
+      }
+    }
+  }
+  return [...new Set(out)];
+}
+
+/**
  * The names `{{name}}` resolves to a secret for, with this environment (the active one when undefined, none with
  * null): those whose winning enabled row, global variables then the environment as resolveVariableMap layers them,
  * is secret and not empty. A secret the environment shadows with a plain row is not one.

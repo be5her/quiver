@@ -340,6 +340,65 @@ export default definePart({
       }
     }
 
+    // What an agent reads of a connection and its frames: credentials masked, and a secret sent never shown back.
+    {
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const leaks = (value: unknown) => ['rt-key-12345', 'rt-url-12345', 's3cret'].filter((s) => JSON.stringify(value).includes(s));
+      const conn = await run<RealtimeConnectionSummary>(
+        'realtime.connection.save',
+        { connection: { name: 'smoke masked', kind: 'websocket', url: `ws://127.0.0.1:${wsPort}/rt?token=rt-url-12345`, headers: [{ id: 'rh', key: 'X-Api-Key', value: 'rt-key-12345', enabled: true }], reconnect: false } },
+        ws.id,
+      );
+      const agentGet = await asAgent('realtime.connection.get', { id: conn.id });
+      const uiGet = await run<RealtimeConnectionSummary>('realtime.connection.get', { id: conn.id }, ws.id);
+      check(
+        'realtime agent masks: realtime_connection_get shows masks for the URL and headers, the UI the values',
+        agentGet.ok && leaks(agentGet.result).length === 0 && (agentGet.result as RealtimeConnectionSummary).headers[0].value === '••••••••' && uiGet.headers[0].value === 'rt-key-12345' && uiGet.url.includes('rt-url-12345'),
+        agentGet.ok ? { url: (agentGet.result as RealtimeConnectionSummary).url, headers: (agentGet.result as RealtimeConnectionSummary).headers } : agentGet.error,
+      );
+      const file = path.join(folder, '.quiver', 'realtime-connections', `${conn.id}.json`);
+      const before = JSON.parse(await fs.readFile(file, 'utf8')) as RealtimeConnectionSummary;
+      const back = await asAgent('realtime.connection.save', { connection: agentGet.ok ? agentGet.result : {} });
+      const after = JSON.parse(await fs.readFile(file, 'utf8')) as RealtimeConnectionSummary;
+      check(
+        'realtime agent masks: an agent saving back the connection it read changes nothing on disk',
+        back.ok && JSON.stringify({ ...after, updatedAt: '' }) === JSON.stringify({ ...before, updatedAt: '' }),
+        { back: back.ok || back.error, url: after.url, headers: after.headers },
+      );
+      const opened = await run<RealtimeConnectionSummary>('realtime.connect', { id: conn.id }, ws.id);
+      // Sending a secret variable is a change of data for an agent here: let it, then put the permissions back.
+      const permsBefore = host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...permsBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+      try {
+        const sent = await asAgent('realtime.send', { id: conn.id, data: 'secret={{token}}' });
+        const uiList = await untilMessages(conn.id, (list) => list.some((m) => m.data === 'echo:secret=s3cret'));
+        const agentList = await asAgent('realtime.message.list', { id: conn.id, limit: 50 });
+        const agentSearch = await asAgent('realtime.message.list', { id: conn.id, contains: 's3cret' });
+        // A wait for the secret does not match the echo that holds it: the filter reads the frame as the agent would.
+        const waiting = asAgent('realtime.message.wait', { id: conn.id, direction: 'in', contains: 's3cret', timeoutMs: 1500 });
+        setTimeout(() => void run('realtime.send', { id: conn.id, data: 'again {{token}}' }, ws.id).catch(() => undefined), 150);
+        const agentWait = await waiting;
+        check(
+          'realtime agent masks: realtime_send of {{secret}} and realtime_message_list show the mask, and a search for the secret finds nothing',
+          opened.status === 'open' &&
+            sent.ok &&
+            (sent.result as RealtimeMessage).data === 'secret=••••••••' &&
+            uiList.some((m) => m.direction === 'out' && m.data === 'secret=s3cret') &&
+            agentList.ok &&
+            leaks(agentList.result).length === 0 &&
+            (agentList.result as RealtimeMessage[]).some((m) => m.data === 'echo:secret=••••••••') &&
+            agentSearch.ok &&
+            (agentSearch.result as RealtimeMessage[]).length === 0 &&
+            agentWait.ok &&
+            (agentWait.result as RtWait).timedOut,
+          { opened: opened.error, sent: sent.ok ? (sent.result as RealtimeMessage).data : sent.error, list: agentList.ok ? (agentList.result as RealtimeMessage[]).map((m) => m.data) : agentList.error, search: agentSearch.ok ? agentSearch.result : agentSearch.error },
+        );
+      } finally {
+        await run('config.update', { patch: { mcp: { ...host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
+      }
+      await run('realtime.connection.delete', { id: conn.id }, ws.id);
+    }
+
     return {
       ui: async (u) => {
         const { js, wait, shot } = u;

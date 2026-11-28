@@ -12,6 +12,7 @@ import {
   type RealtimeMessage,
   type RealtimeStatus,
   type WorkspaceApi,
+  redactUrl,
 } from '@quiver/core';
 import { WebSocket as UndiciWebSocket, fetch as undiciFetch } from 'undici';
 import { dispatcherFor, resolveNetwork, type NetworkContext } from '../api/network';
@@ -68,6 +69,17 @@ interface ConnState {
   persistTimer: NodeJS.Timeout | null;
   persisting: Promise<void>;
   dirty: boolean;
+  /**
+   * The secret values the connection was opened with and its messages were sent with (credential headers, auth, URL
+   * credentials, the secret variables resolved into them): scrubbed from what an agent reads of its log, so a later
+   * change of environment does not undo it while Quiver runs. In memory only.
+   */
+  secrets: string[];
+}
+
+/** The address as the log and errors name it: the resolved URL with its credentials and the connection's secrets masked. */
+function shownUrl(s: ConnState, url: string): string {
+  return redactUrl(url, { values: s.secrets });
 }
 
 const logName = (connectionId: string) => `realtime-messages-${connectionId}`;
@@ -116,6 +128,7 @@ export class RealtimeRuntime {
         persistTimer: null,
         persisting: Promise.resolve(),
         dirty: false,
+        secrets: [],
       };
       map.set(definition.id, s);
     }
@@ -155,10 +168,11 @@ export class RealtimeRuntime {
   }
 
   /** Open the connection and wait for the handshake (or its failure), up to a limit. */
-  async connect(ws: WorkspaceApi, host: HostApi, definition: RealtimeConnection, target: ResolvedTarget): Promise<RealtimeConnectionSummary> {
+  async connect(ws: WorkspaceApi, host: HostApi, definition: RealtimeConnection, target: ResolvedTarget, secrets: string[] = []): Promise<RealtimeConnectionSummary> {
     const s = this.state(ws, definition);
     s.host = host;
     if (s.status === 'open' || s.status === 'connecting') return this.summary(ws, s.definition);
+    this.addSecrets(ws, definition.id, secrets);
     this.clearReconnect(s);
     s.definition = definition;
     s.target = target;
@@ -211,6 +225,17 @@ export class RealtimeRuntime {
     s.protocol = null;
     this.notify(s, 'status');
     return active;
+  }
+
+  /** Remember secret values that went into the connection or a message, to scrub them from what an agent reads. */
+  addSecrets(ws: WorkspaceApi, connectionId: string, secrets: string[]): void {
+    const s = this.peek(ws.id, connectionId);
+    if (s && secrets.length) s.secrets = [...new Set([...s.secrets, ...secrets.filter(Boolean)])];
+  }
+
+  /** The secret values the connection was opened and its messages sent with. */
+  secretsOf(ws: WorkspaceApi, connectionId: string): string[] {
+    return this.peek(ws.id, connectionId)?.secrets ?? [];
   }
 
   send(ws: WorkspaceApi, definition: RealtimeConnection, data: string, binary: boolean): RealtimeMessage {
@@ -266,11 +291,12 @@ export class RealtimeRuntime {
   async messages(
     ws: WorkspaceApi,
     definition: RealtimeConnection,
-    opts: { limit: number; since?: string; direction?: RealtimeMessage['direction']; contains?: string; event?: string },
+    opts: { limit: number; since?: string; direction?: RealtimeMessage['direction']; contains?: string; event?: string; scrub?: (message: RealtimeMessage, secrets: string[]) => RealtimeMessage },
   ): Promise<RealtimeMessage[]> {
     const s = this.state(ws, definition);
     await this.ensureLog(s);
-    let list = s.log;
+    // Scrubbed (for an agent) before any filter: a search for a secret must not tell it is there.
+    let list = opts.scrub ? s.log.map((m) => opts.scrub!(m, s.secrets)) : s.log;
     if (opts.since) list = list.filter((m) => m.at > opts.since!);
     if (opts.direction) list = list.filter((m) => m.direction === opts.direction);
     if (opts.event) list = list.filter((m) => m.event === opts.event);
@@ -382,14 +408,14 @@ export class RealtimeRuntime {
       });
       socket.addEventListener('error', (ev) => {
         if (gen !== s.generation) return;
-        s.error = errorMessage((ev as { error?: unknown }).error ?? ev, `Could not connect to ${target.url}`);
+        s.error = errorMessage((ev as { error?: unknown }).error ?? ev, `Could not connect to ${shownUrl(s, target.url)}`);
         this.record(s, system(s, 'error', s.error));
       });
       socket.addEventListener('close', (ev) => {
         if (gen !== s.generation) return;
         s.socket = null;
         const wasOpen = s.status === 'open';
-        if (!wasOpen && !s.error) s.error = ev.code === 1006 ? `Could not connect to ${target.url}` : `Closed before opening (${ev.code}${ev.reason ? ` ${ev.reason}` : ''})`;
+        if (!wasOpen && !s.error) s.error = ev.code === 1006 ? `Could not connect to ${shownUrl(s, target.url)}` : `Closed before opening (${ev.code}${ev.reason ? ` ${ev.reason}` : ''})`;
         if (wasOpen) this.record(s, system(s, 'close', `Closed by server (${ev.code}${ev.reason ? ` ${ev.reason}` : ''})`));
         s.connectedAt = null;
         s.protocol = null;
@@ -450,7 +476,7 @@ export class RealtimeRuntime {
         } catch (err) {
           if (controller.signal.aborted) return settle();
           if (err instanceof QuiverError) return fail(err.message, false);
-          return fail(errorMessage(err, `Could not connect to ${target.url}`), true);
+          return fail(errorMessage(err, `Could not connect to ${shownUrl(s, target.url)}`), true);
         }
         if (gen !== s.generation) return settle();
         if (!res.ok) {

@@ -80,16 +80,25 @@ export async function updateJar(w: WorkspaceApi, host: HostApi, change: (jar: Ja
  * server set in answer to the user's credentials or cookies, or one that replaces a cookie of the user's, is the
  * user's. `secretCookiesFor` is the part of a hop's cookies that is the user's secret: those not marked as an agent's.
  */
-export function jarSession(initial: JarCookie[], options: { byAgent?: boolean } = {}): { hooks: CookieHooks; apply(jar: JarCookie[]): JarCookie[]; changed(): boolean; report: NonNullable<ApiResponse['cookieJar']> } {
+export function jarSession(
+  initial: JarCookie[],
+  options: { byAgent?: boolean } = {},
+): { hooks: CookieHooks; apply(jar: JarCookie[]): JarCookie[]; changed(): boolean; report: NonNullable<ApiResponse['cookieJar']>; sentValues: string[] } {
   let jar = initial;
   let changed = false;
   const stores: { url: string; setCookies: string[]; at: number; byAgent: boolean }[] = [];
   const report: NonNullable<ApiResponse['cookieJar']> = { sent: [], stored: [], deleted: [], rejected: [] };
+  /** The values of the cookies sent, on any hop: credentials to scrub from what an agent reads of the send. */
+  const sentValues: string[] = [];
   return {
+    sentValues,
     hooks: {
       cookiesFor(url) {
         const cookies = cookiesFor(jar, url, Date.now());
-        for (const c of cookies) if (!report.sent.includes(c.name)) report.sent.push(c.name);
+        for (const c of cookies) {
+          if (!report.sent.includes(c.name)) report.sent.push(c.name);
+          if (!sentValues.includes(c.value)) sentValues.push(c.value);
+        }
         return cookies;
       },
       secretCookiesFor: (url) => userCookies(cookiesFor(jar, url, Date.now())),

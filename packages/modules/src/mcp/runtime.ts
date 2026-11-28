@@ -33,6 +33,7 @@ import {
   type McpToolCallOutcome,
   type McpToolResult,
   type WorkspaceApi,
+  redactUrl,
   withoutCliToken,
 } from '@quiver/core';
 import { Agent, fetch as undiciFetch, type Dispatcher } from 'undici';
@@ -84,6 +85,12 @@ interface ServerState {
   persistTimer: NodeJS.Timeout | null;
   persisting: Promise<void>;
   dirty: boolean;
+  /**
+   * The secret values the server was last connected with (its credential env entries, headers, auth, URL credentials
+   * and the secret variables they resolved): scrubbed from whatever of its traffic and errors an agent reads. In memory
+   * only, so a later change of environment does not undo it while Quiver runs.
+   */
+  secrets: string[];
 }
 
 const logName = (serverId: string) => `mcp-log-${serverId}`;
@@ -182,6 +189,7 @@ export class McpRuntime {
         persistTimer: null,
         persisting: Promise.resolve(),
         dirty: false,
+        secrets: [],
       };
       map.set(definition.id, s);
     }
@@ -225,6 +233,11 @@ export class McpRuntime {
     };
   }
 
+  /** The secret values the server was last connected with, for scrubbing what an agent reads of it. */
+  secretsOf(ws: WorkspaceApi, serverId: string): string[] {
+    return this.peek(ws.id, serverId)?.secrets ?? [];
+  }
+
   /** The tool as last listed, used to decide whether an agent's call is read-only. */
   cachedTool(ws: WorkspaceApi, serverId: string, name: string): McpTool | undefined {
     return this.peek(ws.id, serverId)?.tools?.find((t) => t.name === name);
@@ -232,11 +245,13 @@ export class McpRuntime {
 
   // ---------- session ----------
 
-  async connect(ws: WorkspaceApi, host: HostApi, definition: McpServer, target: ResolvedMcpTarget): Promise<McpServerSummary> {
+  async connect(ws: WorkspaceApi, host: HostApi, definition: McpServer, target: ResolvedMcpTarget, secrets: string[] = []): Promise<McpServerSummary> {
     const s = this.state(ws, definition);
     s.host = host;
     if (s.status !== 'disconnected') return this.summary(ws, s.definition);
     s.definition = definition;
+    // Kept with what came before: the log still holds the traffic of earlier sessions.
+    s.secrets = [...new Set([...s.secrets, ...secrets])];
     s.manual = false;
     s.error = null;
     s.status = 'connecting';
@@ -280,7 +295,8 @@ export class McpRuntime {
       this.notify(s, 'status');
     };
     s.client = client;
-    this.record(s, system(s, 'info', `Connecting: ${describeTarget(target)}`));
+    // The definition as saved, `{{variables}}` unresolved: the resolved command line, URL or environment can hold secrets.
+    this.record(s, system(s, 'info', `Connecting: ${describeDefinition(definition)}`));
 
     try {
       await client.connect(transport, { timeout: CONNECT_TIMEOUT_MS });
@@ -565,11 +581,12 @@ export class McpRuntime {
   async logEntries(
     ws: WorkspaceApi,
     definition: McpServer,
-    opts: { limit: number; since?: string; direction?: McpLogEntry['direction']; kind?: McpLogKind; method?: string; contains?: string },
+    opts: { limit: number; since?: string; direction?: McpLogEntry['direction']; kind?: McpLogKind; method?: string; contains?: string; scrub?: (entry: McpLogEntry, secrets: string[]) => McpLogEntry },
   ): Promise<McpLogEntry[]> {
     const s = this.state(ws, definition);
     await this.ensureLog(s);
-    let list = s.log;
+    // Scrubbed (for an agent) before any filter: a search for a secret must not tell it is there.
+    let list = opts.scrub ? s.log.map((e) => opts.scrub!(e, s.secrets)) : s.log;
     if (opts.since) list = list.filter((m) => m.at > opts.since!);
     if (opts.direction) list = list.filter((m) => m.direction === opts.direction);
     if (opts.kind) list = list.filter((m) => m.kind === opts.kind);
@@ -672,9 +689,9 @@ function normalizeToolResult(value: unknown): McpToolResult {
   return { content: [{ type: 'text', text: typeof v.toolResult === 'string' ? v.toolResult : JSON.stringify(v.toolResult ?? null, null, 2) }] };
 }
 
-function describeTarget(target: ResolvedMcpTarget): string {
-  if (target.transport === 'stdio') return [target.command, ...target.args].join(' ');
-  return `${target.transport === 'sse' ? 'SSE' : 'HTTP'} ${target.url}`;
+function describeDefinition(server: McpServer): string {
+  if (server.transport === 'stdio') return [server.command, ...server.args].join(' ');
+  return `${server.transport === 'sse' ? 'SSE' : 'HTTP'} ${redactUrl(server.url)}`;
 }
 
 function entry(s: ServerState, direction: McpLogEntry['direction'], kind: McpLogKind, data: string): McpLogEntry {

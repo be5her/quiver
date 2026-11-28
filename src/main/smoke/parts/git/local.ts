@@ -178,6 +178,19 @@ const section: SmokeSection = async (t) => {
     const fetched = await run<{ output: string; status: GitStatus }>('git.fetch', { remote: 'origin' }, ws.id);
     const remoteBranches = await run<GitBranch[]>('git.branch.list', {}, ws.id);
     check('git: fetch of a configured remote brings its branches in', fetched.status.branch === 'feat/x' && remoteBranches.some((b) => b.remote && b.name === 'origin/main'), remoteBranches.map((b) => b.name));
+    // A remote URL with a password in it: what git says of it (its output, its error) reaches an agent with the password masked.
+    await sh('remote', 'add', 'leaky', 'https://u:git-pw-12345@127.0.0.1:1/r.git');
+    {
+      const permsBefore = t.host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...permsBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+      try {
+        const leaky = await t.host.invoke('git.fetch', { remote: 'leaky' }, { caller: 'mcp', workspaceId: ws.id });
+        check('git: an agent’s fetch of a remote with a password in its URL never shows the password', !JSON.stringify(leaky).includes('git-pw-12345'), leaky.ok ? leaky.result : leaky.error);
+      } finally {
+        await run('config.update', { patch: { mcp: { ...t.host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
+        await sh('remote', 'remove', 'leaky');
+      }
+    }
     // The branch of push and pull is a name, never a refspec: git would otherwise delete (`:main`) or force (`+x:main`).
     const bareBranches = async () => (await runToEnd('git', ['branch', '--list'], { cwd: bare })).stdout;
     const before = await bareBranches();

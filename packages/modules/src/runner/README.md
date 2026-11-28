@@ -67,9 +67,13 @@ Allowed: `runner.task.list`, `runner.task.get`, `runner.task.discover` (it only 
 
 Gated as mutating, refused until the user enables mutations: `runner.task.save`, `runner.task.delete`, `runner.proc.start`, `runner.proc.stop`, `runner.proc.restart` and `runner.proc.input`. Starting, stopping and restarting are allowed to agents once mutations are on.
 
+`runner.task.list`, `runner.task.get` and `runner.task.save` give agents a task with the values of its credential-named `env` entries (`DB_PASSWORD`, `API_TOKEN`) masked, and URL credentials in its command and other env values; an agent's save gives the masks it was shown get the stored values back only when nothing that decides where those credentials go or what uses them changed: only while `command` (as shown), `cwd` and `envProfile` are unchanged does each mask still in its env row (same id by position, same key, not newly enabled) keep the stored value; otherwise the masks are saved as written. The output masks, as it is recorded, the GitHub token of the workspace's account only, so the user's view and ready patterns see what the task printed. What an agent reads of it (`runner_proc_output`, the line `runner_proc_wait` returns and the line its pattern is matched against) also has the values of credential-named variables from the task's env profile and its own `env`, and URL credentials (in the `$ <command>` line too), masked.
+
+An agent's `runner_proc_wait` pattern is matched against the line as the agent reads it (scrubbed), never the raw line, so matched or timed out cannot tell it a printed secret a piece at a time; the user's wait and the task's ready pattern still match the line as printed. The restore of a saved task also needs the whole `env` list exactly as shown (no entry added, removed, reordered or changed: `NODE_OPTIONS`, `LD_PRELOAD`, `PATH`, `HTTPS_PROXY` change what runs with the secrets). When an agent's save restores nothing and masks take the place of stored secrets, the answer lists those slots in `secretsDropped` (`env.DB_PASSWORD`, `command`) so the agent can tell the user to enter them again. What an agent reads of the output is scrubbed with the secret variables of every environment of the workspace (not only the active one, which an agent can switch with `api_environment_setActive`) and the global secret variables as well.
+
 ## Verified by
 
-`npm run smoke -- runner` runs the part, whose sections are in [`src/main/smoke/parts/runner/`](../../../../src/main/smoke/parts/runner); with `--shots` the UI section runs too. What each covers is described above:
+`npm run smoke -- runner` runs the part, whose sections are in [`src/main/smoke/parts/runner/`](../../../../src/main/smoke/parts/runner); with `--shots` the UI section runs too. What each covers is described above: An agent's `runner_proc_wait` pattern naming a printed secret does not match, while the user's wait does.
 
 - [`tasks.ts`](../../../../src/main/smoke/parts/runner/tasks.ts): discovery on a fixture project with hostile parts, saving, deleting and the agent gating.
 - [`proc.ts`](../../../../src/main/smoke/parts/runner/proc.ts): the supervisor on a fixture Node server, env profiles included.
@@ -77,3 +81,5 @@ Gated as mutating, refused until the user enables mutations: `runner.task.save`,
 - [`ui.ts`](../../../../src/main/smoke/parts/runner/ui.ts): the panel and the status bar item (screenshots `34a` to `34e`).
 
 Unit tests in `packages/core` cover discovery parsing (`runner-discover.test.ts`) and the ring buffer (`ring-buffer.test.ts`), and `ui/ansi.test.ts` the colour codes.
+
+It also checks that `runner_task_get` masks a credential-named env value for an agent while the UI shows it, that the agent saving the task back changes nothing on disk, and that the output of a task printing that variable shows the value to the user and the mask to `runner_proc_output` and `runner_proc_wait`.

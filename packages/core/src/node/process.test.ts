@@ -55,7 +55,8 @@ describe('process helpers', () => {
     expect(out.stdout).toBe('started');
     // Killed, so no ordinary exit code: a signal on macOS and Linux, taskkill's exit code on Windows.
     expect(out.code === null || process.platform === 'win32').toBe(true);
-  });
+    // Stopping a process tree on Windows (taskkill) takes seconds when the whole suite runs beside it.
+  }, 20_000);
 
   it('stops a program whose output exceeds the limit and keeps what fits', async () => {
     const out = await runToEnd(node, ['-e', 'const line = "y".repeat(1024); setInterval(() => process.stdout.write(line), 1)'], { maxBytes: 10_000, timeoutMs: 10_000 });
