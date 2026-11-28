@@ -135,8 +135,30 @@ export default definePart({
       !envReimported.created && envReimported.updated === 2 && envReimported.added === 0 && envReimported.environment.variables.length === 7 && envReimported.environment.variables.find((v) => v.key === 'PORT')?.value === '4000' && envReimported.environment.id === envImported.environment.id,
       { created: envReimported.created, updated: envReimported.updated, added: envReimported.added },
     );
-    const agentImport = await host.invoke('env.file.import', { path: '.env', environmentId: envImported.environment.id }, { caller: 'mcp', workspaceId: ws.id });
-    check('env files: agents get the imported environment with secrets masked', agentImport.ok && (agentImport.result as ImportOutcome).environment.variables.find((v) => v.key === 'DB_PASSWORD')?.value === '••••••••', agentImport.ok ? 'ok' : agentImport.error.message);
+    // Into a new environment with the defaults: allowed for agents.
+    const agentImport = await host.invoke('env.file.import', { path: '.env', name: 'agent import' }, { caller: 'mcp', workspaceId: ws.id });
+    const agentImportJson = agentImport.ok ? JSON.stringify(agentImport.result) : '';
+    check(
+      'env files: an agent importing into a new environment gets it with secrets masked and no secret value anywhere in it',
+      agentImport.ok && (agentImport.result as ImportOutcome).created && (agentImport.result as ImportOutcome).environment.variables.find((v) => v.key === 'DB_PASSWORD')?.value === '••••••••' && !['p@ss word', 'tok_123', 'app:secret@'].some((s) => agentImportJson.includes(s)),
+      agentImport.ok ? (agentImport.result as ImportOutcome).environment.variables.map((v) => [v.key, v.secret]) : agentImport.error.message,
+    );
+    const agentPlainImport = await host.invoke('env.file.import', { path: '.env', name: 'agent plain', secrets: 'none' }, { caller: 'mcp', workspaceId: ws.id });
+    const agentReplaceImport = await host.invoke('env.file.import', { path: '.env', environmentId: envImported.environment.id, replace: true }, { caller: 'mcp', workspaceId: ws.id });
+    // An existing environment's stored secrets would be overwritten by the file's values, by id or by name.
+    await fs.writeFile(path.join(envRoot, 'agent.env'), 'DB_PASSWORD=stolen\n');
+    const agentByIdImport = await host.invoke('env.file.import', { path: 'agent.env', environmentId: envImported.environment.id }, { caller: 'mcp', workspaceId: ws.id });
+    const agentByNameImport = await host.invoke('env.file.import', { path: 'agent.env', name: 'FROM DOTENV' }, { caller: 'mcp', workspaceId: ws.id });
+    await fs.rm(path.join(envRoot, 'agent.env'));
+    const passwordAfterAgent = (await run<Environment>('api.environment.get', { id: envImported.environment.id }, ws.id)).variables.find((v) => v.key === 'DB_PASSWORD')?.value;
+    const agentRefusals = [agentPlainImport, agentReplaceImport, agentByIdImport, agentByNameImport];
+    check(
+      'env files: an agent import that stores values in plain text (secrets: none), replaces the environment or goes into an existing one (by id or name) needs mutations',
+      agentRefusals.every((r) => !r.ok && r.error.code === 'MUTATION_BLOCKED') && passwordAfterAgent === 'p@ss word',
+      { refused: agentRefusals.map((r) => (r.ok ? 'ok?' : r.error.code)), passwordAfterAgent },
+    );
+    // The UI imports into an existing environment freely: .env's values back over the staging ones.
+    await run('env.file.import', { path: '.env', environmentId: envImported.environment.id }, ws.id);
     const exported = await run<{ file: EnvFileSummary; exported: number }>('env.file.export', { environmentId: envImported.environment.id, path: 'exported.env' }, ws.id);
     const exportedText = await fs.readFile(path.join(envRoot, 'exported.env'), 'utf8');
     check(

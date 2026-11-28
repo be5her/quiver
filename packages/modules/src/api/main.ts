@@ -90,6 +90,8 @@ import {
   listEnvironments,
   resolveVariableMap,
   saveEnvironment,
+  environmentSaveTouchesSecrets,
+  variableOverwritesSecret,
   secretVariableValues,
   setActiveEnvironmentId,
   listResolvedVariables,
@@ -208,7 +210,8 @@ async function runCaptures(ctx: CommandContext, request: ApiRequest, response: A
   if (!captures.length) return undefined;
   const w = ws(ctx);
   const envId = environmentId === undefined ? await getActiveEnvironmentId(w) : environmentId;
-  const env = envId ? await getEnvironment(w, ctx.host, envId) : undefined;
+  // Masked: the save keeps the secrets the captures do not change.
+  const env = envId ? await getEnvironment(w, ctx.host, envId, true) : undefined;
   const results: CapturedValue[] = captures.map((capture) => {
     const variable = capture.variable.trim();
     // Marked secret, named like a credential, or already secret in the environment: never in the committed file.
@@ -220,17 +223,42 @@ async function runCaptures(ctx: CommandContext, request: ApiRequest, response: A
   const done = (captured: CapturedValue[]): CaptureOutcome => ({ captured, secrets: secretsRead });
   const fail = (error: string) => done(results.map((r) => (r.ok ? { ...r, value: null, ok: false, error } : r)));
   if (!env) return fail('No environment is active, so there is nowhere to write it');
+  // The gate on the send looked before the request went out; the request, the active environment or the stored
+  // secrets may have changed since. An agent's call that was not let through as changing data never replaces a secret.
+  if (ctx.caller === 'mcp' && !ctx.mutatingAuthorized) {
+    for (const [i, r] of results.entries()) {
+      if (r.ok && (await variableOverwritesSecret(w, r.variable, env.id))) {
+        results[i] = { ...r, value: null, ok: false, error: 'It would replace a secret stored on this machine, which agents need the permission to change data for; the stored value was kept' };
+      }
+    }
+  }
   let variables = env.variables;
   for (const r of results) {
     if (r.ok && r.value !== null) variables = defineVariableIn(variables, r.variable, r.value, newId(), r.secret);
   }
   if (variables === env.variables) return done(results);
   try {
-    await saveEnvironment(w, ctx.host, { ...env, variables });
+    await saveEnvironment(w, ctx.host, { ...env, variables }, true);
   } catch (err) {
     return fail(`The environment could not be saved: ${(err as Error).message}`);
   }
   return done(results);
+}
+
+/**
+ * Whether the captures of these requests would overwrite a secret stored on this machine in the
+ * environment they write to (the given one, else the active one; none with `null`): what an agent
+ * needs mutations for. A capture into a plain or new variable is not.
+ */
+async function capturesOverwriteSecret(w: WorkspaceApi, requests: Pick<ApiRequest, 'capture'>[], environmentId?: string | null): Promise<boolean> {
+  if (environmentId === null) return false;
+  for (const request of requests) {
+    for (const capture of request.capture ?? []) {
+      const variable = capture.variable.trim();
+      if (capture.enabled && variable && (await variableOverwritesSecret(w, variable, environmentId))) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -559,8 +587,21 @@ const requestSend = defineCommand({
   id: 'api.request.send',
   title: 'Send API request',
   description:
-    'Sends an HTTP request and returns status, headers, body and timings. Pass a saved requestId, an inline request (only method and url are needed) or a curl command (`curl`): an inline request without an id, or a curl command, is a quick request, sent like any other and kept in the history (with no requestId) but never saved. A request\'s `capture` entries write values from the response (a JSON path into the body, a header, a cookie, the status) into the environment; `captured` reports each, secret ones masked for agents. Variables like {{baseUrl}} resolve from global variables and the active (or given) environment. A request\'s `checks` (assertions on the status, a header, the body, a JSON path, the time or the size) are run on the response and reported in `checks`. Send options are the defaults, then the request\'s own `options`, then the `options` given here. Pass a `sendId` to be able to stop the send with api.request.cancel. For agents, the credentials and secret variables in `sent` (what went on the wire) are masked, and the same secrets (what a secret capture read among them) are scrubbed from the response\'s headers and body.',
+    'Sends an HTTP request and returns status, headers, body and timings. Pass a saved requestId, an inline request (only method and url are needed) or a curl command (`curl`): an inline request without an id, or a curl command, is a quick request, sent like any other and kept in the history (with no requestId) but never saved. A request\'s `capture` entries write values from the response (a JSON path into the body, a header, a cookie, the status) into the environment; `captured` reports each, secret ones masked for agents. Variables like {{baseUrl}} resolve from global variables and the active (or given) environment. A request\'s `checks` (assertions on the status, a header, the body, a JSON path, the time or the size) are run on the response and reported in `checks`. Send options are the defaults, then the request\'s own `options`, then the `options` given here. Pass a `sendId` to be able to stop the send with api.request.cancel. For agents, the credentials and secret variables in `sent` (what went on the wire) are masked, and the same secrets (what a secret capture read among them) are scrubbed from the response\'s headers and body. A capture that would overwrite a secret stored on this machine needs mutations enabled.',
   scope: 'workspace',
+  // The request the handler sends: a curl command has no captures, an inline request comes before a saved one.
+  mutating: async (input, ctx) => {
+    try {
+      if (input.curl !== undefined) return false;
+      const w = ws(ctx);
+      const request = input.request ?? (input.requestId ? await w.store.get<ApiRequest>(COLLECTIONS.requests, input.requestId) : undefined);
+      // Nothing to send: the handler refuses it.
+      if (!request) return false;
+      return await capturesOverwriteSecret(w, [request], input.environmentId);
+    } catch {
+      return true;
+    }
+  },
   input: SendInput,
   handler: (input, ctx) => sendRequest(ctx, input),
 });
@@ -958,16 +999,18 @@ const environmentCreate = defineCommand({
   description: 'Creates an empty environment.',
   scope: 'workspace',
   input: z.object({ name: z.string().min(1) }),
-  handler: async ({ name }, ctx) => saveEnvironment(ws(ctx), ctx.host, newEnvironment(name)),
+  handler: async ({ name }, ctx) => saveEnvironment(ws(ctx), ctx.host, newEnvironment(name), ctx.caller === 'mcp'),
 });
 
 const environmentSave = defineCommand({
   id: 'api.environment.save',
   title: 'Save environment',
-  description: 'Saves an environment. Variables flagged secret are stored encrypted on this machine only.',
+  description:
+    'Saves an environment. Variables flagged secret are stored encrypted on this machine only. Secret values are masked for agents: send a secret back with the masked value to keep it. Dropping, overwriting, un-secreting, renaming or enabling a stored secret needs mutations enabled.',
   scope: 'workspace',
+  mutating: async ({ environment }, ctx) => environmentSaveTouchesSecrets(ws(ctx), environment),
   input: z.object({ environment: EnvironmentSchema }),
-  handler: async ({ environment }, ctx) => saveEnvironment(ws(ctx), ctx.host, environment),
+  handler: async ({ environment }, ctx) => saveEnvironment(ws(ctx), ctx.host, environment, ctx.caller === 'mcp'),
 });
 
 const environmentDelete = defineCommand({
@@ -1001,9 +1044,9 @@ const variablesList = defineCommand({
 const variablesSet = defineCommand({
   id: 'api.variables.set',
   title: 'Set a variable value',
-  description: 'Changes the value {{name}} resolves to, where it is defined: the active environment (secrets stay encrypted on this machine) or else the global variables. Does not create variables. Changing a global variable needs mutations enabled, since every workspace sees it.',
+  description: 'Changes the value {{name}} resolves to, where it is defined: the active environment (secrets stay encrypted on this machine) or else the global variables. Does not create variables. Changing a global variable needs mutations enabled, since every workspace sees it, and so does overwriting a secret stored on this machine.',
   scope: 'workspace',
-  mutating: async ({ name }, ctx) => (await variableSource(ws(ctx), ctx.host, name)) !== 'environment',
+  mutating: async ({ name }, ctx) => (await variableSource(ws(ctx), ctx.host, name)) !== 'environment' || variableOverwritesSecret(ws(ctx), name),
   input: z.object({ name: z.string().min(1), value: z.string() }),
   handler: async ({ name, value }, ctx) => setResolvedVariable(ws(ctx), ctx.host, name, value),
 });
@@ -1011,9 +1054,9 @@ const variablesSet = defineCommand({
 const variablesDefine = defineCommand({
   id: 'api.variables.define',
   title: 'Define a variable',
-  description: 'Gives {{name}} a value in a chosen environment (optionally secret, stored encrypted on this machine) or in the global variables. Updates the definition already there instead of adding a duplicate. Writing a global variable needs mutations enabled, since every workspace sees it.',
+  description: 'Gives {{name}} a value in a chosen environment (optionally secret, stored encrypted on this machine) or in the global variables. Updates the definition already there instead of adding a duplicate. Writing a global variable needs mutations enabled, since every workspace sees it, and so does overwriting a secret stored on this machine.',
   scope: 'workspace',
-  mutating: ({ target }) => target.kind === 'global',
+  mutating: async ({ name, target }, ctx) => target.kind === 'global' || variableOverwritesSecret(ws(ctx), name, target.id),
   input: z.object({
     name: z.string().regex(DEFINABLE_VARIABLE_NAME, 'Use letters, digits, _, . and -, starting with a letter or _'),
     value: z.string(),
@@ -1314,8 +1357,20 @@ const collectionRun = defineCommand({
   id: 'api.collection.run',
   title: 'Run API collection',
   description:
-    'Sends the requests of a collection one after another, in their order (then its sub-collections\', by name, unless recursive is false), applying each request\'s captures before the next one is sent and running its checks. Returns { runId } at once; follow it with api.run.get, stop it with api.run.cancel. An item passes when a response came back and every check passed, fails when a check failed, and is an error when no response came back. With stopOnFail the run stops at the first failure or error. Every send is recorded in the history; the finished run is kept in api.run.list.',
+    'Sends the requests of a collection one after another, in their order (then its sub-collections\', by name, unless recursive is false), applying each request\'s captures before the next one is sent and running its checks. Returns { runId } at once; follow it with api.run.get, stop it with api.run.cancel. An item passes when a response came back and every check passed, fails when a check failed, and is an error when no response came back. With stopOnFail the run stops at the first failure or error. Every send is recorded in the history; the finished run is kept in api.run.list. A run whose captures would overwrite a secret stored on this machine needs mutations enabled.',
   scope: 'workspace',
+  // The requests the handler would send.
+  mutating: async (input, ctx) => {
+    try {
+      const w = ws(ctx);
+      const collections = await listCollections(w);
+      if (!collections.some((c) => c.id === input.collectionId)) return false;
+      const requests = runOrder(collections, await w.store.list<ApiRequest>(COLLECTIONS.requests), input.collectionId, input.recursive ?? true);
+      return await capturesOverwriteSecret(w, requests, input.environmentId);
+    } catch {
+      return true;
+    }
+  },
   input: z.object({
     collectionId: z.string(),
     environmentId: z.string().nullable().optional().describe('The environment to resolve variables from and write captures to; the active one when left out.'),
@@ -1623,7 +1678,7 @@ async function runImport(ctx: CommandContext, input: z.infer<typeof ImportInput>
   for (const c of collections) await w.store.put(COLLECTIONS.collections, c);
   for (const r of requests) await w.store.put(COLLECTIONS.requests, r);
   const savedEnvironments = [];
-  for (const e of environments) savedEnvironments.push(await saveEnvironment(w, ctx.host, e));
+  for (const e of environments) savedEnvironments.push(await saveEnvironment(w, ctx.host, e, true));
   return {
     collectionId: root?.id ?? null,
     name: root?.name ?? null,

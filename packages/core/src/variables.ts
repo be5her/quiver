@@ -63,6 +63,27 @@ export function defineVariableIn(layer: Variable[], name: string, value: string,
   return [...layer, { id, key: name, value, enabled: true, ...(secret ? { secret: true } : {}) }];
 }
 
+/**
+ * Whether saving `next` over the `stored` rows of an environment would change a secret kept
+ * encrypted on this machine (`withCipher`: the ids of the rows that have one): delete it,
+ * overwrite it, make it plain, give its id another key, enable it, or use its id twice. A row
+ * that carries its secret through untouched (secret, value `mask`, same key, not newly enabled)
+ * changes nothing.
+ */
+export function variableSaveTouchesSecrets(stored: Variable[], withCipher: ReadonlySet<string>, next: Variable[], mask: string): boolean {
+  if (!withCipher.size) return false;
+  const before = new Map(stored.map((v) => [v.id, v]));
+  const seen = new Set<string>();
+  for (const v of next) {
+    if (!withCipher.has(v.id)) continue;
+    if (seen.has(v.id)) return true;
+    seen.add(v.id);
+    const old = before.get(v.id);
+    if (!old || !v.secret || v.value !== mask || v.key !== old.key || (v.enabled && !old.enabled)) return true;
+  }
+  return [...withCipher].some((id) => !seen.has(id));
+}
+
 export function resolveTemplate(input: string, vars: Record<string, string>): string {
   if (!input || !input.includes('{{')) return input;
   return input.replace(PLACEHOLDER, (whole, name: string) => {

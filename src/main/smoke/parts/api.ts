@@ -56,6 +56,45 @@ export default definePart({
     );
     await run('config.update', { patch: { globalVariables: globalsBefore } }, null);
 
+    // An agent saving the masked environment back keeps the secret and gets it masked; changing a stored secret needs mutations.
+    const asMcp = { caller: 'mcp' as const, workspaceId: ws.id };
+    const maskedGet = await host.invoke('api.environment.get', { id: env.id }, asMcp);
+    const maskedEnv = maskedGet.ok ? (maskedGet.result as Environment) : env;
+    const agentSave = await host.invoke('api.environment.save', { environment: maskedEnv }, asMcp);
+    const agentSavedToken = agentSave.ok ? (agentSave.result as Environment).variables.find((v) => v.key === 'token') : undefined;
+    const tokenAfterAgentSave = (await run<Environment>('api.environment.get', { id: env.id }, ws.id)).variables.find((v) => v.key === 'token');
+    const uiSave = await run<Environment>('api.environment.save', { environment: maskedEnv }, ws.id);
+    const agentOverwrite = await host.invoke('api.environment.save', { environment: { ...maskedEnv, variables: maskedEnv.variables.map((v) => (v.key === 'token' ? { ...v, value: 'stolen' } : v)) } }, asMcp);
+    const agentDrop = await host.invoke('api.environment.save', { environment: { ...maskedEnv, variables: maskedEnv.variables.filter((v) => v.key !== 'token') } }, asMcp);
+    const agentUnsecret = await host.invoke('api.environment.save', { environment: { ...maskedEnv, variables: maskedEnv.variables.map((v) => (v.key === 'token' ? { ...v, secret: false } : v)) } }, asMcp);
+    const agentSetSecret = await host.invoke('api.variables.set', { name: 'token', value: 'stolen' }, asMcp);
+    const tokenAfterRefused = (await run<Environment>('api.environment.get', { id: env.id }, ws.id)).variables.find((v) => v.key === 'token');
+    const refusedForAgent = (r: typeof agentDrop) => !r.ok && r.error.code === 'MUTATION_BLOCKED';
+    check(
+      'api.environment.save: an agent saving the masked environment gets it masked and the secret still resolves; the UI gets the value; dropping, overwriting or un-secreting a stored secret needs mutations for agents',
+      agentSave.ok && agentSavedToken?.value === '••••••••' && tokenAfterAgentSave?.value === 's3cret' &&
+        uiSave.variables.find((v) => v.key === 'token')?.value === 's3cret' &&
+        refusedForAgent(agentOverwrite) && refusedForAgent(agentDrop) && refusedForAgent(agentUnsecret) && refusedForAgent(agentSetSecret) &&
+        tokenAfterRefused?.value === 's3cret' && tokenAfterRefused.secret === true,
+      {
+        agentSave: agentSave.ok ? agentSavedToken : agentSave.error.message,
+        tokenAfterAgentSave,
+        refused: [agentOverwrite, agentDrop, agentUnsecret, agentSetSecret].map((r) => (r.ok ? 'ok?' : r.error.code)),
+        tokenAfterRefused,
+      },
+    );
+    // An id that differs only in case is another environment's file on Windows and macOS: refused, and gated for agents first.
+    const caseId = env.id.toUpperCase() !== env.id ? env.id.toUpperCase() : env.id.toLowerCase();
+    const caseEnv = { ...maskedEnv, id: caseId, variables: [] };
+    const agentCaseSave = await host.invoke('api.environment.save', { environment: caseEnv }, asMcp);
+    const uiCaseSave = await host.invoke('api.environment.save', { environment: caseEnv }, { caller: 'ui', workspaceId: ws.id });
+    const tokenAfterCase = (await run<Environment>('api.environment.get', { id: env.id }, ws.id)).variables.find((v) => v.key === 'token');
+    check(
+      'api.environment.save: an id differing only in case from an existing environment needs mutations for agents and is refused for everyone, the environment left as it was',
+      caseId !== env.id && refusedForAgent(agentCaseSave) && !uiCaseSave.ok && uiCaseSave.error.code === 'INVALID_INPUT' && tokenAfterCase?.value === 's3cret',
+      { agent: agentCaseSave.ok ? 'ok?' : agentCaseSave.error.code, ui: uiCaseSave.ok ? 'ok?' : uiCaseSave.error.code, tokenAfterCase },
+    );
+
     // api.variables.define adds a missing variable to a chosen environment (secret or not) or the globals.
     const defined = await run<{ environmentName?: string }>('api.variables.define', { name: 'partner', value: 'acme', target: { kind: 'environment', id: env.id }, secret: true }, ws.id);
     await run('api.variables.define', { name: 'partner', value: 'acme2', target: { kind: 'environment', id: env.id }, secret: true }, ws.id);
@@ -668,17 +707,29 @@ export default definePart({
       const chained =await run<ApiResponse>('api.request.send', { request: { ...saved, id: '', name: 'chained', url: '{{baseUrl}}/me?user={{capUser}}', headers: [], auth: { type: 'bearer', token: '{{capToken}}' } } }, ws.id);
       const chainedEcho = JSON.parse(chained.body) as { url: string; headers: Record<string, string> };
       check('captures: the next request resolves the captured variables', chainedEcho.url === '/me?user=7' && chainedEcho.headers.authorization === 'Bearer cap-tok-123', { url: chainedEcho.url, authorization: chainedEcho.headers.authorization });
+      // A capture that would overwrite a secret stored on this machine needs mutations for agents: a saved request's, or an inline one's.
+      const agentOverSecret = await host.invoke('api.request.send', { requestId: login.id }, { caller: 'mcp', workspaceId: ws.id });
+      const agentInlineOverSecret = await host.invoke('api.request.send', { request: { ...login, id: '', capture: [cap('token', 'body', '$.token')] } }, { caller: 'mcp', workspaceId: ws.id });
+      const afterOverSecret = await run<Environment>('api.environment.get', { id: env.id }, ws.id);
+      check(
+        'captures: an agent send whose captures would overwrite a stored secret (a saved request, an inline one) needs mutations, and the secrets stay as they were',
+        !agentOverSecret.ok && agentOverSecret.error.code === 'MUTATION_BLOCKED' && !agentInlineOverSecret.ok && agentInlineOverSecret.error.code === 'MUTATION_BLOCKED' &&
+          afterOverSecret.variables.find((v) => v.key === 'token')?.value === 's3cret' && afterOverSecret.variables.find((v) => v.key === 'capToken')?.value === 'cap-tok-123',
+        { saved: agentOverSecret.ok ? 'ok?' : agentOverSecret.error.code, inline: agentInlineOverSecret.ok ? 'ok?' : agentInlineOverSecret.error.code },
+      );
+      // Without the stored secret captures, an agent's send may write them anew and overwrite the plain ones (capUser, capSession).
+      await run('api.environment.save', { environment: { ...afterOverSecret, variables: afterOverSecret.variables.filter((v) => !(v.secret && (v.key.startsWith('cap') || v.key === 'adminToken'))) } }, ws.id);
       const agentLogin = await host.invoke('api.request.send', { requestId: login.id }, { caller: 'mcp', workspaceId: ws.id });
       const agentResponse = agentLogin.ok ? (agentLogin.result as ApiResponse) : null;
       const agentCaptured = agentResponse?.captured ?? [];
       const agentText = JSON.stringify(agentResponse ?? {});
       const noEnv = await run<ApiResponse>('api.request.send', { request: { ...login, url: `http://127.0.0.1:${echoPort}/auth/login` }, environmentId: null }, ws.id);
       check(
-        'captures: an agent sees secret captures masked and scrubbed from the body and headers it gets, and without an environment the captures fail but the send does not',
+        'captures: an agent sees secret captures masked and scrubbed from the body and headers it gets (writing new secrets and over plain variables needs no mutations), and without an environment the captures fail but the send does not',
         agentCaptured.find((c) => c.variable === 'capToken')?.value === REDACTED && agentCaptured.find((c) => c.variable === 'adminToken')?.value === REDACTED && agentCaptured.find((c) => c.variable === 'capUser')?.value === '7' &&
           !agentText.includes('cap-tok-123') && !agentText.includes('req-42') && agentResponse?.body.includes('"id":7') === true && agentResponse.headers.some(([k, v]) => k.toLowerCase() === 'x-request-id' && v === REDACTED) &&
           noEnv.status === 200 && (noEnv.captured ?? []).every((c) => !c.ok && c.value === null) && (noEnv.captured ?? []).filter((c) => (c.error ?? '').includes('No environment')).length === 5,
-        { agent: agentCaptured.map((c) => `${c.variable}=${c.value}`), leaked: ['cap-tok-123', 'req-42'].filter((s) => agentText.includes(s)), noEnv: noEnv.captured?.[0]?.error },
+        { agent: agentLogin.ok ? agentCaptured.map((c) => `${c.variable}=${c.value}`) : agentLogin.error.code, leaked: ['cap-tok-123', 'req-42'].filter((s) => agentText.includes(s)), noEnv: noEnv.captured?.[0]?.error },
       );
       // Checks quote what they read: on a secret capture's JSON path, or a secret header, an agent must get them scrubbed. A null in the body reads nothing.
       const checkedLogin = await host.invoke(
@@ -686,7 +737,7 @@ export default definePart({
         {
           request: {
             ...login,
-            capture: [cap('capToken', 'body', '$.token', true), cap('capReq', 'header', 'X-Request-Id', true), cap('capUser', 'body', '$.refresh')],
+            capture: [cap('capToken2', 'body', '$.token', true), cap('capReq2', 'header', 'X-Request-Id', true), cap('capUser', 'body', '$.refresh')],
             checks: [
               { id: 'k1', enabled: true, on: 'jsonPath', op: 'exists', path: '$.token', expected: '' },
               { id: 'k2', enabled: true, on: 'header', op: 'eq', path: 'X-Request-Id', expected: 'req-42' },
@@ -1237,6 +1288,19 @@ export default definePart({
 
       // Cancel: the request in flight stops and the rest are not sent; an agent may start and stop runs too.
       await run('api.request.save', { request: { ...first, order: 0, url: `${origin}/slow?ms=4000`, checks: undefined } }, ws.id);
+      // A run whose captures would overwrite a stored secret needs mutations for agents; nothing is sent.
+      await run('api.variables.define', { name: 'runToken', value: 'kept', target: { kind: 'environment', id: env.id }, secret: true }, ws.id);
+      const historyBeforeRefused = (await run<HistoryEntry[]>('api.history.list', { limit: 500 }, ws.id)).length;
+      const agentRunOverSecret = await host.invoke('api.collection.run', { collectionId: flow.id, environmentId: env.id }, { caller: 'mcp', workspaceId: ws.id });
+      const runTokenEnv = await run<Environment>('api.environment.get', { id: env.id }, ws.id);
+      check(
+        'api.collection.run: an agent run whose captures would overwrite a stored secret needs mutations, and sends nothing',
+        !agentRunOverSecret.ok && agentRunOverSecret.error.code === 'MUTATION_BLOCKED' &&
+          runTokenEnv.variables.find((v) => v.key === 'runToken')?.value === 'kept' &&
+          (await run<HistoryEntry[]>('api.history.list', { limit: 500 }, ws.id)).length === historyBeforeRefused,
+        agentRunOverSecret.ok ? 'ok?' : agentRunOverSecret.error.code,
+      );
+      await run('api.environment.save', { environment: { ...runTokenEnv, variables: runTokenEnv.variables.filter((v) => v.key !== 'runToken') } }, ws.id);
       const agentStart = await host.invoke('api.collection.run', { collectionId: flow.id, environmentId: env.id }, { caller: 'mcp', workspaceId: ws.id });
       const slowRunId = agentStart.ok ? (agentStart.result as { runId: string }).runId : '';
       await until(async () => (await run<ApiRun>('api.run.get', { runId: slowRunId }, ws.id)).items[0]?.status === 'running', 3000);

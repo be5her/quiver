@@ -106,12 +106,16 @@ export class CommandRegistry {
     }
 
     // Agents only: the UI is the user, and the CLI is the user's own process.
-    if (ctx.caller === 'mcp') await this.authorize(command, parsed.data, ctx, trace);
-    return (await command.handler(parsed.data, ctx)) as O;
+    if (ctx.caller !== 'mcp') return (await command.handler(parsed.data, ctx)) as O;
+    const mutatingAuthorized = await this.authorize(command, parsed.data, ctx, trace);
+    return (await command.handler(parsed.data, { ...ctx, mutatingAuthorized })) as O;
   }
 
-  /** Lets an agent's call through, asks the user about it, or refuses it, as the permissions say. */
-  private async authorize(command: CommandDefinition, input: unknown, ctx: CommandContext, trace: ExecuteTrace): Promise<void> {
+  /**
+   * Lets an agent's call through, asks the user about it, or refuses it, as the permissions say. Resolves to whether
+   * the call counted as one that changes data.
+   */
+  private async authorize(command: CommandDefinition, input: unknown, ctx: CommandContext, trace: ExecuteTrace): Promise<boolean> {
     const { id } = command;
     const mcp = ctx.host.config.get().mcp;
     const refuse = (decision: AgentCallDecision, reason: string, message: string, extra: Record<string, unknown> = {}): never => {
@@ -149,7 +153,7 @@ export class CommandRegistry {
     const decision = decide(mcp);
     if (decision.action === 'allow') {
       trace.decision = 'allowed';
-      return;
+      return mutates;
     }
     refuseDenied(decision);
 
@@ -171,12 +175,12 @@ export class CommandRegistry {
       if (now.paused) refuse('paused', 'paused', `Command "${id}" was waiting for the user's approval when agents were paused.`);
       refuseDenied(decide(now));
       trace.decision = 'approved';
-      return;
+      return mutates;
     }
     if (outcome.reason === 'approval-timeout') refuse('approval-timeout', 'approval-timeout', `Command ${what} waited for the user's approval and got no answer in time.`, actionDetails);
     if (outcome.reason === 'paused') refuse('paused', 'paused', `Command ${what} was waiting for the user's approval when agents were paused.`, actionDetails);
     if (outcome.reason === 'cancelled') refuse('cancelled', 'cancelled', `Command ${what} stopped waiting for the user's approval because the call was cancelled.`, actionDetails);
-    refuse('denied', 'denied', `The user denied ${what}.`, actionDetails);
+    return refuse('denied', 'denied', `The user denied ${what}.`, actionDetails);
   }
 }
 

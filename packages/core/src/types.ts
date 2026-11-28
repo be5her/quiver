@@ -265,6 +265,12 @@ export interface CommandContext {
   agent?: McpAgent;
   /** Aborts when the caller goes away: an MCP client's connection closed or it cancelled the call. */
   signal?: AbortSignal;
+  /**
+   * Set by the registry for an `mcp` call: whether the call was let through as one that changes data (its `mutating`
+   * said so and the permissions allowed or the user approved it). A handler that finds, when it comes to write, more
+   * than `mutating` saw (the data changed in between) refuses that write unless this is true.
+   */
+  mutatingAuthorized?: boolean;
 }
 
 export type AnyZodObject = z.ZodObject<z.ZodRawShape>;
