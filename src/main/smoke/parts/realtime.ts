@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { rootCertificates } from 'node:tls';
 import type { RealtimeConnectionSummary, RealtimeMessage } from '@quiver/core';
-import { definePart, scratchProject } from '../part';
+import { definePart, scratchProject, until } from '../part';
 
 export default definePart({
   name: 'realtime',
@@ -253,6 +253,91 @@ export default definePart({
       );
       await run('realtime.connection.delete', { id: moved.id }, ws.id);
       await new Promise<void>((resolve) => trap.close(() => resolve()));
+    }
+
+    // Secret origins: a read-only agent opens a connection that carries a secret (in its URL or auth) only to an origin
+    // the user sent one to from Quiver, and sends a message with a secret variable only over such a connection.
+    {
+      const { WebSocketServer } = await import('ws');
+      const handshakes: { server: string; url: string; auth: string | null }[] = [];
+      const received: { server: string; data: string }[] = [];
+      const serve = async (name: string) => {
+        const http = createServer();
+        const wss = new WebSocketServer({ server: http });
+        wss.on('connection', (socket, req) => {
+          handshakes.push({ server: name, url: req.url ?? '', auth: req.headers.authorization ?? null });
+          socket.on('message', (data) => received.push({ server: name, data: String(data) }));
+        });
+        await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve));
+        return { http, wss, url: `ws://127.0.0.1:${(http.address() as AddressInfo).port}` };
+      };
+      const p = await serve('p');
+      const q = await serve('q');
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const code = (r: Awaited<ReturnType<typeof asAgent>>) => (r.ok ? `ok:${(r.result as RealtimeConnectionSummary | undefined)?.status ?? ''}` : `${r.error.code}:${(r.error.details as { reason?: string } | undefined)?.reason ?? ''}`);
+      const save = (connection: Record<string, unknown>) => run<RealtimeConnectionSummary>('realtime.connection.save', { connection: { kind: 'websocket', reconnect: false, ...connection } }, ws.id);
+      const inUrl = await save({ name: 'origin url secret', url: `${p.url}/s?t={{token}}` });
+      const inAuth = await save({ name: 'origin auth secret', url: `${p.url}/a`, auth: { type: 'bearer', token: '{{token}}' } });
+      const urlBefore = await asAgent('realtime.connect', { id: inUrl.id });
+      const authBefore = await asAgent('realtime.connect', { id: inAuth.id });
+      const handshakesBefore = handshakes.length;
+      const uiOpen = await run<RealtimeConnectionSummary>('realtime.connect', { id: inUrl.id }, ws.id);
+      await run('realtime.disconnect', { id: inUrl.id }, ws.id);
+      const urlAfter = await asAgent('realtime.connect', { id: inUrl.id });
+      const authAfter = await asAgent('realtime.connect', { id: inAuth.id });
+      check(
+        'realtime: a read-only agent may not connect with a secret in the URL or auth to an origin the user never sent one to, and no handshake arrives; after a UI connect it may',
+        code(urlBefore) === 'MUTATION_BLOCKED:read-only' && code(authBefore) === 'MUTATION_BLOCKED:read-only' && handshakesBefore === 0 &&
+          uiOpen.status === 'open' && code(urlAfter) === 'ok:open' && code(authAfter) === 'ok:open' &&
+          handshakes.length === 3 && handshakes[1].url === '/s?t=s3cret' && handshakes[2].auth === 'Bearer s3cret',
+        { urlBefore: code(urlBefore), authBefore: code(authBefore), handshakesBefore, uiOpen: uiOpen.status, urlAfter: code(urlAfter), authAfter: code(authAfter), handshakes },
+      );
+
+      // A message with a secret variable goes over a connection open to a trusted origin, not over one to another.
+      const plainConn = await save({ name: 'origin plain', url: `${q.url}/plain` });
+      const plainOpen = await asAgent('realtime.connect', { id: plainConn.id });
+      const toTrusted = await asAgent('realtime.send', { id: inUrl.id, data: 'k={{token}}' });
+      const toOther = await asAgent('realtime.send', { id: plainConn.id, data: 'k={{token}}' });
+      const plainSend = await asAgent('realtime.send', { id: plainConn.id, data: 'hello' });
+      await until(() => received.length >= 2, 2000);
+      check(
+        'realtime: an agent may send a secret variable over a connection to a trusted origin, not over one to an untrusted origin (nothing arrives), and a plain message goes',
+        code(plainOpen) === 'ok:open' && toTrusted.ok && code(toOther) === 'MUTATION_BLOCKED:read-only' && plainSend.ok &&
+          received.some((m) => m.server === 'p' && m.data === 'k=s3cret') && !received.some((m) => m.server === 'q' && m.data.includes('s3cret')) && received.some((m) => m.server === 'q' && m.data === 'hello'),
+        { plainOpen: code(plainOpen), toTrusted: toTrusted.ok || toTrusted.error.message, toOther: code(toOther), plainSend: plainSend.ok || plainSend.error.message, received },
+      );
+      // The user's connect of a connection already open, whose saved URL moved to another origin, connects nothing:
+      // that origin is not trusted by it, and an agent still may not connect there.
+      const qOrigin = q.url.replace(/^ws:/, 'http:');
+      const handshakesMoved = handshakes.length;
+      await run('realtime.connection.save', { connection: { id: inUrl.id, url: `${q.url}/s?t={{token}}` } }, ws.id);
+      const uiAgain = await run<RealtimeConnectionSummary>('realtime.connect', { id: inUrl.id }, ws.id);
+      const listedMoved = ((await asAgent('api.origins.list', {})) as { ok: true; result: { origins: string[] } }).result.origins;
+      await run('realtime.disconnect', { id: inUrl.id }, ws.id);
+      const agentMoved = await asAgent('realtime.connect', { id: inUrl.id });
+      check(
+        'realtime: the UI connecting a connection already open after its URL moved to another origin does not trust that origin, and an agent is then refused there',
+        uiAgain.status === 'open' && handshakes.length === handshakesMoved && !listedMoved.includes(qOrigin) && code(agentMoved) === 'MUTATION_BLOCKED:read-only',
+        { uiAgain: uiAgain.status, handshakes: handshakes.length - handshakesMoved, listedMoved, agentMoved: code(agentMoved) },
+      );
+      // A password in a URL written without a scheme, also after a user name that holds an @, is a secret too.
+      const qHost = q.url.replace(/^ws:\/\//, '');
+      const bare = await save({ name: 'origin bare password', url: `u:pw-bare@${qHost}/bare` });
+      const atUser = await save({ name: 'origin at user', url: `alice@corp.com:pw-at@${qHost}/at` });
+      const handshakesBare = handshakes.length;
+      const bareTry = await asAgent('realtime.connect', { id: bare.id });
+      const atTry = await asAgent('realtime.connect', { id: atUser.id });
+      check(
+        'realtime: an agent may not connect to an untrusted origin with a password in a scheme-less URL, or after a user name holding an @, and no handshake arrives',
+        code(bareTry) === 'MUTATION_BLOCKED:read-only' && code(atTry) === 'MUTATION_BLOCKED:read-only' && handshakes.length === handshakesBare,
+        { bareTry: code(bareTry), atTry: code(atTry), handshakes: handshakes.slice(handshakesBare) },
+      );
+      for (const c of [inUrl, inAuth, plainConn, bare, atUser]) await run('realtime.connection.delete', { id: c.id }, ws.id);
+      for (const s of [p, q]) {
+        for (const client of s.wss.clients) client.terminate();
+        await new Promise<void>((resolve) => s.wss.close(() => resolve()));
+        await new Promise<void>((resolve) => s.http.close(() => resolve()));
+      }
     }
 
     return {

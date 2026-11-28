@@ -272,9 +272,11 @@ export interface CommandContext {
   /** Aborts when the caller goes away: an MCP client's connection closed or it cancelled the call. */
   signal?: AbortSignal;
   /**
-   * Set by the registry for an `mcp` call: whether the call was let through as one that changes data (its `mutating`
-   * said so and the permissions allowed or the user approved it). A handler that finds, when it comes to write, more
-   * than `mutating` saw (the data changed in between) refuses that write unless this is true.
+   * Set by the registry for an `mcp` call: whether the call was let through as one that changes data: its `mutating`
+   * said so and the permissions allowed it or the user approved it, or the permissions allow it even as one that
+   * changes data (allow mode, an allow rule), whatever `mutating` said. A call the user approved in a prompt that
+   * showed it as not changing data gets false. A handler that finds, when it comes to write, more than `mutating` saw
+   * (the data changed in between, a redirect) refuses that write unless this is true.
    */
   mutatingAuthorized?: boolean;
 }
@@ -422,6 +424,11 @@ export interface HostEvents {
    * ended (`streamId`; read api.request.stream.read), or a download of a send given a `sendId` got further (`received` bytes).
    */
   'api.changed': { workspaceId: string; reason: 'run' | 'stream' | 'progress'; runId?: string; streamId?: string; sendId?: string; received?: number };
+  /**
+   * The user's send, run, introspection, token request or realtime connect carried a secret to an origin for the first
+   * time, so it is trusted: agents may now send this workspace's secrets there. The window says so once.
+   */
+  'secrets.originTrusted': { workspaceId: string; origin: string };
   /** A mock server started or stopped, its definition changed, or it captured requests. */
   'mock.changed': { workspaceId: string; serverId: string; reason: 'status' | 'requests' | 'servers' };
   /** A WebSocket or SSE connection changed state, its definition changed, or messages arrived. */

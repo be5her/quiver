@@ -131,13 +131,13 @@ export class CommandRegistry {
     const unknownAction = command.actions !== undefined && action === undefined;
     const mutates = unknownAction || (typeof command.mutating === 'function' ? await command.mutating(input as never, ctx) : Boolean(command.mutating));
     const agentName = ctx.agent?.name;
-    const decide = (config: typeof mcp) =>
+    const decide = (config: typeof mcp, mutating = mutates, withAction = true) =>
       decideAgentPermission({
         commandId: id,
-        mutating: mutates,
+        mutating,
         permissions: config.permissions ?? { mode: config.allowMutating ? 'allow' : 'read-only', rules: [] },
         workspaceRules: workspaceRulesFor(config, ctx.workspace?.id, command.scope),
-        action,
+        action: withAction ? action : undefined,
         agent: agentName,
       });
     const what = action ? `"${id}" (${action})` : `"${id}"`;
@@ -153,7 +153,11 @@ export class CommandRegistry {
     const decision = decide(mcp);
     if (decision.action === 'allow') {
       trace.decision = 'allowed';
-      return mutates;
+      // Let through as changing data when the permissions would have let it through as such too (allow mode, an allow
+      // rule): what the handler finds only as it sends (a redirect, a capture over a secret) is then allowed as well.
+      // Never after a prompt: the user approved what the prompt showed, not a later surprise. Probed without the call's
+      // action: a rule allowing one read action (`db.query.run#select`) says nothing about changing data.
+      return mutates || decide(mcp, true, false).action === 'allow';
     }
     refuseDenied(decision);
 

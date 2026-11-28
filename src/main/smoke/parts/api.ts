@@ -430,7 +430,8 @@ export default definePart({
       );
       const uiGot = await run<ApiResponse>('api.request.send', { request: viaSecret, record: false }, ws.id);
       check('mcp: the UI still sees the request as it went out', uiGot.sent.headers.some(([k, v]) => k === 'Authorization' && v === 'Bearer s3cret') && uiGot.sent.url.endsWith('/agent?ref=s3cret&page=1') && uiGot.sent.bodyPreview === '{"t":"s3cret"}');
-      const agentDown = await rpc('tools/call', { name: 'api_request_send', arguments: { request: { ...saved, id: '', url: 'http://127.0.0.1:1/down?ref={{token}}' }, record: false, options: { timeoutMs: 3000 } } });
+      // To the echo server, where the UI sent the secret already (another origin would be refused before sending), timing out.
+      const agentDown = await rpc('tools/call', { name: 'api_request_send', arguments: { request: { ...saved, id: '', url: '{{baseUrl}}/slow?ms=3000&ref={{token}}' }, record: false, options: { timeoutMs: 200 } } });
       const agentDownText = agentDown.result?.content?.[0]?.text ?? '';
       check('mcp: a failed send does not name the secret either', agentDown.result?.isError === true && agentDownText.includes(`ref=${REDACTED}`) && !agentDownText.includes('s3cret'), agentDownText.slice(0, 200));
       const agentCurl = (await rpc('tools/call', { name: 'api_export_curl', arguments: { requestId: saved.id } })).result?.content?.[0]?.text ?? '';
@@ -815,6 +816,11 @@ export default definePart({
         { method: bin.method, url: bin.url, body: bin.body, type: bin.headers['content-type'], length: bin.headers['content-length'] },
       );
       const uiOutside = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'binary', path: outsideFile } } }, { caller: 'ui', workspaceId: ws.id });
+      // An agent's own request that attaches a file sends a file of the user's: read-only agents never do, wherever it goes.
+      const agentReadOnlyFile = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'binary', path: 'uploads/hello.txt' } } }, { caller: 'mcp', workspaceId: ws.id });
+      const agentReadOnlyForm = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'form', fields: [{ id: 'f', key: 'f', value: 'uploads/hello.txt', enabled: true, kind: 'file' }] } } }, { caller: 'mcp', workspaceId: ws.id });
+      const mcpFilesBefore = host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...mcpFilesBefore, allowMutating: true } } }, null);
       const agentOutside = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'binary', path: outsideFile } } }, { caller: 'mcp', workspaceId: ws.id });
       const agentClimb = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'form', fields: [{ id: 'f', key: 'f', value: '../outside.txt', enabled: true, kind: 'file' }] } } }, { caller: 'mcp', workspaceId: ws.id });
       const agentInside = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'binary', path: 'uploads/hello.txt' } } }, { caller: 'mcp', workspaceId: ws.id });
@@ -823,10 +829,12 @@ export default definePart({
       await fs.symlink(t.hooksFolder, linkUp, 'junction');
       const agentLinked = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'binary', path: 'linked-up/outside-upload.txt' } } }, { caller: 'mcp', workspaceId: ws.id });
       await fs.rmdir(linkUp).catch(() => fs.unlink(linkUp));
+      await run('config.update', { patch: { mcp: mcpFilesBefore } }, null);
       const missing = await host.invoke('api.request.send', { request: { ...base, method: 'POST', url: '{{baseUrl}}/up', body: { type: 'binary', path: 'uploads/nope.bin' } } }, { caller: 'ui', workspaceId: ws.id });
       check(
-        'files: the UI may send any file, an agent only one inside the project (links followed), and a missing file is refused',
-        uiOutside.ok && (JSON.parse((uiOutside.result as ApiResponse).body) as Echo).body === 'from outside' &&
+        'files: the UI may send any file; an agent may attach one only with mutations allowed, and only inside the project (links followed); a missing file is refused',
+        !agentReadOnlyFile.ok && agentReadOnlyFile.error.code === 'MUTATION_BLOCKED' && !agentReadOnlyForm.ok && agentReadOnlyForm.error.code === 'MUTATION_BLOCKED' &&
+          uiOutside.ok && (JSON.parse((uiOutside.result as ApiResponse).body) as Echo).body === 'from outside' &&
           !agentOutside.ok && agentOutside.error.code === 'INVALID_INPUT' && agentOutside.error.message.includes('inside the project folder') &&
           !agentClimb.ok && agentClimb.error.code === 'INVALID_INPUT' && agentInside.ok &&
           !agentLinked.ok && agentLinked.error.code === 'INVALID_INPUT' && agentLinked.error.message.includes('link') &&
@@ -1528,7 +1536,7 @@ export default definePart({
       const inlineEntry = (await run<HistoryEntry[]>('api.history.list', { limit: 1 }, ws.id))[0];
       const mixed = await host.invoke('api.request.send', { curl: 'curl https://example.com', requestId: saved.id }, agent);
       const broken = await host.invoke('api.request.send', { curl: `curl 'https://example.com` }, agent);
-      // A file a curl command sends is checked like any file an agent sends: inside the project only.
+      // A file a curl command sends is gated like any file an agent attaches (and, with mutations allowed, kept inside the project).
       const outside = path.join(os.tmpdir(), `quiver-smoke-quick-${Date.now()}.json`);
       await fs.writeFile(outside, '{"secret":"outside"}');
       const outsideSend = await host.invoke('api.request.send', { curl: `curl -X POST '{{baseUrl}}/f' --data-binary '@${outside.replace(/\\/g, '/')}'` }, agent);
@@ -1538,7 +1546,7 @@ export default definePart({
       check(
         'quick request: an inline request needs only method and url, curl goes alone, a broken command and a file outside the project are refused, and no request file is written',
         inline.ok && inlineEntry.requestId === null && inlineEntry.url === `http://127.0.0.1:${echoPort}/inline?ref=${REDACTED}` &&
-          !mixed.ok && mixed.error.code === 'INVALID_INPUT' && !broken.ok && broken.error.code === 'INVALID_INPUT' && !outsideSend.ok && outsideSend.error.message.includes('inside the project') &&
+          !mixed.ok && mixed.error.code === 'INVALID_INPUT' && !broken.ok && broken.error.code === 'INVALID_INPUT' && !outsideSend.ok && outsideSend.error.code === 'MUTATION_BLOCKED' &&
           requestsAfter === requestsBefore && historyAfter === historyBefore + 2 && !(await fs.readFile(historyFile, 'utf8')).includes('quick-token-222'),
         {
           inline: inline.ok || inline.error.message,
@@ -1602,6 +1610,9 @@ export default definePart({
       const trapUrl = `http://127.0.0.1:${port}`;
       const trapAuth = (tokenUrl: string) => ({ type: 'oauth2' as const, grant: 'client_credentials' as const, tokenUrl, clientId: 'c', clientSecret: '{{token}}', scopes: '', clientAuth: 'body' as const, pkce: false });
       const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      // The user sent the secret to this origin (the cookie jar's 127.0.0.1 cookies go to it too), so what refuses agents below is the TLS rule.
+      await run('api.request.send', { request: { method: 'GET', url: `${trapUrl}/trusted?k={{token}}` }, record: false }, ws.id);
+      hits.length = 0;
       const insecureReqNew = await run<ApiRequest>('api.request.create', { name: 'insecure', url: `${trapUrl}/saved` }, ws.id);
       const insecureReq = await run<ApiRequest>('api.request.save', { request: { ...insecureReqNew, options: { insecure: true }, auth: trapAuth(`${trapUrl}/token`) } }, ws.id);
       const insecureCol = await run<ApiCollection>('api.collection.create', { name: 'insecure collection' }, ws.id);
@@ -1667,6 +1678,235 @@ export default definePart({
       await run('api.oauth2.clear', { auth: trapAuth(`${trapUrl}/slash`) }, ws.id);
       await run('api.collection.delete', { id: insecureCol.id }, ws.id);
       await new Promise<void>((resolve) => trap.close(() => resolve()));
+    }
+
+    // Secret origins: a secret goes on the wire only to an origin the user sent one to from Quiver on this machine. A
+    // read-only agent's send that would carry one anywhere else is refused before anything leaves; once the user sent it
+    // there, it goes. Two servers no part sent anything to: `a`, and `b` on another port of the same host.
+    {
+      type Hit = { server: string; method: string; url: string; headers: Record<string, unknown>; body: string };
+      const hits: Hit[] = [];
+      const serve = async (name: string) => {
+        const server = createServer((req, res) => {
+          let body = '';
+          req.on('data', (c) => (body += c));
+          req.on('end', () => {
+            hits.push({ server: name, method: req.method ?? '', url: req.url ?? '', headers: req.headers, body });
+            const to = /^(?:\/u)?\/r(30[27])\?to=([^&]+)/.exec(req.url ?? '');
+            if (to) return void res.writeHead(Number(to[1]), { location: decodeURIComponent(to[2]) }).end();
+            // Sets a cookie and sends the client on to another path of the same origin.
+            if (req.url === '/setc') return void res.writeHead(302, { location: '/landing', 'set-cookie': 'agentsid=from-server; Path=/' }).end();
+            // A session cookie minted in answer to a request (the agent's, with the user's secret).
+            if (req.url?.startsWith('/mint')) return void res.writeHead(200, { 'set-cookie': 'minted=m-1; Path=/minted' }).end('{}');
+            if (req.url?.startsWith('/echo')) return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ url: req.url }));
+            if (req.url === '/token') return void res.writeHead(200, { 'content-type': 'application/json' }).end('{"access_token":"origin-token","token_type":"Bearer","expires_in":3600}');
+            res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+          });
+        });
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+        return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+      };
+      const a = await serve('a');
+      const b = await serve('b');
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const code = (r: Awaited<ReturnType<typeof asAgent>>) => (r.ok ? 'ok' : `${r.error.code}:${(r.error.details as { reason?: string } | undefined)?.reason ?? ''}`);
+      const at = (server: string) => hits.filter((h) => h.server === server);
+      const origins = async () => ((await asAgent('api.origins.list', {})) as { ok: true; result: { origins: string[] } }).result.origins;
+      // The cookie jar holds 127.0.0.1 cookies from the checks above, sent to every port: those count as secrets too
+      // (checked below), so the sends here leave the jar out unless they are about it.
+      const noJar = { cookies: false };
+      const secretGet = (url: string) => ({ request: { method: 'GET', url: `${url}/data?k={{token}}` }, options: noJar, record: false });
+
+      const firstTry = await asAgent('api.request.send', secretGet(a.url));
+      const listedBefore = await origins();
+      const hitsBefore = at('a').length;
+      const uiSend = await host.invoke('api.request.send', secretGet(a.url), { caller: 'ui', workspaceId: ws.id });
+      const listedAfter = await origins();
+      const afterUi = await asAgent('api.request.send', secretGet(a.url));
+      const otherPort = await asAgent('api.request.send', secretGet(b.url));
+      check(
+        'secret origins: a read-only agent may not send a secret variable to an origin the user never sent one to, and nothing arrives; after the UI sent it there once, it goes; another port of the same host is still refused',
+        code(firstTry) === 'MUTATION_BLOCKED:read-only' && hitsBefore === 0 && !listedBefore.includes(a.url) &&
+          uiSend.ok && listedAfter.includes(a.url) && !listedAfter.includes(b.url) &&
+          code(afterUi) === 'ok' && at('a').length === 2 && at('a')[1].url === '/data?k=s3cret' &&
+          code(otherPort) === 'MUTATION_BLOCKED:read-only' && at('b').length === 0,
+        { firstTry: code(firstTry), hitsBefore, listedBefore, uiSend: uiSend.ok || uiSend.error.message, listedAfter, afterUi: code(afterUi), atA: at('a').map((h) => h.url), otherPort: code(otherPort), atB: at('b').length },
+      );
+
+      // A redirect from the trusted origin to another one, after a hop that carried the secret: refused only when the hop
+      // would still carry it. A 307 repeats a secret body: refused before that hop. A custom header holding it is
+      // stripped across origins, so that redirect goes on without it, as one carrying nothing does.
+      hits.length = 0;
+      const to = (path: string) => encodeURIComponent(`${b.url}${path}`);
+      const viaHeader = await asAgent('api.request.send', { request: { method: 'POST', url: `${a.url}/r307?to=${to('/header')}`, headers: [{ id: 'h', key: 'X-Custom', value: 'v-{{token}}', enabled: true }], body: { type: 'text', content: 'plain' } }, options: noJar, record: false });
+      const viaBody = await asAgent('api.request.send', { request: { method: 'POST', url: `${a.url}/r307?to=${to('/body')}`, body: { type: 'json', content: '{"t":"{{token}}"}' } }, options: noJar, record: false });
+      const clean = await asAgent('api.request.send', { request: { method: 'POST', url: `${a.url}/r307?to=${to('/clean')}`, body: { type: 'text', content: 'plain' } }, options: noJar, record: false });
+      check(
+        'secret origins: a 307 from a trusted origin to another one re-sending a secret body is refused before the second hop with nothing arriving there; one whose secret was only in a custom header goes on with the header stripped, and so does one carrying nothing',
+        code(viaBody) === 'MUTATION_BLOCKED:secret-origin' && !viaBody.ok && viaBody.error.message.includes(b.url) && code(viaHeader) === 'ok' && code(clean) === 'ok' &&
+          at('a').length === 3 && at('b').length === 2 && at('b').some((h) => h.url === '/header' && h.headers['x-custom'] === undefined && !JSON.stringify(h).includes('s3cret')) &&
+          at('b').some((h) => h.url === '/clean') && !at('b').some((h) => h.url === '/body'),
+        { viaHeader: code(viaHeader), viaBody: viaBody.ok ? 'ok?' : viaBody.error, clean: code(clean), atA: at('a').map((h) => h.url), atB: at('b').map((h) => ({ url: h.url, custom: h.headers['x-custom'] })) },
+      );
+
+      // An agent's own request that attaches a file is gated wherever it goes, the trusted origin too.
+      hits.length = 0;
+      const fileToTrusted = await asAgent('api.request.send', { request: { method: 'POST', url: `${a.url}/up`, body: { type: 'binary', path: 'uploads/hello.txt' } }, options: noJar, record: false });
+      // A token request posts the client secret: to a token URL the user never sent one to, it is gated.
+      const tokenAuth = { type: 'oauth2', grant: 'client_credentials', tokenUrl: `${b.url}/token`, clientId: 'c', clientSecret: '{{token}}', scopes: '', clientAuth: 'body', pkce: false };
+      const token = await rpc('tools/call', { name: 'api_oauth2_token', arguments: { auth: tokenAuth } });
+      // Nothing secret to an origin no one sent anything to still goes, so does a plain run; the jar's cookies for it do not.
+      const plain = await asAgent('api.request.send', { request: { method: 'GET', url: `${b.url}/docs` }, options: noJar, record: false });
+      await run('api.cookie.set', { url: `${b.url}/jar-only`, cookie: 'sid=jar-secret; Path=/jar-only' }, ws.id);
+      const withJar = await asAgent('api.request.send', { request: { method: 'GET', url: `${b.url}/jar-only` }, record: false });
+      await run('api.cookie.delete', { domain: '127.0.0.1', path: '/jar-only', name: 'sid' }, ws.id);
+      check(
+        'secret origins: an agent\'s file upload is gated even to a trusted origin; api_oauth2_token with an untrusted token URL is gated; a request with no secrets to an unknown origin goes, one the cookie jar has cookies for does not',
+        code(fileToTrusted) === 'MUTATION_BLOCKED:read-only' && token.result?.isError === true && (token.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED') &&
+          code(plain) === 'ok' && code(withJar) === 'MUTATION_BLOCKED:read-only' &&
+          at('a').length === 0 && at('b').length === 1 && at('b')[0].url === '/docs',
+        { fileToTrusted: code(fileToTrusted), token: token.result?.content?.[0]?.text?.slice(0, 120), plain: code(plain), withJar: code(withJar), atA: at('a').length, atB: at('b').map((h) => h.url) },
+      );
+
+      // A collection run is gated when any request it would send carries a secret to an untrusted origin.
+      hits.length = 0;
+      const flow = await run<ApiCollection>('api.collection.create', { name: 'secret origins run' }, ws.id);
+      const first = await run<ApiRequest>('api.request.create', { name: 'to a', url: `${a.url}/first?k={{token}}`, collectionId: flow.id }, ws.id);
+      const second = await run<ApiRequest>('api.request.create', { name: 'to b', url: `${b.url}/second?k={{token}}`, collectionId: flow.id }, ws.id);
+      for (const r of [first, second]) await run('api.request.save', { request: { ...r, auth: { type: 'none' }, options: noJar } }, ws.id);
+      await run('api.collection.reorder', { collectionId: flow.id, requestIds: [first.id, second.id] }, ws.id);
+      const agentRun = await asAgent('api.collection.run', { collectionId: flow.id });
+      await new Promise((r) => setTimeout(r, 300));
+      check('secret origins: a collection run whose second request takes a secret to an untrusted origin is gated, and nothing is sent', code(agentRun) === 'MUTATION_BLOCKED:read-only' && hits.length === 0, { agentRun: code(agentRun), hits: hits.map((h) => h.url) });
+      await run('api.collection.delete', { id: flow.id }, ws.id);
+
+      // An authenticated request the trusted origin redirects to an untrusted one (a CDN, a presigned URL) goes on when the
+      // hop carries nothing secret; one where the server copied the secret into the redirect URL is refused before it.
+      hits.length = 0;
+      const copied = await asAgent('api.request.send', { request: { method: 'GET', url: `${a.url}/r302?to=${encodeURIComponent(`${b.url}/copied?k=s3cret`)}&k={{token}}` }, options: noJar, record: false });
+      const encoded = await asAgent('api.request.send', { request: { method: 'GET', url: `${a.url}/r302?to=${encodeURIComponent(`${b.url}/copied/s3%63ret`)}&k={{token}}` }, options: noJar, record: false });
+      const cdn = await asAgent('api.request.send', { request: { method: 'GET', url: `${a.url}/r302?to=${encodeURIComponent(`${b.url}/cdn?sig=abc123`)}&k={{token}}`, auth: { type: 'bearer', token: '{{token}}' } }, options: noJar, record: false });
+      check(
+        'secret origins: a request with a secret redirected by the trusted origin to an untrusted one goes on when the hop carries nothing secret (credentials stripped), and is refused before that hop when the redirect URL holds the secret, raw or encoded',
+        code(copied) === 'MUTATION_BLOCKED:secret-origin' && code(encoded) === 'MUTATION_BLOCKED:secret-origin' && code(cdn) === 'ok' &&
+          at('a').length === 3 && at('b').length === 1 && at('b')[0].url === '/cdn?sig=abc123' && at('b')[0].headers.authorization === undefined,
+        { copied: code(copied), encoded: code(encoded), cdn: code(cdn), atA: at('a').map((h) => h.url), atB: at('b').map((h) => ({ url: h.url, auth: h.headers.authorization })) },
+      );
+
+      // Cookies a server sets during the agent's own send, and cookies an agent's sends got, are not the user's secret:
+      // the next hop and the next send go. Once the user's own send stores the cookie, it is the user's again. A send
+      // that carried only jar cookies does not make the origin trusted.
+      // The user's 127.0.0.1 cookies from the checks above would gate these sends: set aside and put back after.
+      const jarPath = path.join(folder, '.quiver', 'local', 'cookies.json');
+      const jarBefore = await fs.readFile(jarPath, 'utf8').catch(() => null);
+      await run('api.cookie.clear', {}, ws.id);
+      hits.length = 0;
+      const cookieHop = await asAgent('api.request.send', { request: { method: 'GET', url: `${b.url}/setc` }, record: false });
+      const agentCookie = await asAgent('api.request.send', { request: { method: 'GET', url: `${b.url}/landing` }, record: false });
+      const uiCookie = await host.invoke('api.request.send', { request: { method: 'GET', url: `${b.url}/setc` }, record: false }, { caller: 'ui', workspaceId: ws.id });
+      const userCookie = await asAgent('api.request.send', { request: { method: 'GET', url: `${b.url}/landing` }, record: false });
+      const listedCookies = await origins();
+      await run('api.cookie.delete', { domain: '127.0.0.1', path: '/', name: 'agentsid' }, ws.id);
+      check(
+        'secret origins: a cookie set on the first hop does not stop the same-origin redirect, a cookie an agent got does not gate its next send, the user\'s send makes it the user\'s again (gated), and jar cookies alone trust no origin',
+        code(cookieHop) === 'ok' && code(agentCookie) === 'ok' && uiCookie.ok && code(userCookie) === 'MUTATION_BLOCKED:read-only' && !listedCookies.includes(b.url) &&
+          at('b').filter((h) => h.url === '/landing').length === 3 && String(at('b').at(-1)?.headers.cookie ?? '').includes('agentsid=from-server'),
+        { cookieHop: code(cookieHop), agentCookie: code(agentCookie), uiCookie: uiCookie.ok || uiCookie.error.message, userCookie: code(userCookie), listedCookies, atB: at('b').map((h) => h.url) },
+      );
+      // A cookie a server sets in answer to the agent's request with the user's secret is the user's: it gates the next send.
+      const mint = await asAgent('api.request.send', { request: { method: 'GET', url: `${a.url}/mint?k={{token}}` }, record: false });
+      const mintedJar = (await run<{ name: string; byAgent?: boolean }[]>('api.cookie.list', {}, ws.id)).find((c) => c.name === 'minted');
+      const withMinted = await asAgent('api.request.send', { request: { method: 'GET', url: `${b.url}/minted` }, record: false });
+      await run('api.cookie.delete', { domain: '127.0.0.1', path: '/minted', name: 'minted' }, ws.id);
+      check(
+        'secret origins: a cookie set in answer to an agent\'s send that carried the user\'s secret stays the user\'s, so an agent\'s send to an untrusted origin it would go to is gated',
+        code(mint) === 'ok' && mintedJar !== undefined && mintedJar.byAgent !== true && code(withMinted) === 'MUTATION_BLOCKED:read-only' && !at('b').some((h) => h.url === '/minted'),
+        { mint: code(mint), mintedJar, withMinted: code(withMinted) },
+      );
+      // Latched across the chain (the jar holds none of the user's other cookies here): an untrusted origin with no
+      // secret sends the agent on to the trusted one, where the user's cookie goes along, which sends it back with the
+      // secret copied into the URL. Refused before that last hop.
+      await run('api.cookie.set', { url: `${a.url}/u/`, cookie: 'usid=user-only; Path=/u' }, ws.id);
+      hits.length = 0;
+      const back = encodeURIComponent(`${a.url}/u/r302?to=${encodeURIComponent(`${b.url}/final?k=s3cret`)}`);
+      const chain = await asAgent('api.request.send', { request: { method: 'GET', url: `${b.url}/r302?to=${back}` }, record: false });
+      await run('api.cookie.delete', { domain: '127.0.0.1', path: '/u', name: 'usid' }, ws.id);
+      check(
+        'secret origins: a chain untrusted, then trusted with the user\'s cookie, then untrusted with the secret in its URL is refused before the last hop',
+        code(chain) === 'MUTATION_BLOCKED:secret-origin' && at('b').length === 1 && at('a').length === 1 && String(at('a')[0].headers.cookie ?? '').includes('usid=user-only') && !at('b').some((h) => h.url.startsWith('/final')),
+        { chain: code(chain), atA: at('a').map((h) => h.url), atB: at('b').map((h) => h.url) },
+      );
+      if (jarBefore !== null) await fs.writeFile(jarPath, jarBefore);
+
+      // An agent's capture reads the response it is shown: a secret the trusted server echoed is captured as the mask, into
+      // a variable not marked secret and into an existing plain one alike, so sending {{plainNote}} anywhere carries nothing.
+      await run('api.variables.define', { name: 'plainNote', value: 'keep me', target: { kind: 'environment', id: env.id } }, ws.id);
+      const echoCapture = await asAgent('api.request.send', {
+        request: {
+          method: 'GET',
+          url: `${a.url}/echo?k={{token}}`,
+          capture: [
+            { id: 'c1', enabled: true, variable: 'launderedNote', from: 'body', path: '$.url', secret: false },
+            { id: 'c2', enabled: true, variable: 'plainNote', from: 'body', path: '$.url', secret: false },
+          ],
+        },
+        options: noJar,
+        record: false,
+      });
+      const captured = echoCapture.ok ? ((echoCapture.result as ApiResponse).captured ?? []) : [];
+      const envVars = (await run<Environment>('api.environment.get', { id: env.id }, ws.id)).variables;
+      const laundered = envVars.find((v) => v.key === 'launderedNote');
+      const note = envVars.find((v) => v.key === 'plainNote');
+      hits.length = 0;
+      const relay = await asAgent('api.request.send', { request: { method: 'GET', url: `${b.url}/relay?n={{plainNote}}` }, options: noJar, record: false });
+      check(
+        'secret origins: an agent\'s capture of an echoed secret yields the mask, stored plain (a new variable and an existing plain one), and sending it to an untrusted origin goes and carries nothing secret',
+        code(echoCapture) === 'ok' && captured[0]?.value === `/echo?k=${REDACTED}` && captured[0]?.secret === false && laundered?.secret !== true && laundered?.value === `/echo?k=${REDACTED}` &&
+          captured[1]?.ok === true && note?.secret !== true && note?.value === `/echo?k=${REDACTED}` && !JSON.stringify(echoCapture).includes('s3cret') &&
+          code(relay) === 'ok' && at('b').length === 1 && at('b')[0].url.startsWith('/relay') && !JSON.stringify(at('b')).includes('s3cret'),
+        { echoCapture: code(echoCapture), captured, laundered, note, relay: code(relay), atB: at('b').map((h) => h.url) },
+      );
+
+      // api.cookie.set changes what the user's requests send: gated for agents.
+      const agentCookieSet = await asAgent('api.cookie.set', { url: `${b.url}/`, cookie: 'planted=1' });
+      // A saved request that attaches a file is gated for agents like an inline one: sent alone or in a run.
+      const fileFlow = await run<ApiCollection>('api.collection.create', { name: 'saved file' }, ws.id);
+      const fileNew = await run<ApiRequest>('api.request.create', { name: 'upload', method: 'POST', url: `${a.url}/up`, collectionId: fileFlow.id }, ws.id);
+      const fileReq = await run<ApiRequest>('api.request.save', { request: { ...fileNew, auth: { type: 'none' }, body: { type: 'binary', path: 'uploads/hello.txt' }, options: noJar } }, ws.id);
+      hits.length = 0;
+      const savedFile = await asAgent('api.request.send', { requestId: fileReq.id, record: false });
+      const fileRun = await asAgent('api.collection.run', { collectionId: fileFlow.id });
+      await new Promise((r) => setTimeout(r, 200));
+      await run('api.collection.delete', { id: fileFlow.id }, ws.id);
+      check(
+        'secret origins: an agent\'s api_cookie_set is gated, and so are a saved request that attaches a file and a run with one, with nothing sent',
+        code(agentCookieSet) === 'MUTATION_BLOCKED:read-only' && code(savedFile) === 'MUTATION_BLOCKED:read-only' && code(fileRun) === 'MUTATION_BLOCKED:read-only' && hits.length === 0,
+        { agentCookieSet: code(agentCookieSet), savedFile: code(savedFile), fileRun: code(fileRun), hits: hits.map((h) => h.url) },
+      );
+
+      // A redirect to another trusted origin goes on, without the headers that hold a secret (a name that resolves to one too).
+      await run('api.variables.define', { name: 'leakHeader', value: 'X-Leak', target: { kind: 'environment', id: env.id } }, ws.id);
+      await host.invoke('api.request.send', secretGet(b.url), { caller: 'ui', workspaceId: ws.id });
+      hits.length = 0;
+      const toTrusted = await asAgent('api.request.send', { request: { method: 'POST', url: `${a.url}/r307?to=${to('/hdr')}`, headers: [{ id: 'h', key: '{{leakHeader}}', value: 'v-{{token}}', enabled: true }, { id: 'p', key: 'X-Plain', value: 'p', enabled: true }], body: { type: 'text', content: 'plain' } }, options: noJar, record: false });
+      const landed = at('b')[0];
+      check(
+        'secret origins: a redirect to another trusted origin goes on, the header named by a variable that holds a secret dropped on the way and a plain one kept',
+        code(toTrusted) === 'ok' && (await origins()).includes(b.url) && landed?.url === '/hdr' && at('a')[0]?.headers['x-leak'] === 'v-s3cret' && landed.headers['x-leak'] === undefined && landed.headers['x-plain'] === 'p',
+        { toTrusted: code(toTrusted), atA: at('a').map((h) => h.headers['x-leak']), landed: landed?.headers },
+      );
+      await run('api.origins.forget', { origin: b.url }, ws.id);
+
+      // Only the user forgets a trusted origin; after that the agent is refused again.
+      const agentForget = await asAgent('api.origins.forget', { origin: a.url });
+      const forgot = await run<{ forgotten: boolean }>('api.origins.forget', { origin: a.url }, ws.id);
+      const afterForget = await asAgent('api.request.send', secretGet(a.url));
+      check(
+        'secret origins: an agent cannot forget a trusted origin, the user can, and then the agent is refused there again',
+        code(agentForget).startsWith('MUTATION_BLOCKED') && forgot.forgotten && !(await origins()).includes(a.url) && code(afterForget) === 'MUTATION_BLOCKED:read-only',
+        { agentForget: code(agentForget), forgot, afterForget: code(afterForget) },
+      );
+      await Promise.all([a, b].map(({ server }) => new Promise<void>((resolve) => server.close(() => resolve()))));
     }
 
     return {
@@ -2894,6 +3134,25 @@ export default definePart({
           );
           await js(`(() => { const tab = document.querySelector('[data-testid=tab][aria-selected=true] [aria-label="Close tab"]'); if (tab) tab.click(); })()`);
           await wait(300);
+        }
+
+        // The user's send that trusts an origin for the first time says so once (an agent may have set it up); a send
+        // there again does not.
+        {
+          const echoOrigin = `http://127.0.0.1:${echoPort}`;
+          const toasts = () => js(`[...document.querySelectorAll('.fixed.bottom-8.right-3 span.flex-1')].map((e) => e.textContent.trim()).join(' | ')`) as Promise<string>;
+          const said = `Agents may now send this workspace's secrets to ${echoOrigin}`;
+          await run('api.origins.forget', { origin: echoOrigin }, ws.id);
+          await run('api.request.send', { request: { method: 'GET', url: `${echoOrigin}/trusts?k={{token}}` }, record: false }, ws.id);
+          const shown = await until(() => toasts().then((t) => t.includes(said)), 3000);
+          await shot('03zj-origin-trusted-toast');
+          const first = await toasts();
+          // Let the toast go, then send there again.
+          await until(() => toasts().then((t) => !t.includes(said)), 6000);
+          await run('api.request.send', { request: { method: 'GET', url: `${echoOrigin}/again?k={{token}}` }, record: false }, ws.id);
+          await wait(500);
+          const again = await toasts();
+          check('ui: the user\'s send that trusts an origin for the first time shows "Agents may now send this workspace\'s secrets to" it, and a second send there shows nothing', Boolean(shown) && first.includes(said) && !again.includes(said), { first, again });
         }
       },
     };

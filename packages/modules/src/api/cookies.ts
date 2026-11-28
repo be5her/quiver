@@ -1,4 +1,4 @@
-import { QuiverError, cookiesFor, expireCookies, storeCookies, type ApiResponse, type HostApi, type JarCookie, type WorkspaceApi } from '@quiver/core';
+import { QuiverError, cookiesFor, expireCookies, storeCookies, userCookies, type ApiResponse, type HostApi, type JarCookie, type WorkspaceApi } from '@quiver/core';
 import type { CookieHooks } from './http';
 
 /** The workspace's cookie jar, per machine under `.quiver/local`. */
@@ -75,12 +75,15 @@ export async function updateJar(w: WorkspaceApi, host: HostApi, change: (jar: Ja
 /**
  * A jar in memory for one send: the cookies each hop carries and the ones each hop's answer sets,
  * and what happened, for the response. `changed` says whether anything was set, and `apply` puts
- * what the answers set onto a jar, in order, as they were stored here.
+ * what the answers set onto a jar, in order, as they were stored here. `byAgent` marks what an agent's send stores
+ * (`JarCookie.byAgent`), but only from a hop that carried no secret material (`store`'s `carriedSecrets`): a cookie a
+ * server set in answer to the user's credentials or cookies, or one that replaces a cookie of the user's, is the
+ * user's. `secretCookiesFor` is the part of a hop's cookies that is the user's secret: those not marked as an agent's.
  */
-export function jarSession(initial: JarCookie[]): { hooks: CookieHooks; apply(jar: JarCookie[]): JarCookie[]; changed(): boolean; report: NonNullable<ApiResponse['cookieJar']> } {
+export function jarSession(initial: JarCookie[], options: { byAgent?: boolean } = {}): { hooks: CookieHooks; apply(jar: JarCookie[]): JarCookie[]; changed(): boolean; report: NonNullable<ApiResponse['cookieJar']> } {
   let jar = initial;
   let changed = false;
-  const stores: { url: string; setCookies: string[]; at: number }[] = [];
+  const stores: { url: string; setCookies: string[]; at: number; byAgent: boolean }[] = [];
   const report: NonNullable<ApiResponse['cookieJar']> = { sent: [], stored: [], deleted: [], rejected: [] };
   return {
     hooks: {
@@ -89,19 +92,21 @@ export function jarSession(initial: JarCookie[]): { hooks: CookieHooks; apply(ja
         for (const c of cookies) if (!report.sent.includes(c.name)) report.sent.push(c.name);
         return cookies;
       },
-      store(url, setCookies) {
+      secretCookiesFor: (url) => userCookies(cookiesFor(jar, url, Date.now())),
+      store(url, setCookies, hop = {}) {
         if (!setCookies.length) return;
         const at = Date.now();
-        const result = storeCookies(jar, url, setCookies, at);
+        const byAgent = options.byAgent === true && hop.carriedSecrets !== true;
+        const result = storeCookies(jar, url, setCookies, at, { byAgent });
         jar = result.jar;
         changed ||= result.stored.length > 0 || result.deleted.length > 0;
-        if (result.stored.length || result.deleted.length) stores.push({ url, setCookies, at });
+        if (result.stored.length || result.deleted.length) stores.push({ url, setCookies, at, byAgent });
         report.stored.push(...result.stored);
         report.deleted.push(...result.deleted);
         report.rejected.push(...result.rejected);
       },
     },
-    apply: (target) => stores.reduce((acc, s) => storeCookies(acc, s.url, s.setCookies, s.at).jar, target),
+    apply: (target) => stores.reduce((acc, s) => storeCookies(acc, s.url, s.setCookies, s.at, { byAgent: s.byAgent }).jar, target),
     changed: () => changed,
     report,
   };

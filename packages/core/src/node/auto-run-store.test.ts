@@ -39,6 +39,16 @@ describe('AutoRunApprovals', () => {
     expect(await store.isApproved(ws, 'mcp-server', 's2', spec)).toBe(false);
   });
 
+  it('lists the ids approved for one kind in one workspace', async () => {
+    const store = new AutoRunApprovals(await tempFile());
+    await store.approve(ws, 'secret-origin', 'b', { origin: 'https://b.example' });
+    await store.approve(ws, 'secret-origin', 'a', { origin: 'https://a.example' });
+    await store.approve(ws, 'mcp-server', 's1', spec);
+    await store.approve({ id: 'ws2' }, 'secret-origin', 'c', { origin: 'https://c.example' });
+    expect((await store.list(ws, 'secret-origin')).sort()).toEqual(['a', 'b']);
+    expect(await store.list(ws, 'mock-server')).toEqual([]);
+  });
+
   it('never approves a spec that could not be resolved', async () => {
     const store = new AutoRunApprovals(null);
     await store.approve(ws, 'db-tunnel', 'c1', null);

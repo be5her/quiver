@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cookiesFor, defaultCookiePath, domainMatches, expireCookies, isPublicSuffix, mergeCookieHeader, pathMatches, storeCookies } from './cookie-jar';
+import { cookiesFor, defaultCookiePath, domainMatches, expireCookies, isPublicSuffix, mergeCookieHeader, pathMatches, storeCookies, userCookies, type JarCookie } from './cookie-jar';
 
 const now = Date.parse('2026-10-17T00:00:00Z');
 const names = (cookies: { name: string }[]) => cookies.map((c) => c.name);
@@ -98,5 +98,31 @@ describe('mergeCookieHeader', () => {
     expect(mergeCookieHeader('a=mine; b=2', [{ name: 'a', value: 'jar' }, { name: 'c', value: '3' }])).toBe('a=mine; b=2; c=3');
     expect(mergeCookieHeader(null, [{ name: 'c', value: '3' }])).toBe('c=3');
     expect(mergeCookieHeader(null, [])).toBeNull();
+  });
+});
+
+describe('cookies an agent stored', () => {
+  it('are marked, are not the user\'s, and lose the mark when the user stores them again', () => {
+    const byAgent = storeCookies([], 'https://x.test/', ['sid=agent'], now, { byAgent: true }).jar;
+    expect(byAgent[0].byAgent).toBe(true);
+    expect(userCookies(byAgent)).toEqual([]);
+    const user = storeCookies(byAgent, 'https://x.test/', ['sid=user'], now).jar;
+    expect(user[0].byAgent).toBeUndefined();
+    expect(names(userCookies(user))).toEqual(['sid']);
+    // A jar written before the mark existed is the user's.
+    const old: JarCookie = { name: 'old', value: 'v', domain: 'x.test', hostOnly: true, path: '/', expiresAt: null, secure: false, httpOnly: false, createdAt: now };
+    expect(userCookies([old])).toHaveLength(1);
+  });
+
+  it('stay the user\'s when an agent\'s answer replaces one of the user\'s (a rolling refresh)', () => {
+    const user = storeCookies([], 'https://x.test/', ['sid=user', 'pref=1'], now).jar;
+    const refreshed = storeCookies(user, 'https://x.test/', ['sid=rolled', 'new=agent'], now, { byAgent: true }).jar;
+    expect(refreshed.find((c) => c.name === 'sid')).toMatchObject({ value: 'rolled' });
+    expect(refreshed.find((c) => c.name === 'sid')?.byAgent).toBeUndefined();
+    expect(refreshed.find((c) => c.name === 'new')?.byAgent).toBe(true);
+    expect(names(userCookies(refreshed)).sort()).toEqual(['pref', 'sid']);
+    // An agent's own cookie set again by an agent's answer stays the agent's.
+    const again = storeCookies(refreshed, 'https://x.test/', ['new=agent2'], now, { byAgent: true }).jar;
+    expect(again.find((c) => c.name === 'new')?.byAgent).toBe(true);
   });
 });

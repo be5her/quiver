@@ -54,6 +54,7 @@ export * from './json-path';
 export * from './cookies';
 export * from './redirect';
 export * from './origin';
+export * from './secret-origins';
 export * from './external-url';
 export * from './response-file';
 export * from './capture';

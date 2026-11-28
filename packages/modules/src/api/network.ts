@@ -94,6 +94,19 @@ export async function certificateFingerprint(host: HostApi, ws: WorkspaceApi, ur
   return { id: certificate.id, hostPattern: certificate.hostPattern, key: certificate.key };
 }
 
+/**
+ * Whether a connection to `url` presents a client certificate of the user's: one that matches it and has a certificate
+ * (PEM or PKCS#12), not only a CA to trust. From the stored list, or from a send's `NetworkContext`.
+ */
+export function presentsCertificate(url: string, from: ClientCertificate[] | NetworkContext): boolean {
+  if (Array.isArray(from)) {
+    const c = certificateFor(url, from);
+    return Boolean(c && (c.certPath?.trim() || c.pfxPath?.trim()));
+  }
+  const loaded = from.certificate(url);
+  return Boolean(loaded && (loaded.error || loaded.tls?.cert || loaded.tls?.pfx));
+}
+
 const dispatchers = new Map<string, Dispatcher>();
 
 /**

@@ -37,6 +37,11 @@ import {
   redactSent,
   redactUrl,
   refuseInsecureForAgent,
+  hopCarriesKnownSecret,
+  requestAttachesFile,
+  requestSecretMaterial,
+  userCookies,
+  type SecretMaterial,
   requestSecretValues,
   resolveDeep,
   scrubCheckResults,
@@ -94,6 +99,7 @@ import {
   environmentSaveTouchesSecrets,
   variableOverwritesSecret,
   secretVariableValues,
+  secretVariableNames,
   setActiveEnvironmentId,
   listResolvedVariables,
   setResolvedVariable,
@@ -101,11 +107,12 @@ import {
   defineVariable,
 } from './env';
 import { graphqlEndpoint, introspect, readSchema } from './graphql';
-import { prepareRequest, sendPrepared } from './http';
+import { prepareRequest, sendPrepared, type HopGuard } from './http';
 import { cachedOAuthToken, clearOAuthToken, getOAuthToken, oauthStatus } from './oauth';
 import { jarSession, readJar, updateJar } from './cookies';
-import { CERTIFICATES_DOC, networkConfig, readCertificates, resolveNetwork, type NetworkContext } from './network';
+import { CERTIFICATES_DOC, networkConfig, presentsCertificate, readCertificates, resolveNetwork, type NetworkContext } from './network';
 import { agentPath } from './paths';
+import { forgetTrustedOrigin, guardsSecretOrigins, isTrustedOrigin, listTrustedOrigins, refuseUntrustedSecret, trustOrigin } from '../secret-origins';
 
 const HISTORY_LOG = 'history';
 
@@ -175,13 +182,68 @@ async function withInheritance(w: WorkspaceApi, request: ApiRequest): Promise<Ap
 
 async function resolveRequest(ctx: CommandContext, request: ApiRequest, environmentId?: string | null) {
   const vars = await resolveVariableMap(ws(ctx), ctx.host, environmentId);
-  const resolved = resolveDeep(await withInheritance(ws(ctx), request), vars);
+  const merged = await withInheritance(ws(ctx), request);
+  const resolved = resolveDeep(merged, vars);
   const probe = [resolved.url, ...resolved.headers.map((h) => (h.enabled ? h.value : '')), JSON.stringify(resolved.auth)].join('\n');
   const missing = findUnresolved(probe, vars);
   if (missing.length) {
     throw new QuiverError('UNRESOLVED_VARIABLES', `Unresolved variables: ${missing.join(', ')}`, { missing });
   }
-  return { resolved, vars };
+  return { merged, resolved, vars };
+}
+
+/**
+ * The secret material a request puts on the wire (`requestSecretMaterial`), from the request as given: inheritance
+ * merged, variables resolved with this environment, secret variables named. Nothing has to resolve.
+ */
+async function secretMaterialOf(ctx: CommandContext, request: ApiRequest, environmentId?: string | null) {
+  const w = ws(ctx);
+  const merged = await withInheritance(w, request);
+  const resolved = resolveDeep(merged, await resolveVariableMap(w, ctx.host, environmentId));
+  return { resolved, material: requestSecretMaterial(merged, resolved, await secretVariableNames(w, ctx.host, environmentId)) };
+}
+
+/**
+ * Whether sending this request would put a secret on the wire to an origin the user never sent one to: the request's
+ * own (its secret material, the cookie jar's cookies for its URL, a client certificate for it), or its OAuth 2.0 token
+ * URL when no fresh token is cached, so the token request posts the client secret. What makes an agent's send one
+ * that changes data; the send checks every hop again (`sendGuard`).
+ */
+async function sendsSecretUntrusted(ctx: CommandContext, request: ApiRequest, environmentId?: string | null, callOptions?: z.infer<typeof RequestOptionsSchema>): Promise<boolean> {
+  const w = ws(ctx);
+  const { resolved, material } = await secretMaterialOf(ctx, request, environmentId);
+  const url = resolved.url.trim();
+  if (!(await isTrustedOrigin(w, ctx.host, url))) {
+    // Only the user's cookies: ones an agent's send got are the agent's own.
+    const jar = effectiveSendOptions(request.options, callOptions).cookies && userCookies(cookiesFor(await readJar(w, ctx.host), url, Date.now())).length > 0;
+    if (material.any || jar || presentsCertificate(url, await readCertificates(w))) return true;
+  }
+  const auth = resolved.auth;
+  return auth.type === 'oauth2' && !(await cachedOAuthToken(w, ctx.host, auth)) && !(await isTrustedOrigin(w, ctx.host, auth.tokenUrl));
+}
+
+/**
+ * The hop guard of a send: an agent's call not let through as changing data is stopped before a hop to an untrusted
+ * origin that carries a secret. The first hop does when the request carries secret material; any hop does when the
+ * user's cookies or a client certificate apply to it. A redirect hop, after any hop of the chain carried secret
+ * material, does only when it would still carry something secret (`hopCarriesKnownSecret`: the secret body sent again,
+ * a known secret value of the send in its URL or a header, `knownValues`); otherwise it goes with the credential
+ * headers stripped, as it does for the user (a CDN, a presigned storage URL). The user's own send notes the origin it
+ * addressed when the request carried credentials of the user's (`SecretMaterial.credentials`: not jar cookies, a
+ * client certificate or a file alone), for `trustAddressed` to trust once the response is in (never a redirect hop).
+ */
+function sendGuard(ctx: CommandContext, material: SecretMaterial, knownValues: () => readonly string[]) {
+  let addressed: string | null = null;
+  const guard: HopGuard = {
+    carries: material.any,
+    headers: material.headers,
+    check: async (hop) => {
+      const carries = hop.carriesSecrets || (!hop.first && hop.afterSecrets && hopCarriesKnownSecret(hop, { bodySecret: material.body, values: [...knownValues(), ...(hop.cookieValues ?? [])] }));
+      await refuseUntrustedSecret(ctx, hop.url, carries);
+      if (hop.first && material.credentials) addressed = hop.url;
+    },
+  };
+  return { guard, trustAddressed: () => (addressed ? trustOrigin(ctx, addressed) : Promise.resolve()) };
 }
 
 /**
@@ -195,6 +257,11 @@ async function knownSecrets(ctx: CommandContext, resolved: ApiRequest, environme
   };
 }
 
+/** A response as an agent gets it: the known secrets scrubbed from its headers, body and the cookies it set. */
+function scrubForAgent(response: ApiResponse, known: RedactUrlOptions): ApiResponse {
+  return { ...scrubResponse(response, known), setCookies: response.setCookies.map((c) => scrubSecrets(c, known.values)) };
+}
+
 interface CaptureOutcome {
   captured: CapturedValue[];
   /** The values secret captures read, written or not: credentials to mask wherever the send is written down. */
@@ -204,20 +271,25 @@ interface CaptureOutcome {
 /**
  * Run a request's captures on its response and write what they read into the environment (the given
  * one, else the active one) in a single save. A capture that reads nothing, or a send without an
- * environment, is reported as failed and the send still succeeds. An existing secret stays secret.
+ * environment, is reported as failed and the send still succeeds. An existing secret stays secret. An agent's
+ * captures read the response as the agent gets it, with `known` scrubbed from its headers, body and cookies, so a
+ * capture never yields what the agent could not read (a secret the server echoed).
  */
-async function runCaptures(ctx: CommandContext, request: ApiRequest, response: ApiResponse, environmentId?: string | null): Promise<CaptureOutcome | undefined> {
+async function runCaptures(ctx: CommandContext, request: ApiRequest, response: ApiResponse, environmentId: string | null | undefined, known: RedactUrlOptions): Promise<CaptureOutcome | undefined> {
   const captures = (request.capture ?? []).filter((c) => c.enabled && c.variable.trim());
   if (!captures.length) return undefined;
   const w = ws(ctx);
   const envId = environmentId === undefined ? await getActiveEnvironmentId(w) : environmentId;
   // Masked: the save keeps the secrets the captures do not change.
   const env = envId ? await getEnvironment(w, ctx.host, envId, true) : undefined;
+  // An agent's send reads the response it is shown: unscrubbed, a capture into a plain variable would hand it a
+  // secret the server echoed, to read back and send anywhere.
+  const source = ctx.caller === 'mcp' ? scrubForAgent(response, known) : response;
   const results: CapturedValue[] = captures.map((capture) => {
     const variable = capture.variable.trim();
     // Marked secret, named like a credential, or already secret in the environment: never in the committed file.
     const secret = captureIsSecret(capture, env?.variables);
-    const read = extractCapture(capture, response);
+    const read = extractCapture(capture, source);
     return read.ok ? { variable, value: read.value, ok: true, secret } : { variable, value: null, ok: false, error: read.error, secret };
   });
   const secretsRead = results.filter((r) => r.ok && r.secret && r.value !== null).map((r) => r.value as string);
@@ -279,13 +351,27 @@ async function applyOAuth(ctx: CommandContext, request: ApiRequest, mode: 'send'
     accessToken = cached.accessToken;
   } else {
     // `insecure` is the send's own, per-call options included: the token request is trusted as the request is.
-    accessToken = (await getOAuthToken(ws(ctx), ctx.host, auth, { interactive: ctx.caller === 'ui', insecure, network })).token.accessToken;
+    accessToken = (await tokenFor(ctx, auth, { insecure, network })).token.accessToken;
   }
   const prefix = auth.headerPrefix?.trim() || 'Bearer';
   return {
     ...request,
     auth: prefix.toLowerCase() === 'bearer' ? { type: 'bearer', token: accessToken } : { type: 'apikey', key: 'Authorization', value: `${prefix} ${accessToken}`, in: 'header' },
   };
+}
+
+/**
+ * A token for an OAuth 2.0 auth (`getOAuthToken`): an agent's call not let through as changing data never posts to a
+ * token URL the user never sent a secret to, and the user's own token request trusts its token URL.
+ */
+async function tokenFor(ctx: CommandContext, auth: OAuth2Auth, options: { insecure: boolean; network?: NetworkContext; force?: boolean }) {
+  const result = await getOAuthToken(ws(ctx), ctx.host, auth, {
+    interactive: ctx.caller === 'ui',
+    ...options,
+    beforePost: (url) => refuseUntrustedSecret(ctx, url, true, 'the OAuth 2.0 client secret or refresh token'),
+  });
+  if (result.source !== 'cache') await trustOrigin(ctx, auth.tokenUrl);
+  return result;
 }
 
 /**
@@ -505,7 +591,12 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
   const options = effectiveSendOptions(request.options, { ...input.options, ...(input.stream !== undefined ? { stream: input.stream } : {}) });
   // Checked again at the moment of sending: the saved request may have changed since the call was let through.
   refuseInsecureForAgent(ctx.caller, options.insecure);
-  const { resolved, vars } = await resolveRequest(ctx, request, input.environmentId);
+  // A file is the user's: an agent's call not let through as changing data never attaches one (a saved request, a run's).
+  if (guardsSecretOrigins(ctx) && requestAttachesFile(request)) {
+    throw new QuiverError('MUTATION_BLOCKED', 'This request attaches a file, which agents need the permission to change data for. The user can allow it in Settings > MCP.', { reason: 'file' });
+  }
+  const { merged, resolved, vars } = await resolveRequest(ctx, request, input.environmentId);
+  const material = requestSecretMaterial(merged, resolved, await secretVariableNames(w, ctx.host, input.environmentId));
   // The proxy and client certificates, read once for the token request and every hop of the send.
   const network = await resolveNetwork(ctx.host, w);
   const sendable = await applyOAuth(ctx, resolved, 'send', network, options.insecure);
@@ -513,6 +604,9 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
   // Known before sending, so a failed send is recorded just as carefully; an OAuth token too.
   const secrets = await knownSecrets(ctx, resolved, input.environmentId);
   secrets.values = [...(secrets.values ?? []), ...requestSecretValues(sendable)];
+  // A redirect hop is looked through for the values the send scrubs, before captures add theirs.
+  const sendValues = [...secrets.values];
+  const { guard, trustAddressed } = sendGuard(ctx, material, () => sendValues);
   const forAgent = ctx.caller === 'mcp';
 
   const entry: HistoryEntry = {
@@ -535,7 +629,8 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
   if (key) inflight.set(key, controller);
   try {
     // The cookie jar, unless the request or the call turns it off: cookies go out on every hop and answers' cookies are kept.
-    const jar = options.cookies ? jarSession(await readJar(w, ctx.host)) : null;
+    // What an agent's send stores is marked as the agent's: it never counts as the user's secret (`userCookies`).
+    const jar = options.cookies ? jarSession(await readJar(w, ctx.host), { byAgent: forAgent }) : null;
     // A big download says how far it got (to the UI, which gives a sendId); a streamed body is handed to the stream registry.
     let streamId: string | undefined;
     const progress = input.sendId ? throttled(() => ctx.host.emit('api.changed', { workspaceId: w.id, reason: 'progress', sendId: input.sendId, received })) : null;
@@ -548,7 +643,8 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
           }
         : undefined,
       onStream: streams ? (kind, chunks) => (streamId = startStream(ctx, w.id, kind, chunks, controller)) : undefined,
-    }, network);
+    }, network, guard);
+    await trustAddressed();
     if (jar) {
       response.cookieJar = jar.report;
       // Applied to the jar as it is now, not the one read before the send: a send that finished meanwhile keeps its cookies.
@@ -562,9 +658,9 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
       // Captures and checks read a whole body; a stream has none yet.
       response.streamId = streamId;
       if (!forAgent) return response;
-      return { ...scrubResponse(response, secrets), url: redactUrl(response.url, secrets), redirects: hopsForAgent(), sent: redactSent(response.sent, secrets) };
+      return { ...scrubForAgent(response, secrets), url: redactUrl(response.url, secrets), redirects: hopsForAgent(), sent: redactSent(response.sent, secrets) };
     }
-    const captures = await runCaptures(ctx, request, response, input.environmentId);
+    const captures = await runCaptures(ctx, request, response, input.environmentId, secrets);
     if (captures) {
       response.captured = captures.captured;
       // What a secret capture read is a credential now: masked wherever this send is written down or handed to an agent.
@@ -583,7 +679,7 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
     const maskedCaptures = response.captured?.map((c) => (c.secret && c.value !== null ? { ...c, value: REDACTED } : c));
     // What a check read quotes the response, so a check on a token's JSON path would hand the agent the token.
     const maskedChecks = response.checks ? scrubCheckResults(response.checks, secrets.values ?? []) : undefined;
-    return { ...scrubResponse(response, secrets), url: redactUrl(response.url, secrets), redirects: hopsForAgent(), sent: redactSent(response.sent, secrets), ...(maskedCaptures ? { captured: maskedCaptures } : {}), ...(maskedChecks ? { checks: maskedChecks } : {}) };
+    return { ...scrubForAgent(response, secrets), url: redactUrl(response.url, secrets), redirects: hopsForAgent(), sent: redactSent(response.sent, secrets), ...(maskedCaptures ? { captured: maskedCaptures } : {}), ...(maskedChecks ? { checks: maskedChecks } : {}) };
   } catch (err) {
     entry.error = err instanceof Error ? err.message : String(err);
     throw forAgent ? errorForAgent(err, secrets) : err;
@@ -610,17 +706,19 @@ const requestSend = defineCommand({
   id: 'api.request.send',
   title: 'Send API request',
   description:
-    'Sends an HTTP request and returns status, headers, body and timings. Pass a saved requestId, an inline request (only method and url are needed) or a curl command (`curl`): an inline request without an id, or a curl command, is a quick request, sent like any other and kept in the history (with no requestId) but never saved. A request\'s `capture` entries write values from the response (a JSON path into the body, a header, a cookie, the status) into the environment; `captured` reports each, secret ones masked for agents. Variables like {{baseUrl}} resolve from global variables and the active (or given) environment. A request\'s `checks` (assertions on the status, a header, the body, a JSON path, the time or the size) are run on the response and reported in `checks`. Send options are the defaults, then the request\'s own `options`, then the `options` given here. Pass a `sendId` to be able to stop the send with api.request.cancel. For agents, the credentials and secret variables in `sent` (what went on the wire) are masked, and the same secrets (what a secret capture read among them) are scrubbed from the response\'s headers and body. A capture that would overwrite a secret stored on this machine needs mutations enabled. Agents are always refused a send that accepts invalid certificates (`insecure` in the options, the request\'s own options or a curl -k), a saved request with it among them.',
+    'Sends an HTTP request and returns status, headers, body and timings. Pass a saved requestId, an inline request (only method and url are needed) or a curl command (`curl`): an inline request without an id, or a curl command, is a quick request, sent like any other and kept in the history (with no requestId) but never saved. A request\'s `capture` entries write values from the response (a JSON path into the body, a header, a cookie, the status) into the environment; `captured` reports each, secret ones masked for agents; an agent\'s captures read the response as the agent gets it (known secrets scrubbed), so they never yield a secret it could not read. Variables like {{baseUrl}} resolve from global variables and the active (or given) environment. A request\'s `checks` (assertions on the status, a header, the body, a JSON path, the time or the size) are run on the response and reported in `checks`. Send options are the defaults, then the request\'s own `options`, then the `options` given here. Pass a `sendId` to be able to stop the send with api.request.cancel. For agents, the credentials and secret variables in `sent` (what went on the wire) are masked, and the same secrets (what a secret capture read among them) are scrubbed from the response\'s headers and body. A capture that would overwrite a secret stored on this machine needs mutations enabled. Agents are always refused a send that accepts invalid certificates (`insecure` in the options, the request\'s own options or a curl -k), a saved request with it among them. A send that would carry a secret (a secret variable, stored or inherited auth, an OAuth token, cookie-jar cookies, a client certificate, a file) to an origin the user never sent one to from Quiver on this machine (see api.origins.list) needs mutations enabled. A redirect to an origin that is not trusted, after the send carried a secret, goes on with the credential headers stripped unless it would still carry one (the secret or file body sent again by a 307 or 308, a known secret in its URL or a header, the user\'s cookies or a client certificate for it): then it is refused as it goes out (MUTATION_BLOCKED, details.reason secret-origin). A request that attaches a file (inline, curl, saved, or in a run) always needs mutations enabled.',
   scope: 'workspace',
   // The request the handler sends: a curl command has no captures, an inline request comes before a saved one.
   mutating: async (input, ctx) => {
     try {
-      if (input.curl !== undefined) return false;
       const w = ws(ctx);
-      const request = input.request ?? (input.requestId ? await w.store.get<ApiRequest>(COLLECTIONS.requests, input.requestId) : undefined);
-      // Nothing to send: the handler refuses it.
+      // Nothing to send (no such request, a curl command that cannot be read): the handler refuses it.
+      const request = await requestToSend(w, input).catch(() => null);
       if (!request) return false;
-      return await capturesOverwriteSecret(w, [request], input.environmentId);
+      // A request that attaches a file sends a file of the user's, wherever it goes: an agent's own or a saved one.
+      if (requestAttachesFile(request)) return true;
+      if (input.curl === undefined && (await capturesOverwriteSecret(w, [request], input.environmentId))) return true;
+      return await sendsSecretUntrusted(ctx, request, input.environmentId, input.options);
     } catch {
       return true;
     }
@@ -713,15 +811,27 @@ const oauthToken = defineCommand({
   id: 'api.oauth2.token',
   title: 'Get an OAuth 2.0 token',
   description:
-    'Gets the token an OAuth 2.0 auth uses (a request\'s, a collection\'s or one given): the cached one while fresh, else a refresh, else a new one by client credentials. The authorization code grant needs a sign-in in the Quiver window, which agents cannot do: they get SIGN_IN_REQUIRED unless a token is cached or can be refreshed. The token is masked for agents. `force` skips the cache.',
+    'Gets the token an OAuth 2.0 auth uses (a request\'s, a collection\'s or one given): the cached one while fresh, else a refresh, else a new one by client credentials. The authorization code grant needs a sign-in in the Quiver window, which agents cannot do: they get SIGN_IN_REQUIRED unless a token is cached or can be refreshed. The token is masked for agents. `force` skips the cache. Asking a token URL the user never sent a secret to from Quiver on this machine needs mutations enabled.',
   scope: 'workspace',
+  // The token request posts the client secret (or a refresh token): to a token URL the user never sent one to, it changes data.
+  mutating: async (input, ctx) => {
+    try {
+      // An auth that cannot be found or resolved: the handler refuses it.
+      const found = await oauthFor(ctx, input).catch(() => null);
+      if (!found) return false;
+      if (!input.force && (await cachedOAuthToken(ws(ctx), ctx.host, found.auth))) return false;
+      return !(await isTrustedOrigin(ws(ctx), ctx.host, found.auth.tokenUrl));
+    } catch {
+      return true;
+    }
+  },
   beforeApproval: async (input, ctx) => refuseInsecureForAgent(ctx.caller, (await oauthFor(ctx, input).catch(() => null))?.insecure),
   input: OAuthRefInput.extend({ force: z.boolean().optional() }),
   handler: async (input, ctx) => {
     const { auth, insecure } = await oauthFor(ctx, input);
     // A saved request that accepts invalid certificates reaches its token URL that way too: never for an agent.
     refuseInsecureForAgent(ctx.caller, insecure);
-    const { token, source } = await getOAuthToken(ws(ctx), ctx.host, auth, { interactive: ctx.caller === 'ui', force: input.force, insecure, network: await resolveNetwork(ctx.host, ws(ctx)) });
+    const { token, source } = await tokenFor(ctx, auth, { force: input.force, insecure, network: await resolveNetwork(ctx.host, ws(ctx)) });
     return {
       source,
       tokenType: token.tokenType,
@@ -779,15 +889,16 @@ const cookieList = defineCommand({
 const cookieSet = defineCommand({
   id: 'api.cookie.set',
   title: 'Set a cookie',
-  description: 'Puts a cookie in the jar as if a response to `url` had set it: `cookie` is a Set-Cookie value such as "sid=abc; Path=/; Max-Age=3600". Max-Age=0 deletes it.',
+  description: 'Puts a cookie in the jar as if a response to `url` had set it: `cookie` is a Set-Cookie value such as "sid=abc; Path=/; Max-Age=3600". Max-Age=0 deletes it. It changes what the user\'s requests send, so agents need mutations enabled; a cookie an agent sets is the agent\'s own and not counted as a secret of the user\'s.',
   scope: 'workspace',
+  mutating: true,
   input: z.object({ url: z.string().min(1), cookie: z.string().min(1) }),
   handler: async ({ url, cookie }, ctx) => {
     const w = ws(ctx);
     const probe = storeCookies(await readJar(w, ctx.host), url, [cookie], Date.now());
     if (probe.rejected.length) throw new QuiverError('INVALID_INPUT', probe.rejected[0].reason);
     if (!probe.stored.length && !probe.deleted.length) throw new QuiverError('INVALID_INPUT', `"${cookie}" is not a cookie (name=value) or ${url} is not a URL`);
-    await updateJar(w, ctx.host, (jar) => storeCookies(jar, url, [cookie], Date.now()).jar);
+    await updateJar(w, ctx.host, (jar) => storeCookies(jar, url, [cookie], Date.now(), { byAgent: ctx.caller === 'mcp' }).jar);
     return { stored: probe.stored, deleted: probe.deleted };
   },
 });
@@ -847,21 +958,39 @@ const graphqlIntrospect = defineCommand({
   id: 'api.graphql.introspect',
   title: 'Fetch GraphQL schema',
   description:
-    'Runs the introspection query against the URL of a request (saved id or inline) with its headers and auth, and caches the schema as SDL on this machine for autocompletion, the schema explorer and api.graphql.schema. Returns the SDL.',
+    'Runs the introspection query against the URL of a request (saved id or inline) with its headers and auth, and caches the schema as SDL on this machine for autocompletion, the schema explorer and api.graphql.schema. Returns the SDL. Sending a secret to an origin the user never sent one to from Quiver on this machine needs mutations enabled, as for api.request.send.',
   scope: 'workspace',
+  // Its URL, headers and auth go out (its own body does not): with a secret, to an untrusted origin, it changes data.
+  mutating: async (input, ctx) => {
+    try {
+      const request = await requestFrom(ctx, input).catch(() => null);
+      // Introspection goes without the cookie jar.
+      return request ? await sendsSecretUntrusted(ctx, { ...request, body: { type: 'none' } }, input.environmentId, { cookies: false }) : false;
+    } catch {
+      return true;
+    }
+  },
   beforeApproval: async (input, ctx) => refuseInsecureForAgent(ctx.caller, effectiveSendOptions((await requestFrom(ctx, input).catch(() => null))?.options).insecure),
   input: RequestRefInput,
   handler: async (input, ctx) => {
     const request = await requestFrom(ctx, input);
     refuseInsecureForAgent(ctx.caller, effectiveSendOptions(request.options).insecure);
-    const { resolved: written } = await resolveRequest(ctx, request, input.environmentId);
+    // The introspection query replaces the request's body.
+    const { merged, resolved: written } = await resolveRequest(ctx, { ...request, body: { type: 'none' } }, input.environmentId);
     const network = await resolveNetwork(ctx.host, ws(ctx));
     const resolved = await applyOAuth(ctx, written, 'send', network);
-    if (ctx.caller !== 'mcp') return introspect(ws(ctx), resolved, network);
+    // Credentials and secret variables, the OAuth 2.0 token among them: what a redirect hop must not carry on for an agent.
     const secrets = await knownSecrets(ctx, written, input.environmentId);
     secrets.values = [...(secrets.values ?? []), ...requestSecretValues(resolved)];
+    const { guard, trustAddressed } = sendGuard(ctx, requestSecretMaterial(merged, written, await secretVariableNames(ws(ctx), ctx.host, input.environmentId)), () => secrets.values ?? []);
+    const fetchSchema = async () => {
+      const doc = await introspect(ws(ctx), resolved, network, guard);
+      await trustAddressed();
+      return doc;
+    };
+    if (ctx.caller !== 'mcp') return fetchSchema();
     try {
-      const doc = await introspect(ws(ctx), resolved, network);
+      const doc = await fetchSchema();
       return { ...doc, url: redactUrl(doc.url, secrets) };
     } catch (err) {
       throw errorForAgent(err, secrets);
@@ -1387,7 +1516,7 @@ const collectionRun = defineCommand({
   id: 'api.collection.run',
   title: 'Run API collection',
   description:
-    'Sends the requests of a collection one after another, in their order (then its sub-collections\', by name, unless recursive is false), applying each request\'s captures before the next one is sent and running its checks. Returns { runId } at once; follow it with api.run.get, stop it with api.run.cancel. An item passes when a response came back and every check passed, fails when a check failed, and is an error when no response came back. With stopOnFail the run stops at the first failure or error. Every send is recorded in the history; the finished run is kept in api.run.list. A run whose captures would overwrite a secret stored on this machine needs mutations enabled. Agents are refused a run with a request that accepts invalid certificates (`insecure`).',
+    'Sends the requests of a collection one after another, in their order (then its sub-collections\', by name, unless recursive is false), applying each request\'s captures before the next one is sent and running its checks. Returns { runId } at once; follow it with api.run.get, stop it with api.run.cancel. An item passes when a response came back and every check passed, fails when a check failed, and is an error when no response came back. With stopOnFail the run stops at the first failure or error. Every send is recorded in the history; the finished run is kept in api.run.list. A run whose captures would overwrite a secret stored on this machine needs mutations enabled. Agents are refused a run with a request that accepts invalid certificates (`insecure`). A run with a request that would send a secret to an origin the user never sent one to from Quiver on this machine needs mutations enabled, as for api.request.send.',
   scope: 'workspace',
   // The requests the handler would send.
   mutating: async (input, ctx) => {
@@ -1396,7 +1525,11 @@ const collectionRun = defineCommand({
       const collections = await listCollections(w);
       if (!collections.some((c) => c.id === input.collectionId)) return false;
       const requests = runOrder(collections, await w.store.list<ApiRequest>(COLLECTIONS.requests), input.collectionId, input.recursive ?? true);
-      return await capturesOverwriteSecret(w, requests, input.environmentId);
+      if (await capturesOverwriteSecret(w, requests, input.environmentId)) return true;
+      if (requests.some(requestAttachesFile)) return true;
+      // Every request the run would send, as it is now; each send checks its hops again, after the captures before it.
+      for (const request of requests) if (await sendsSecretUntrusted(ctx, request, input.environmentId)) return true;
+      return false;
     } catch {
       return true;
     }
@@ -1629,6 +1762,31 @@ const certificateDelete = defineCommand({
     await w.store.writeLocal(CERTIFICATES_DOC, left);
     ctx.host.emit('store.changed', { workspaceId: w.id, collection: CERTIFICATES_DOC });
     return { deleted: left.length !== all.length };
+  },
+});
+
+// ---------- trusted origins ----------
+
+const originsList = defineCommand({
+  id: 'api.origins.list',
+  title: 'List trusted origins',
+  description:
+    'The origins (scheme, host and port) the user sent a secret to from Quiver on this machine, for this workspace: a request, collection run, GraphQL introspection or realtime connection that carried credentials of the user\'s (a secret variable, stored or inherited auth, an OAuth 2.0 token, a password or credential parameter in its URL), or an OAuth 2.0 token request; cookie-jar cookies, a client certificate or a file alone trust no origin, and a redirect hop never does. An agent may send secrets to these origins; a send that would carry one anywhere else needs the permission to change data.',
+  scope: 'workspace',
+  input: z.object({}),
+  handler: async (_i, ctx) => ({ origins: await listTrustedOrigins(ws(ctx), ctx.host) }),
+});
+
+const originsForget = defineCommand({
+  id: 'api.origins.forget',
+  title: 'Forget a trusted origin',
+  description: 'Stops trusting an origin (or the origin of a URL) with secrets for agents, until the user sends a secret there from Quiver again. Only the user can do this.',
+  scope: 'workspace',
+  mutating: true,
+  input: z.object({ origin: z.string().min(1) }),
+  handler: async ({ origin }, ctx) => {
+    if (ctx.caller === 'mcp') throw new QuiverError('MUTATION_BLOCKED', 'Only the user can forget a trusted origin, from Quiver.', { reason: 'user-only' });
+    return { forgotten: await forgetTrustedOrigin(ws(ctx), ctx.host, origin) };
   },
 });
 
@@ -1921,6 +2079,8 @@ export const apiModule = defineModule({
     certificateList,
     certificateSave,
     certificateDelete,
+    originsList,
+    originsForget,
     importCurl,
     importOpenApiCommand,
     importPostmanCommand,

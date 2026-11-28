@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { keyValue, newApiRequest, type ApiRequest, type HistoryEntry } from './models/api';
-import { REDACTED, isSecretName, redactHistoryEntry, redactLiteral, redactRequest, redactSent, redactUrl, requestSecretValues, scrubResponse, scrubSecrets } from './redact';
+import { REDACTED, isSecretName, redactHistoryEntry, redactLiteral, redactRequest, redactSent, redactUrl, requestSecretValues, scrubResponse, scrubSecrets, urlSecretValues } from './redact';
 
 const M = REDACTED;
 
@@ -180,6 +180,13 @@ describe('requestSecretValues', () => {
 
   it('includes credential parameters written into the URL itself', () => {
     expect(requestSecretValues(request({ url: 'https://x.test/a?page=2&api_key=in%20url&flag#token=no' }))).toEqual(['in url']);
+  });
+
+  it('includes a password in the URL, after a user name that holds an @', () => {
+    expect(urlSecretValues('https://ada:pw1@x.test/a')).toEqual(['pw1']);
+    expect(urlSecretValues('https://alice@corp.com:pa%40ss@x.test/a?b=c@d')).toEqual(['pa@ss']);
+    expect(urlSecretValues('https://alice@x.test/a')).toEqual([]);
+    expect(urlSecretValues('https://x.test/a@b:c')).toEqual([]);
   });
 });
 

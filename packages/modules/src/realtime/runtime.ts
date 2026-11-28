@@ -224,6 +224,18 @@ export class RealtimeRuntime {
     return message;
   }
 
+  /** The resolved URL an open connection was opened with, or null when it is not open. */
+  openUrl(ws: WorkspaceApi, connectionId: string): string | null {
+    const s = this.peek(ws.id, connectionId);
+    return s && s.status === 'open' && s.target ? s.target.url : null;
+  }
+
+  /** Whether the connection is open with exactly this target: the one a `connect` call just opened it with. */
+  openedWith(ws: WorkspaceApi, connectionId: string, target: ResolvedTarget): boolean {
+    const s = this.peek(ws.id, connectionId);
+    return Boolean(s && s.status === 'open' && s.target === target);
+  }
+
   /** Take a saved definition into account; an open connection keeps running with what it was opened with. */
   async apply(ws: WorkspaceApi, host: HostApi, definition: RealtimeConnection): Promise<void> {
     const s = this.peek(ws.id, definition.id);

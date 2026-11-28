@@ -10,7 +10,11 @@ import { dispatcherFor, type NetworkContext } from './network';
 export interface TokenNetwork {
   insecure: boolean;
   network?: NetworkContext;
+  /** Called with the token URL before anything is posted to it (the body always holds a secret); throws to stop it. */
+  beforePost?(url: string): void | Promise<void>;
 }
+
+type TokenOptions = { interactive: boolean; force?: boolean; insecure?: boolean; network?: NetworkContext; beforePost?: TokenNetwork['beforePost'] };
 
 /** Tokens per machine, under `.quiver/local`, each encrypted with the OS keychain. */
 export const OAUTH_TOKENS_DOC = 'oauth-tokens';
@@ -83,6 +87,7 @@ function check(auth: OAuth2Auth): void {
 async function postToken(auth: OAuth2Auth, grant: Record<string, string>, net: TokenNetwork): Promise<OAuthToken> {
   const { body, headers } = tokenRequest(auth, grant);
   const url = auth.tokenUrl.trim();
+  await net.beforePost?.(url);
   let status: number;
   let text: string;
   try {
@@ -168,7 +173,7 @@ async function signInForCode(host: HostApi, auth: OAuth2Auth, key: string): Prom
  * SIGN_IN_REQUIRED, to be got from the Quiver window. `insecure` and `network` say how the token
  * URL is reached (see TokenNetwork).
  */
-export async function getOAuthToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth, options: { interactive: boolean; force?: boolean; insecure?: boolean; network?: NetworkContext }): Promise<TokenResult> {
+export async function getOAuthToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth, options: TokenOptions): Promise<TokenResult> {
   check(auth);
   const key = tokenKey(auth);
   const lock = `${w.id}:${key}`;
@@ -188,8 +193,8 @@ export async function getOAuthToken(w: WorkspaceApi, host: HostApi, auth: OAuth2
   }
 }
 
-async function fetchToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth, key: string, options: { interactive: boolean; force?: boolean; insecure?: boolean; network?: NetworkContext }, signingIn: () => void): Promise<TokenResult> {
-  const net: TokenNetwork = { insecure: options.insecure ?? false, network: options.network };
+async function fetchToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth, key: string, options: TokenOptions, signingIn: () => void): Promise<TokenResult> {
+  const net: TokenNetwork = { insecure: options.insecure ?? false, network: options.network, beforePost: options.beforePost };
   const cached = options.force ? null : await readToken(w, host, key);
   if (cached && tokenIsFresh(cached, Date.now())) return { token: cached, source: 'cache' };
 
@@ -200,8 +205,9 @@ async function fetchToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth, key:
       const token = refreshed.refreshToken ? refreshed : { ...refreshed, refreshToken: cached.refreshToken };
       await writeToken(w, host, key, token);
       return { token, source: 'refresh' };
-    } catch {
-      // A refused refresh falls through to a new token.
+    } catch (err) {
+      // A refused refresh falls through to a new token; a refresh the caller stopped stops it all.
+      if (err instanceof QuiverError && err.code === 'MUTATION_BLOCKED') throw err;
     }
   }
 

@@ -48,6 +48,18 @@ export class AutoRunApprovals implements AutoRunApi {
     });
   }
 
+  /** The ids approved for this kind in this workspace; a file that cannot be read lists none. */
+  async list(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind): Promise<string[]> {
+    const prefix = autoRunKey(ws.id, kind, '');
+    try {
+      return Object.keys((await this.read()).approved)
+        .filter((key) => key.startsWith(prefix))
+        .map((key) => key.slice(prefix.length));
+    } catch {
+      return [];
+    }
+  }
+
   forget(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string): Promise<void> {
     return this.change((approved) => {
       const key = autoRunKey(ws.id, kind, id);

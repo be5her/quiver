@@ -1,6 +1,6 @@
 import { DestroyRef, Service, effect, inject, untracked } from '@angular/core';
 import { arrangeActivityBar, type GlobalConfig, type UpdateState, type WorkspaceInfo } from '@quiver/core';
-import { AppState, GLOBAL_SCOPE, HostBridge, Theme } from '@quiver/ui';
+import { AppState, GLOBAL_SCOPE, HostBridge, Theme, Toasts } from '@quiver/ui';
 import { modules } from './modules';
 import { ShellPersistence } from './persistence';
 import { ShellActions } from './shell-actions';
@@ -17,6 +17,7 @@ export class ShellStartup {
   private readonly theme = inject(Theme);
   private readonly updates = inject(Updates);
   private readonly actions = inject(ShellActions);
+  private readonly toasts = inject(Toasts);
   private readonly destroyRef = inject(DestroyRef);
 
   constructor() {
@@ -29,6 +30,11 @@ export class ShellStartup {
       }),
       this.host.on('mcp.status', (status) => this.app.mcpStatus.set(status)),
       this.host.on('app.update', (state) => this.updates.handleEvent(state)),
+      // The user's send made an origin trusted with secrets: an agent may have set that up, so say so once.
+      this.host.on('secrets.originTrusted', ({ workspaceId, origin }) => {
+        const other = workspaceId !== this.app.activeWorkspaceId() ? this.app.workspaces().find((w) => w.id === workspaceId)?.name : undefined;
+        this.toasts.notify(`Agents may now send ${other ? `the secrets of ${other}` : "this workspace's secrets"} to ${origin}`, 'info');
+      }),
       this.actions.register(),
     ];
     this.destroyRef.onDestroy(() => offs.forEach((off) => off()));

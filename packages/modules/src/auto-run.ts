@@ -1,7 +1,7 @@
 import type { AutoRunKind, CommandContext, HostApi, WorkspaceApi } from '@quiver/core';
 
 /** The user's own action in Quiver or the command line, the only thing that approves an item to run by itself. Agents never do. */
-function byUser(ctx: CommandContext): boolean {
+export function byUser(ctx: CommandContext): boolean {
   return ctx.caller === 'ui' || ctx.caller === 'cli';
 }
 

@@ -121,6 +121,44 @@ describe('CommandRegistry', () => {
     ).resolves.toBe('done');
   });
 
+  it('tells the handler whether the call was let through as one that changes data', async () => {
+    const seen = new CommandRegistry();
+    const probe = defineCommand({ id: 'test.probe', title: 'Probe', description: 'reads', scope: 'global', input: z.object({}), handler: async (_i, ctx) => ctx.mutatingAuthorized });
+    seen.registerModule({ id: 'test', commands: [probe] });
+    const call = (host: HostApi) => seen.execute('test.probe', {}, { caller: 'mcp', host });
+    // Read-only: a read goes through, not as changing data.
+    await expect(call(fakeHost())).resolves.toBe(false);
+    // Allow mode, or an allow rule over read-only: a risk the handler finds only as it acts is allowed too.
+    await expect(call(fakeHost({ permissions: { mode: 'allow', rules: [] } }))).resolves.toBe(true);
+    await expect(call(fakeHost({ permissions: { mode: 'read-only', rules: [{ match: 'test.probe', action: 'allow' }] } }))).resolves.toBe(true);
+    // Ask mode lets a read through without asking, but not as changing data.
+    await expect(call(fakeHost({ permissions: { mode: 'ask', rules: [] } }))).resolves.toBe(false);
+    // A deny rule for the command refuses it as before.
+    await expect(call(fakeHost({ permissions: { mode: 'allow', rules: [{ match: 'test.probe', action: 'deny' }] } }))).rejects.toMatchObject({ code: 'MUTATION_BLOCKED', details: { reason: 'rule' } });
+    // The user approved a prompt that showed the call as not changing data: not a later surprise.
+    await expect(call(fakeHost({ permissions: { mode: 'ask', rules: [{ match: 'test.probe', action: 'ask' }] } }, () => ({ approved: true, how: 'once' })))).resolves.toBe(false);
+  });
+
+  it('never counts a rule for one read action as allowing the command to change data', async () => {
+    const reads = new CommandRegistry();
+    const query = defineCommand({
+      id: 'test.query',
+      title: 'Query',
+      description: 'reads or writes',
+      scope: 'global',
+      mutating: ({ sql }) => !sql.startsWith('SELECT'),
+      actions: { list: ['select', 'write'], of: ({ sql }) => (sql.startsWith('SELECT') ? 'select' : 'write') },
+      input: z.object({ sql: z.string() }),
+      handler: async (_i, ctx) => ctx.mutatingAuthorized,
+    });
+    reads.registerModule({ id: 'test', commands: [query] });
+    const call = (rules: { match: string; action: 'allow' | 'deny' | 'ask' }[]) => reads.execute('test.query', { sql: 'SELECT 1' }, { caller: 'mcp', host: fakeHost({ permissions: { mode: 'read-only', rules } }) });
+    // An allow rule for the read action lets the read through, not as changing data.
+    await expect(call([{ match: 'test.query#select', action: 'allow' }])).resolves.toBe(false);
+    // A rule for the whole command does.
+    await expect(call([{ match: 'test.query', action: 'allow' }])).resolves.toBe(true);
+  });
+
   it('says why an agent was refused', async () => {
     const ws = workspaceWithRules([]);
     const run = (host: HostApi, id = 'test.destroy', input: unknown = {}) =>

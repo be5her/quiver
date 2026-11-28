@@ -26,6 +26,8 @@ export interface AutoRunApi {
   isApproved(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string, spec: unknown): Promise<boolean>;
   /** Record that the user ran this item here with this spec; replaces the item's earlier approval. A null spec records nothing. */
   approve(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string, spec: unknown): Promise<void>;
+  /** The ids of the items of this kind approved in this workspace (approvals keep a hash of the spec, so only the ids). */
+  list(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind): Promise<string[]>;
   /** Drop the item's approval, e.g. when it is deleted. */
   forget(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string): Promise<void>;
 }

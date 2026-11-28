@@ -140,11 +140,17 @@ export function redactUrl(url: string, options: RedactUrlOptions = {}): string {
   return scrubSecrets(out, options.values);
 }
 
-/** The credential query parameters written into a URL itself: `?api_key=abc` holds the secret `abc`. */
-function urlSecretValues(url: string): string[] {
-  const queryAt = url.indexOf('?');
-  if (queryAt < 0) return [];
+/**
+ * The credentials written into a URL itself: the values of its credential query parameters (`?api_key=abc` holds the
+ * secret `abc`) and a password in its userinfo (`https://user:pass@host`).
+ */
+export function urlSecretValues(url: string): string[] {
   const out: string[] = [];
+  // Up to the last `@` before the path: a user name may hold one (`alice@corp.com:pass@host`).
+  const userinfo = /^[a-z][a-z\d+.-]*:\/\/([^/?#]*)@/i.exec(url.trim());
+  if (userinfo && userinfo[1].includes(':')) out.push(decoded(userinfo[1].slice(userinfo[1].indexOf(':') + 1)));
+  const queryAt = url.indexOf('?');
+  if (queryAt < 0) return out;
   for (const pair of url.slice(queryAt + 1).split('#')[0].split('&')) {
     const eq = pair.indexOf('=');
     if (eq > 0 && isSecretName(decoded(pair.slice(0, eq)))) out.push(decoded(pair.slice(eq + 1)));
@@ -172,9 +178,11 @@ export function redactRequest(request: ApiRequest): ApiRequest {
 
 /**
  * The secret values a request resolved to: its auth's token, password and API key, and the values of its
- * credential headers and parameters, in the URL too. Pass the request after variable resolution.
+ * credential headers and parameters, in the URL too. Pass the request after variable resolution. With `sentOnly`,
+ * only what goes on the wire: disabled headers and parameters are left out (masking keeps them in).
  */
-export function requestSecretValues(resolved: ApiRequest): string[] {
+export function requestSecretValues(resolved: ApiRequest, options: { sentOnly?: boolean } = {}): string[] {
+  const sent = (row: { enabled: boolean; key: string }) => !options.sentOnly || (row.enabled && row.key.trim() !== '');
   const out: string[] = [];
   const auth = resolved.auth;
   if (auth.type === 'bearer') out.push(auth.token);
@@ -182,11 +190,11 @@ export function requestSecretValues(resolved: ApiRequest): string[] {
   if (auth.type === 'apikey') out.push(auth.value);
   if (auth.type === 'oauth2' && auth.clientSecret) out.push(auth.clientSecret);
   for (const header of resolved.headers) {
-    if (!isSecretName(header.key)) continue;
+    if (!isSecretName(header.key) || !sent(header)) continue;
     // Without the scheme: `Bearer abc` holds the secret `abc`.
     out.push(/^(proxy-)?authorization$/i.test(header.key.trim()) ? header.value.replace(/^\s*[A-Za-z][\w-]*[ \t]+/, '') : header.value);
   }
-  for (const param of resolved.params) if (isSecretName(param.key)) out.push(param.value);
+  for (const param of resolved.params) if (isSecretName(param.key) && sent(param)) out.push(param.value);
   out.push(...urlSecretValues(resolved.url));
   return out.map((v) => v.trim()).filter(Boolean);
 }
