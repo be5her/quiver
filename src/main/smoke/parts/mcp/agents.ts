@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs';
+import { request } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { APPROVAL_TIMEOUT_MS, REDACTED } from '@quiver/core';
@@ -311,6 +312,32 @@ const agents: SmokeSection = async (t) => {
 
     const readOnly = await call(approver, 'todo_remove', { id: sixth.id });
     check('agents: back in read-only mode a mutating call is refused at once with reason read-only', readOnly.isError && readOnly.reason === 'read-only' && (await pending()).length === 0, readOnly);
+
+    // ---------- nothing a web page sends gets in ----------
+    // node:http, since fetch will not send another Host or any Sec-Fetch-Site.
+    const probe = (method: string, pathname: string, headers: Record<string, string>) =>
+      new Promise<{ status: number; cache: string | undefined }>((resolve, reject) => {
+        const req = request({ host: '127.0.0.1', port: mcpPort, method, path: pathname, headers }, (res) => {
+          res.resume();
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, cache: res.headers['cache-control'] }));
+        });
+        req.on('error', reject);
+        req.end(method === 'POST' ? JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) : undefined);
+      });
+    const json = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+    const web = {
+      rebound: await probe('POST', '/mcp', { ...json, host: `attacker.example:${mcpPort}` }),
+      origin: await probe('POST', '/mcp', { ...json, origin: `http://127.0.0.1:${mcpPort}` }),
+      crossSite: await probe('GET', '/health', { 'sec-fetch-site': 'cross-site' }),
+      cliRebound: await probe('POST', '/cli', { 'content-type': 'application/json', host: 'attacker.example' }),
+      typed: await probe('GET', '/health', { 'sec-fetch-site': 'none' }),
+      local: await probe('POST', '/mcp', { ...json, host: `localhost:${mcpPort}` }),
+    };
+    check(
+      'agents: the server refuses a foreign Host, an Origin and a cross-site fetch on every path, and still answers 127.0.0.1 and localhost',
+      web.rebound.status === 403 && web.origin.status === 403 && web.crossSite.status === 403 && web.cliRebound.status === 403 && web.typed.status === 200 && web.typed.cache === 'no-store' && web.local.status === 200,
+      web,
+    );
 
     // ---------- agents cannot open folders ----------
     // Opening a folder would move every "inside the project" check onto it, so neither the URL nor a tool can do it.

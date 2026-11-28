@@ -52,6 +52,8 @@ Append `?workspace=<absolute folder path or workspace id>` to bind a client to o
 
 The server lives in Quiver itself, so agents reach it only while Quiver runs. To keep it up, turn on **Start at login** and **Keep running when the window is closed** in Settings > Startup & background: Quiver then starts hidden when you log in, reopens your workspaces, and stays in the tray (menu bar on macOS) with the MCP server listening until you quit it from there. Only one Quiver runs at a time; starting it again shows the window of the one already running.
 
+The server listens on `127.0.0.1` only and answers only requests addressed to `127.0.0.1` or `localhost` on its port; anything a web page sends (a request with an `Origin` header, or a `Sec-Fetch-Site` other than `none`) is refused, so a site open in your browser cannot reach it, not even by DNS rebinding. Agent requests must be `application/json` and at most 16 MB.
+
 ### Agent permissions
 
 Commands that only read are open to agents. Commands flagged as mutating (deletes, database writes, anything that changes state your terminal shares) get what the permission mode in Settings > MCP says: refused (read-only, the default), **ask** each time, or allowed. Some tools decide per call, such as `db_query_run`, which lets `SELECT` through and gates writes.
