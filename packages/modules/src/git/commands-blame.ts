@@ -65,7 +65,7 @@ export async function blame(cwd: string, input: { path: string; ref?: string; ig
     if (content.tooLarge) throw tooLarge(file, content.size);
     if (content.binary) throw binary(file);
   } else await checkWorkingFile(abs, file);
-  const base = ['blame', '--porcelain', ...(input.ignoreWhitespace ? ['-w'] : [])];
+  const base = ['blame', '--porcelain', '--no-textconv', ...(input.ignoreWhitespace ? ['-w'] : [])];
   const tail = [...(input.ref ? [input.ref] : []), '--', file];
   const ignoreRevs = existsSync(path.join(root, IGNORE_REVS_FILE));
   const runBlame = (withIgnore: boolean) => local.git(root, [...base, ...(withIgnore ? [`--ignore-revs-file=${IGNORE_REVS_FILE}`] : []), ...tail], { timeoutMs: BLAME_TIMEOUT_MS, allowFailure: true });

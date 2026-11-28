@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { BrowserWindow, Notification, app, dialog, safeStorage, shell } from 'electron';
 import { launchedHidden, quitsWhenMainWindowCloses, trayVisible, type PendingApproval, type SecretsApi } from '@quiver/core';
+import { hardenProgramSearch } from '@quiver/core/node';
 import { LoginItems, electronLoginItemDriver } from './background';
 import { Host } from './host';
 import { registerIpc } from './ipc';
@@ -15,6 +16,9 @@ import { BackgroundTray } from './tray';
 import { createMainWindow, iconPath } from './window';
 
 process.env.QUIVER_VERSION = app.getVersion();
+// On Windows no program started by a bare name is looked for in the current folder first: for a process started in a
+// workspace that folder is the repository's, which could hold a `git.exe`. Runner tasks get the user's own setting back.
+hardenProgramSearch();
 // Windows groups taskbar entries and notifications by this id; the installer gives the shortcut the same one.
 app.setAppUserModelId('dev.quiver.app');
 if (process.env.QUIVER_SMOKE) {

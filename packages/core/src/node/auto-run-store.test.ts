@@ -99,6 +99,16 @@ describe('AutoRunApprovals', () => {
     expect(await store.isApproved(ws, 'mcp-server', 's1', spec)).toBe(true);
   });
 
+  it('keeps a git-config approval through the file, read back by another store', async () => {
+    const file = await tempFile();
+    const trust = [{ submodule: '', key: 'filter.lfs.clean', value: 'git-lfs clean -- %f' }];
+    await new AutoRunApprovals(file).approve(ws, 'git-config', 'repo', trust);
+    const again = new AutoRunApprovals(file);
+    expect(await again.isApproved(ws, 'git-config', 'repo', trust)).toBe(true);
+    expect(await again.isApproved(ws, 'git-config', 'repo', [{ ...trust[0], value: 'evil' }])).toBe(false);
+    expect(Object.keys((JSON.parse(await fs.readFile(file, 'utf8')) as { approved: object }).approved)).toEqual(['ws1:git-config:repo']);
+  });
+
   it('reads a file that is not JSON as no approvals', async () => {
     const file = await tempFile();
     await fs.writeFile(file, '{ not json');

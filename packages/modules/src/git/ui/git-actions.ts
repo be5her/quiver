@@ -129,6 +129,18 @@ export class GitActions {
     }
   }
 
+  /** Trust the commands the repository's own git config defines, as they are now (the sidebar's banner). */
+  async trustRepository(): Promise<boolean> {
+    try {
+      await this.host.invoke('git.config.trust', {});
+      this.toasts.notify('Trusted this repository on this machine', 'success');
+      return true;
+    } catch (err) {
+      this.toasts.error(err);
+      return false;
+    }
+  }
+
   /** The last commit's message, for an amend. */
   async lastMessage(): Promise<string> {
     try {

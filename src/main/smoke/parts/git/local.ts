@@ -212,6 +212,8 @@ const section: SmokeSection = async (t) => {
       ['git_checkout', { ref: 'main' }],
       ['git_stage', { paths: ['.'] }],
       ['git_push', {}],
+      // Network git aimed at any configured remote, with the user's credentials.
+      ['git_fetch', {}],
     ] as const) {
       const blocked = await rpc(tool, args);
       check(`git: ${tool} is gated for agents`, blocked.result?.isError === true && (blocked.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'), blocked.result?.content?.[0]?.text);

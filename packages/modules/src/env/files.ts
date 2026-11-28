@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { promises as fs, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
-import { QuiverError, envPathDir, envPathName, isEnvFileName, newId, normalizeEnvPath, nowIso, type EnvBackup, type EnvGitStatus, type HostApi, type WorkspaceApi } from '@quiver/core';
+import { findGit, networkGitDirRefusal } from '@quiver/core/node';
+import { GIT_BASE_ARGS, QuiverError, envPathDir, envPathName, isEnvFileName, newId, normalizeEnvPath, nowIso, type EnvBackup, type EnvGitStatus, type HostApi, type WorkspaceApi } from '@quiver/core';
 
 /** Folders never entered while looking for env files. */
 const SKIP_DIRS = new Set([
@@ -118,11 +119,21 @@ interface GitResult {
   stderr: string;
 }
 
+/**
+ * Git by its absolute path with the hardening settings every git call of Quiver's has (see the git module), never a
+ * `git` the folder holds, and never in a folder whose `.git` points at a network share. These three commands run no
+ * filter or hook. Null when git cannot run.
+ */
 function runGit(cwd: string, args: string[], stdin?: string): Promise<GitResult | null> {
   return new Promise((resolve) => {
+    const program = findGit();
+    if (!program || networkGitDirRefusal(cwd)) {
+      resolve(null);
+      return;
+    }
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn('git', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: process.env });
+      child = spawn(program, [...GIT_BASE_ARGS, ...args], { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_EDITOR: ':', GIT_SEQUENCE_EDITOR: ':' } });
     } catch {
       resolve(null);
       return;
@@ -145,7 +156,7 @@ let gitMissing = false;
  * Null when git is not installed or the folder is not inside a repository.
  */
 export async function gitStatus(root: string, files: string[]): Promise<Map<string, EnvGitStatus> | null> {
-  if (gitMissing || files.length === 0) return null;
+  if (gitMissing || files.length === 0 || networkGitDirRefusal(root)) return null;
   const inside = await runGit(root, ['rev-parse', '--is-inside-work-tree']);
   if (!inside) {
     gitMissing = true;

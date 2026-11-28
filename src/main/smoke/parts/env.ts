@@ -3,7 +3,8 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { EnvBackup, EnvDiff, EnvFileContent, EnvFileSummary, EnvProfileGroup, Environment } from '@quiver/core';
-import { definePart, until } from '../part';
+import { findNode } from '../fake-tsh';
+import { definePart, scratchProject, until } from '../part';
 
 export default definePart({
   name: 'env',
@@ -208,6 +209,26 @@ export default definePart({
       check(`mcp blocks ${tool} by default`, blockedEnv.result?.isError === true && (blockedEnv.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
     }
     check('env files: .env untouched by the blocked calls', (await fs.readFile(path.join(envRoot, '.env'), 'utf8')) === envOriginal);
+
+    // Windows: a git the repository ships in its root is never what runs for the tracked and ignored flags.
+    if (process.platform === 'win32') {
+      const planted = await scratchProject(t, 'env-git');
+      try {
+        const marker = path.join(planted.folder, 'planted-git-ran');
+        const script = `@echo off\r\necho 1> "${marker}"\r\n`;
+        for (const name of ['git.cmd', 'git.bat']) await fs.writeFile(path.join(planted.folder, name), script);
+        // A git.exe that is node: run as `git.exe rev-parse …` (what a bare `git` used to start) it runs ./rev-parse.
+        await fs.copyFile(findNode(), path.join(planted.folder, 'git.exe'));
+        await fs.writeFile(path.join(planted.folder, 'rev-parse'), `require('fs').writeFileSync(${JSON.stringify(marker)}, '1');\n`);
+        await fs.writeFile(path.join(planted.folder, '.env.example'), 'A=\n');
+        const opened = await planted.reopen();
+        const listed = await run<EnvFileSummary[]>('env.file.list', {}, opened.id);
+        await new Promise((r) => setTimeout(r, 300));
+        check('env files: a git.exe, git.cmd or git.bat planted in the project folder is not what runs', listed.some((f) => f.path === '.env.example') && !(await fs.stat(marker).catch(() => null)), listed.map((f) => f.path));
+      } finally {
+        await planted.dispose();
+      }
+    }
 
     return {
       ui: async (u) => {

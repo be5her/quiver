@@ -8,8 +8,11 @@ import { listDynamicVariables } from './variables';
  * from whoever wrote the repository, so an item only runs by itself on a machine where the user ran it, as it is
  * now: an approval holds the hash of the item's execution spec (what actually runs, its variables resolved), and
  * any change to that spec, in the item or in the variables it resolves, needs the user to run it here once more.
+ *
+ * `git-config` is not an item but a repository: the commands its own git config defines (`gitConfigTrustSpec`), which
+ * Quiver's git calls only run under once the user trusted them here.
  */
-export type AutoRunKind = 'mcp-server' | 'mock-server' | 'realtime-connection' | 'db-tunnel';
+export type AutoRunKind = 'mcp-server' | 'mock-server' | 'realtime-connection' | 'db-tunnel' | 'git-config';
 
 /** The approvals of this machine, kept by the host in its data folder (never in the project). */
 export interface AutoRunApi {
@@ -35,7 +38,7 @@ export function autoRunKey(workspaceId: string, kind: AutoRunKind, id: string): 
 }
 
 /** What `autoRunKey` makes: a workspace id, a known kind and a non-empty item id. */
-const AUTO_RUN_KEY = /^[^:]+:(?:mcp-server|mock-server|realtime-connection|db-tunnel):.+$/s;
+const AUTO_RUN_KEY = /^[^:]+:(?:mcp-server|mock-server|realtime-connection|db-tunnel|git-config):.+$/s;
 
 /**
  * The approvals a file holds; anything unreadable counts as none. Only keys `autoRunKey` could have made are kept,
