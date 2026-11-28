@@ -18,7 +18,7 @@ import type {
   MetabaseTable,
   MetabaseTestResult,
 } from '@quiver/core';
-import { definePart, until } from '../part';
+import { definePart, outcomeOf, pullChange, secretBindings, until, type Outcome } from '../part';
 
 /** Every file under a folder but the `skip` folders, as text, for checks that a secret is nowhere in it. */
 async function readAll(dir: string, skip: string[] = []): Promise<string> {
@@ -385,6 +385,57 @@ export default definePart({
     check('metabase: clearing the key forgets it on this machine', cleared.hasApiKey === false && afterClear.startsWith('AUTH_REQUIRED'), { hasApiKey: cleared.hasApiKey, afterClear });
     // Kept with a key for the connection tab's screenshot in API-key mode.
     await run('metabase.apikey.set', { connectionId: keyed.id, apiKey: fakeMetabase.apiKey }, ws.id);
+
+    // A stored key is bound on this machine to the origin it was set for: a pull that points the committed connection
+    // elsewhere (localhost instead of 127.0.0.1: another origin, the same fake) does not take it along.
+    {
+      const unbound = (o: Outcome, why: RegExp) => !o.ok && o.code === 'AUTH_REQUIRED' && o.reason === 'secret-unbound' && why.test(o.message ?? '');
+      const pulledUrl = fakeMetabase.url.replace('127.0.0.1', 'localhost');
+      const bound = await run<MetabaseConnectionSummary>('metabase.connection.save', { connection: { name: 'Bound key', url: fakeMetabase.url, auth: 'apikey' } }, ws.id);
+      await run('metabase.apikey.set', { connectionId: bound.id, apiKey: fakeMetabase.apiKey }, ws.id);
+      const boundOnSet = (await secretBindings(t, 'metabase-secret')).includes(bound.id);
+      const before = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      const pulled = await pullChange(t, 'metabase-connections', bound.id, { url: pulledUrl }, async () => (await run<MetabaseConnectionSummary>('metabase.connection.get', { id: bound.id }, ws.id)).url === pulledUrl);
+      const callsBefore = fakeMetabase.seen.apiKeyCalls;
+      const afterPull = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      const agentAfterPull = await outcomeOf(t, 'metabase.connection.test', { connectionId: bound.id }, 'mcp');
+      const sessionAfterPull = await run<MetabaseSession>('metabase.session', { connectionId: bound.id }, ws.id);
+      await run('metabase.connection.save', { connection: { id: bound.id, url: pulledUrl } }, ws.id);
+      const keptStored = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      const agentSet = await outcomeOf(t, 'metabase.apikey.set', { connectionId: bound.id, apiKey: fakeMetabase.apiKey }, 'mcp', true);
+      const afterAgentSet = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      // The tab sends the address it showed: a key typed while it still showed the old one is refused, not bound to the new one.
+      const staleForm = await outcomeOf(t, 'metabase.apikey.set', { connectionId: bound.id, apiKey: fakeMetabase.apiKey, forUrl: fakeMetabase.url });
+      const afterStaleForm = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      const sentElsewhere = fakeMetabase.seen.apiKeyCalls - callsBefore;
+      await run('metabase.apikey.set', { connectionId: bound.id, apiKey: fakeMetabase.apiKey, forUrl: pulledUrl }, ws.id);
+      const reentered = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      check(
+        'metabase: a stored API key goes only to the origin it was set for: after a pulled change of address calls, by the UI or an agent, are refused (secret-unbound) and nothing is sent; saving the new address, an agent setting the key or the tab setting it for the address it showed before (CONFLICT) does not bind it; setting it again does',
+        boundOnSet && before.ok && pulled &&
+          unbound(afterPull, /saved for a different address/) && unbound(agentAfterPull, /enter the API key again/) && sessionAfterPull.state === 'signed-out' && /different address/.test(sessionAfterPull.error ?? '') &&
+          unbound(keptStored, /different address/) && agentSet.ok && unbound(afterAgentSet, /different address/) &&
+          !staleForm.ok && staleForm.code === 'CONFLICT' && /address changed while you were entering the secret \(now http:\/\/localhost/.test(staleForm.message ?? '') && unbound(afterStaleForm, /different address/) && sentElsewhere === 0 &&
+          reentered.ok && fakeMetabase.seen.apiKeyCalls > callsBefore,
+        { boundOnSet, before: before.ok, pulled, afterPull, agentAfterPull, sessionAfterPull, keptStored, agentSet, afterAgentSet, staleForm, afterStaleForm, sentElsewhere, reentered: reentered.ok ? 'ok' : reentered },
+      );
+      // A key stored before bindings (written straight into the local file) is refused with a message to set it again; deleting drops the binding.
+      const legacy = await run<MetabaseConnectionSummary>('metabase.connection.save', { connection: { name: 'Legacy key', url: fakeMetabase.url, auth: 'apikey' } }, ws.id);
+      const secretsFile = path.join(folder, '.quiver', 'local', 'metabase-secrets.json');
+      const doc = JSON.parse(await fs.readFile(secretsFile, 'utf8')) as Record<string, string>;
+      await fs.writeFile(secretsFile, JSON.stringify({ ...doc, [legacy.id]: doc[bound.id] }, null, 2));
+      const legacyCalls = fakeMetabase.seen.apiKeyCalls;
+      const legacyUse = await outcomeOf(t, 'metabase.databases', { connectionId: legacy.id });
+      const legacySent = fakeMetabase.seen.apiKeyCalls - legacyCalls;
+      await run('metabase.connection.delete', { id: bound.id }, ws.id);
+      await run('metabase.connection.delete', { id: legacy.id }, ws.id);
+      const left = await secretBindings(t, 'metabase-secret');
+      check(
+        'metabase: a key stored before bindings is refused with a message to set it again, and deleting a connection drops its binding',
+        unbound(legacyUse, /before Quiver recorded/) && legacySent === 0 && !left.includes(bound.id) && !left.includes(legacy.id),
+        { legacyUse, legacySent, left },
+      );
+    }
 
     // Agents over MCP: reads and read-only SQL pass, writes and anything that changes state are refused.
     {

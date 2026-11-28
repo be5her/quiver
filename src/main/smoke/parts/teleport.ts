@@ -585,7 +585,7 @@ export default definePart({
     const redisTunnel = status1.tunnels.find((t) => t.target === 'smoke-redis');
     check(
       'teleport: status lists tunnels per cluster with their users',
-      status1.tunnels.length === 3 && Boolean(redisTunnel?.users.includes('pinned')) && Boolean(redisTunnel?.users.some((u) => u.endsWith(`/${teleportConn.id}`))) && status1.tunnels.some((t) => t.proxy === second),
+      status1.tunnels.filter((t) => t.kind === 'teleport').length === 3 && Boolean(redisTunnel?.users.includes('pinned')) && Boolean(redisTunnel?.users.some((u) => u.endsWith(`/${teleportConn.id}`))) && status1.tunnels.some((t) => t.proxy === second),
       status1.tunnels.map((t) => [t.proxy, t.target, t.users]),
     );
     const dbsWithTunnel = await run<TeleportDatabase[]>('teleport.db.list', {}, null);

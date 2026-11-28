@@ -1,4 +1,5 @@
 import {
+  LOGS_AUTH_KINDS,
   LogsConnectionDraftSchema,
   LogsConnectionSchema,
   LogsFilterSchema,
@@ -9,6 +10,7 @@ import {
   defineCommand,
   defineModule,
   logsHitsStep,
+  logsSecretTarget,
   newId,
   newLogsConnection,
   normalizeGrafanaUrl,
@@ -31,6 +33,7 @@ import {
 import { z } from 'zod';
 import { grafanaSessions as sessions } from '../grafana/sessions';
 import { GrafanaLogsBackend, VictoriaLogsBackend, type LogsBackend, type LogsRange } from './backends';
+import { assertSecretBound, assertTargetUnchanged, bindSecret, forgetSecret, isSecretUnbound } from '../secret-binding';
 import { connectionsWithSecret, readLogsSecret, writeLogsSecret } from './secrets';
 
 export const LOGS_COLLECTION = 'logs-connections';
@@ -92,7 +95,10 @@ async function getConnection(w: WorkspaceApi, id: string): Promise<LogsConnectio
 /** Fields of a direct connection whose change makes its last check stale. */
 const DIRECT_FIELDS = ['kind', 'url', 'tenant', 'auth', 'authUsername'] as const;
 
-async function saveConnection(ctx: CommandContext, draft: LogsConnectionDraft, secret: string | undefined): Promise<LogsConnectionSummary> {
+/** The address and auth kind the user saw while typing a secret, passed along with it (`secretFor`). */
+type SecretFor = { url: string; auth: LogsConnection['auth'] };
+
+async function saveConnection(ctx: CommandContext, draft: LogsConnectionDraft, secret: string | undefined, secretFor?: SecretFor): Promise<LogsConnectionSummary> {
   const w = ws(ctx);
   const existing = draft.id ? await w.store.get<LogsConnection>(LOGS_COLLECTION, draft.id) : undefined;
   if (draft.grafanaUrl !== undefined && draft.grafanaUrl.trim() && !normalizeGrafanaUrl(draft.grafanaUrl)) {
@@ -115,10 +121,15 @@ async function saveConnection(ctx: CommandContext, draft: LogsConnectionDraft, s
   merged.grafanaUrl = normalizeGrafanaUrl(merged.grafanaUrl);
   merged.url = normalizeVictoriaLogsUrl(merged.url);
   if (!merged.name.trim()) merged.name = merged.kind === 'victorialogs' ? 'VictoriaLogs' : merged.datasourceName || 'Logs';
+  // A secret is bound to where the connection points as saved: that must be where the user was looking when typing it.
+  if (secret && secretFor) assertTargetUnchanged(logsSecretTarget(secretFor), logsSecretTarget(merged), merged.url);
   await w.store.put(LOGS_COLLECTION, merged);
   if (secret !== undefined) {
     // Per machine and encrypted; writeLocal does not announce itself, so the views are told here.
     await writeLogsSecret(w, ctx.host, merged.id, secret || null);
+    // The secret the user typed goes to the address as saved; an agent's binds nothing.
+    if (secret) await bindSecret(ctx, 'logs-secret', merged.id, () => logsSecretTarget(merged));
+    else await forgetSecret(ctx, 'logs-secret', merged.id);
     ctx.host.emit('logs.changed', { reason: 'session', workspaceId: w.id });
   }
   if (secret !== undefined || DIRECT_FIELDS.some((k) => draft[k] !== undefined)) noteDirect(ctx, merged, null);
@@ -147,9 +158,32 @@ function queryable(conn: LogsConnection): LogsConnection {
   return conn;
 }
 
+/**
+ * The password or token a direct connection sends: none without auth, and a stored one only while the connection
+ * points where the user saved it for (`logsSecretTarget`), otherwise AUTH_REQUIRED with reason `secret-unbound`.
+ */
+async function directSecret(ctx: CommandContext, conn: LogsConnection): Promise<string> {
+  if (conn.auth === 'none') return '';
+  const { value, handed } = await readLogsSecret(ws(ctx), ctx.host, conn.id);
+  if (value && !handed) await assertSecretBound(ctx.host, ws(ctx), 'logs-secret', conn.id, logsSecretTarget(conn), conn.name, 'password or token');
+  return value;
+}
+
 async function backendFor(ctx: CommandContext, conn: LogsConnection): Promise<LogsBackend> {
-  if (conn.kind === 'victorialogs') return new VictoriaLogsBackend(conn, await readLogsSecret(ws(ctx), ctx.host, conn.id));
+  if (conn.kind === 'victorialogs') return new VictoriaLogsBackend(conn, await directSecret(ctx, conn));
   return new GrafanaLogsBackend(ctx.host, conn);
+}
+
+/** A check of the connection that answers a refusal instead of throwing, a stored secret that is not sent included. */
+async function checkConnection(ctx: CommandContext, conn: LogsConnection, options?: { version?: boolean }): Promise<LogsConnectionTest> {
+  let backend: LogsBackend;
+  try {
+    backend = await backendFor(ctx, conn);
+  } catch (err) {
+    if (err instanceof QuiverError && err.code === 'AUTH_REQUIRED') return { ok: false, code: err.code, error: err.message, tookMs: 0 };
+    throw err;
+  }
+  return backend.check(options);
 }
 
 /** Sign-in belongs to Grafana connections; a direct one is refused with a message saying so. */
@@ -220,10 +254,14 @@ const connectionSave = defineCommand({
       .refine((v) => !/[\u0000-\u001f\u007f]/.test(v), 'The password or token cannot hold line breaks or control characters')
       .optional()
       .describe('Password (basic) or token (bearer) of a direct connection; stored on this machine only. "" removes it.'),
+    secretFor: z
+      .object({ url: z.string(), auth: z.enum(LOGS_AUTH_KINDS) })
+      .optional()
+      .describe('The address and auth kind the user saw while typing `secret`; the save is refused with CONFLICT when the connection now points elsewhere'),
   }),
   // Pointing a connection with a stored password or token at another address would send that secret there: an agent needs mutations for that.
   mutating: async ({ connection, secret }, ctx) => movesStoredSecret(ws(ctx), connection, secret),
-  handler: async ({ connection, secret }, ctx) => saveConnection(ctx, connection, secret),
+  handler: async ({ connection, secret, secretFor }, ctx) => saveConnection(ctx, connection, secret, secretFor),
 });
 
 const connectionDelete = defineCommand({
@@ -237,6 +275,7 @@ const connectionDelete = defineCommand({
     const w = ws(ctx);
     const deleted = await w.store.remove(LOGS_COLLECTION, id);
     await writeLogsSecret(w, ctx.host, id, null);
+    await forgetSecret(ctx, 'logs-secret', id);
     directChecks.delete(directKey(w, id));
     return { deleted };
   },
@@ -251,7 +290,7 @@ const connectionTest = defineCommand({
   input: ConnectionIdInput,
   handler: async ({ id }, ctx): Promise<LogsConnectionTest> => {
     const conn = await getConnection(ws(ctx), id);
-    const result = await (await backendFor(ctx, conn)).check({ version: true });
+    const result = await checkConnection(ctx, conn, { version: true });
     if (conn.kind === 'victorialogs') noteDirect(ctx, conn, result);
     return result;
   },
@@ -270,7 +309,7 @@ const session = defineCommand({
     const conn = await getConnection(ws(ctx), id);
     if (conn.kind !== 'victorialogs') return sessions.check(ctx.host, conn.grafanaUrl);
     if (!conn.url) return noteDirect(ctx, conn, null);
-    return noteDirect(ctx, conn, await (await backendFor(ctx, conn)).check());
+    return noteDirect(ctx, conn, await checkConnection(ctx, conn));
   },
 });
 
@@ -335,8 +374,10 @@ const query = defineCommand({
       return { entries, query: expr, from: new Date(r.fromMs).toISOString(), to: new Date(r.toMs).toISOString(), limited: entries.length >= input.limit, tookMs: Date.now() - started };
     } catch (err) {
       const code = err instanceof QuiverError ? err.code : null;
-      if (direct && (code === 'LOGS_AUTH_FAILED' || code === 'LOGS_UNREACHABLE')) noteDirect(ctx, conn, { ok: false, error: (err as Error).message });
-      if (code !== 'SIGN_IN_REQUIRED') await record(ctx, { ...entry, error: (err as Error).message });
+      // A stored secret that was not sent (bound to another address) refuses before any request, like a sign-in that is missing.
+      const unbound = isSecretUnbound(err);
+      if (direct && (code === 'LOGS_AUTH_FAILED' || code === 'LOGS_UNREACHABLE' || unbound)) noteDirect(ctx, conn, { ok: false, error: (err as Error).message });
+      if (code !== 'SIGN_IN_REQUIRED' && !unbound) await record(ctx, { ...entry, error: (err as Error).message });
       throw err;
     }
   },

@@ -73,6 +73,12 @@ function connectionOf(d: ConnectionDraft): Record<string, unknown> {
   };
 }
 
+/** Where the draft points, for telling whether a typed secret was typed for these settings: everything but the name and client id. */
+function targetOf(d: ConnectionDraft): string {
+  const { name: _name, clientId: _clientId, ...rest } = d;
+  return JSON.stringify(rest);
+}
+
 /** Why the typed port cannot be saved, or null when it is empty (the default) or a valid port. */
 function portProblem(d: ConnectionDraft): string | null {
   const typed = d.port.trim();
@@ -255,6 +261,9 @@ type View = 'settings' | 'groups';
                         <label class="flex items-center gap-1 text-[11px] text-muted"><input type="checkbox" qCheckbox [checked]="secret().clear" (change)="clearSecret($event)" data-testid="queues-secret-clear" /> Remove on save</label>
                       }
                     </div>
+                    @if (secretNote(); as note) {
+                      <p class="text-[11px] text-warning" data-testid="queues-secret-note">{{ note }}</p>
+                    }
                   </div>
                 }
               }
@@ -316,6 +325,13 @@ export class QueuesConnectionTab implements TabComponent {
   protected readonly connectionForm = form(this.draft);
   /** The secret typed here: sent with the next save, then cleared; the stored one is never read back. */
   protected readonly secret = signal({ value: '', clear: false });
+  /**
+   * Why a typed secret was cleared or a stored one is gone: the settings were replaced from elsewhere (a pull, an
+   * agent) while it was typed, or a save removed stored secrets bound to another address. Cleared on the next keystroke.
+   */
+  protected readonly secretNote = signal<string | null>(null);
+  /** The draft on screen last time, to tell a replacement by a reload from an edit here. */
+  private shown: { draft: ConnectionDraft; target: string } | null = null;
   /** Whether stored secrets these settings do not use go with the next save. */
   protected readonly removeUnused = signal(false);
   protected readonly view = signal<View>('settings');
@@ -368,6 +384,19 @@ export class QueuesConnectionTab implements TabComponent {
     injectQueuesChanged((p) => {
       if (p.reason === 'connections' && p.connectionId === this.connectionId()) this.summary.reload();
     });
+    // A reload that replaces the settings (a pull, an agent's save) with another address while a secret is typed here:
+    // the secret was typed for the address shown before, so it is not sent to the new one.
+    effect(() => {
+      const draft = this.draft();
+      const replaced = draft === untracked(this.saved) && this.shown !== null && this.shown.draft !== draft && this.shown.target !== targetOf(draft);
+      this.shown = { draft, target: targetOf(draft) };
+      if (replaced && untracked(this.secret).value) {
+        untracked(() => {
+          this.secret.set({ value: '', clear: false });
+          this.secretNote.set('The connection was changed elsewhere while you typed, so the secret you typed was cleared. Check the settings and enter it again.');
+        });
+      }
+    });
     // A test result is about the settings it was run with.
     effect(() => {
       this.settingsKey();
@@ -399,7 +428,32 @@ export class QueuesConnectionTab implements TabComponent {
 
   protected typeSecret(event: Event): void {
     const value = (event.target as HTMLInputElement).value;
+    if (!this.secret().value) this.secretTypedFor = this.savedTarget();
+    if (!value) this.secretTypedFor = null;
     this.secret.update((s) => ({ ...s, value }));
+    this.secretNote.set(null);
+  }
+
+  /** The stored connection's address when the secret in the field was started: what it was typed for. */
+  private secretTypedFor: string | null = null;
+
+  /** The address the stored connection points at; empty while there is none (a new connection). */
+  private savedTarget(): string {
+    const saved = this.saved();
+    return saved ? targetOf(saved) : '';
+  }
+
+  /**
+   * Whether the stored connection was pointed elsewhere (a pull, an agent's save) since the secret in the field was
+   * started; if so the secret is cleared and nothing is sent. Asked when Save or Test is pressed, so it does not
+   * depend on when the view caught up with the reload.
+   */
+  private secretOutdated(): boolean {
+    if (!this.secret().value || this.secretTypedFor === null || this.secretTypedFor === this.savedTarget()) return false;
+    this.secretTypedFor = null;
+    this.secret.set({ value: '', clear: false });
+    this.secretNote.set('The connection was changed elsewhere while you typed, so the secret you typed was cleared. Check the settings and enter it again.');
+    return true;
   }
 
   protected clearSecret(event: Event): void {
@@ -429,6 +483,7 @@ export class QueuesConnectionTab implements TabComponent {
 
   protected async save(): Promise<void> {
     if (this.saving() || !this.dirty()) return;
+    if (this.secretOutdated()) return;
     const problem = portProblem(this.draft());
     if (problem) {
       this.toasts.notify(problem, 'error');
@@ -438,8 +493,11 @@ export class QueuesConnectionTab implements TabComponent {
     this.testResult.set(null);
     try {
       const secrets = this.secretChanges();
-      const stored = await this.host.invoke<QueueConnectionSummary>('queues.connection.save', { connection: { id: this.connectionId(), ...connectionOf(this.draft()) }, ...(secrets ? { secrets } : {}) });
+      const stored = await this.host.invoke<QueueConnectionSummary & { droppedSecrets?: string[] }>('queues.connection.save', { connection: { id: this.connectionId(), ...connectionOf(this.draft()) }, ...(secrets ? { secrets } : {}) });
       this.secret.set({ value: '', clear: false });
+      // Stored secrets saved for another address are removed when a new one is bound: say which to enter again.
+      const dropped = stored.droppedSecrets ?? [];
+      this.secretNote.set(dropped.length ? `Removed ${dropped.join(', ')}: stored for another address. Enter ${dropped.length > 1 ? 'them' : 'it'} again if these settings use ${dropped.length > 1 ? 'them' : 'it'}.` : null);
       this.removeUnused.set(false);
       this.draft.set(draftOf(stored));
       this.summary.reload();
@@ -458,12 +516,14 @@ export class QueuesConnectionTab implements TabComponent {
       this.testResult.set({ ok: false, message: problem });
       return;
     }
+    if (this.secretOutdated()) return;
     this.testing.set(true);
     this.testResult.set(null);
     try {
       const typed = this.typedSecretChange();
       const secrets = Object.keys(typed).length ? typed : undefined;
-      const changed = JSON.stringify(this.draft()) !== JSON.stringify(this.saved());
+      // A typed secret always goes with the settings on screen, never with whatever is stored by now.
+      const changed = Boolean(secrets) || JSON.stringify(this.draft()) !== JSON.stringify(this.saved());
       const r = await this.host.invoke<{ ok: boolean; message: string }>('queues.connection.test', {
         id: this.connectionId(),
         ...(changed ? { connection: connectionOf(this.draft()) } : {}),

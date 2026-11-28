@@ -51,8 +51,8 @@ export interface FakeSqs {
   secretAccessKey: string;
   /** Also accepted, as an AWS profile would hand it out. */
   profileKeyId: string;
-  /** What the driver did: operations by name, the visibility timeouts its receives asked for, the access key ids it signed with. */
-  seen: { ops: string[]; visibility: (number | undefined)[]; keys: string[] };
+  /** What the driver did: operations by name, the visibility timeouts its receives asked for, the access key ids it signed with, the Host each request named. */
+  seen: { ops: string[]; visibility: (number | undefined)[]; keys: string[]; hosts: string[] };
   /** Make a queue directly, with attributes (a redrive policy, say) the driver does not set; `uneven` makes its receives short and overlapping. */
   addQueue(name: string, attributes?: Record<string, string>, options?: { uneven?: boolean }): string;
   setAttributes(name: string, attributes: Record<string, string>): void;
@@ -75,7 +75,7 @@ const md5 = (s: string) => createHash('md5').update(s, 'utf8').digest('hex');
 
 export async function startFakeSqs(): Promise<FakeSqs> {
   const queues = new Map<string, FakeQueue>();
-  const seen: FakeSqs['seen'] = { ops: [], visibility: [], keys: [] };
+  const seen: FakeSqs['seen'] = { ops: [], visibility: [], keys: [], hosts: [] };
   const keys = { accessKeyId: 'AKIDSMOKESQS', secretAccessKey: 'sqs-smoke-secret', profileKeyId: 'AKIDSMOKEPROFILE' };
   let base = '';
   let sequence = 0;
@@ -313,6 +313,7 @@ export async function startFakeSqs(): Promise<FakeSqs> {
       try {
         const key = /Credential=([^/]+)\//.exec(String(req.headers.authorization ?? ''))?.[1] ?? '';
         seen.keys.push(key);
+        seen.hosts.push(String(req.headers.host ?? ''));
         if (key !== keys.accessKeyId && key !== keys.profileKeyId) throw new SqsError('InvalidClientTokenId', 'The security token included in the request is invalid.', 'InvalidClientTokenId');
         const handler = ops[op];
         if (!handler) throw new SqsError('UnsupportedOperation', `The fake does not do ${op || 'that'}`, 'AWS.SimpleQueueService.UnsupportedOperation');

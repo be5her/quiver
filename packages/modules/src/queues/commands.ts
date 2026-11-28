@@ -10,12 +10,12 @@ import {
   QueueProduceInputSchema,
   QueueWaitInputSchema,
   QuiverError,
-  SQS_SECRET_BINDING,
   compact,
   defineCommand,
   newId,
   nowIso,
-  sqsSecretBinding,
+  queueSecretTarget,
+  queueSecretsUsed,
   type CommandContext,
   type CommandDefinition,
   type HostApi,
@@ -25,6 +25,8 @@ import {
   type WorkspaceApi,
 } from '@quiver/core';
 import { z } from 'zod';
+import { byUser } from '../auto-run';
+import { assertSecretBound, bindSecret, forgetSecret } from '../secret-binding';
 import { QueueConsumers, waitForMessage } from './consumers';
 import { DRIVERS } from './drivers';
 import { kafkaCloseAll } from './drivers/kafka';
@@ -38,8 +40,6 @@ export const QUEUES_COLLECTION = 'queues';
 export const QUEUES_HISTORY_LOG = 'queues-history';
 /** Per machine: `{ [connectionId]: { [secretName]: cipher } }`, encrypted with `host.secrets`. */
 const SECRETS_DOC = 'queues-secrets';
-/** Per machine: `{ [connectionId]: binding }`, what an SQS access key was stored for (`sqsSecretBinding`). */
-const BINDINGS_DOC = 'queues-secret-bindings';
 /** Bytes of a produced body kept in the history. */
 const HISTORY_BODY_LIMIT = 64 * 1024;
 
@@ -47,6 +47,8 @@ export const consumers = new QueueConsumers();
 
 /** A connection as the commands hand it out: the committed settings plus the names (never values) of the secrets stored for it. */
 export type QueueConnectionSummary = QueueConnection & { secrets: string[] };
+/** What a save answers: the summary, and the stored secrets it removed because they were bound elsewhere (`dropped`). */
+export type QueueConnectionSaved = QueueConnectionSummary & { droppedSecrets?: string[] };
 
 export interface QueueHistoryEntry {
   id: string;
@@ -98,29 +100,18 @@ async function secretNames(w: WorkspaceApi): Promise<SecretsDoc> {
   return w.store.readLocal<SecretsDoc>(SECRETS_DOC, {});
 }
 
-/** Record (a string) or forget (null) the endpoint and region an SQS connection's access key was stored for. */
-async function writeBinding(w: WorkspaceApi, connectionId: string, binding: string | null): Promise<void> {
-  const doc = await w.store.readLocal<Record<string, string>>(BINDINGS_DOC, {});
-  if (doc[connectionId] === (binding ?? undefined)) return;
-  if (binding) doc[connectionId] = binding;
-  else delete doc[connectionId];
-  await w.store.writeLocal(BINDINGS_DOC, doc);
-}
-
 /**
- * The secrets an SQS driver call gets, with what its access key was stored for: the driver refuses to sign for another
- * endpoint or region, so a pulled commit that points the connection elsewhere does not take the key along. A key
- * stored before bindings existed is bound to where the connection points the first time it is used.
+ * The stored secrets a driver call may send to `target` (the saved connection, or a draft on top of it): only those its
+ * settings use (`queueSecretsUsed`; leftovers of other settings are neither sent nor checked), and only while it points
+ * where the user stored them for (`queueSecretTarget`, bound per connection id), otherwise AUTH_REQUIRED with reason
+ * `secret-unbound` and nothing is sent. The in-memory broker takes no secret.
  */
-async function withBinding(w: WorkspaceApi, c: QueueConnection, secrets: QueueSecrets): Promise<QueueSecrets> {
-  if (c.kind !== 'sqs' || !secrets.secretAccessKey) return secrets;
-  const doc = await w.store.readLocal<Record<string, string>>(BINDINGS_DOC, {});
-  let binding = doc[c.id];
-  if (!binding) {
-    binding = sqsSecretBinding(c);
-    await writeBinding(w, c.id, binding);
-  }
-  return { ...secrets, [SQS_SECRET_BINDING]: binding };
+async function boundSecrets(ctx: CommandContext, connectionId: string, name: string, target: QueueConnection, secrets: QueueSecrets): Promise<QueueSecrets> {
+  const used: QueueSecrets = {};
+  for (const n of queueSecretsUsed(target)) if (secrets[n]) used[n] = secrets[n];
+  if (!Object.keys(used).length) return used;
+  await assertSecretBound(ctx.host, ws(ctx), 'queue-secret', connectionId, queueSecretTarget(target), name, 'secret');
+  return used;
 }
 
 // ---------- connections ----------
@@ -159,7 +150,7 @@ function driverId(w: WorkspaceApi, connectionId: string): string {
 /** The connection, its driver and its secrets, ready for a driver call; `target` is the connection as the driver gets it (scoped id). */
 async function open(ctx: CommandContext, connectionId: string): Promise<{ connection: QueueConnection; target: QueueConnection; driver: QueueDriver; secrets: QueueSecrets }> {
   const connection = await getConnection(ws(ctx), connectionId);
-  const secrets = await withBinding(ws(ctx), connection, await readSecrets(ws(ctx), ctx.host, connectionId));
+  const secrets = await boundSecrets(ctx, connectionId, connection.name, connection, await readSecrets(ws(ctx), ctx.host, connectionId));
   return { connection, target: { ...connection, id: driverId(ws(ctx), connectionId) }, driver: driverFor(connection), secrets };
 }
 
@@ -268,28 +259,37 @@ const connectionSave = defineCommand({
   scope: 'workspace',
   mutating: true,
   input: z.object({ connection: QueueConnectionDraftSchema, secrets: SecretsInput.optional() }),
-  handler: async ({ connection, secrets }, ctx) => {
+  handler: async ({ connection, secrets }, ctx): Promise<QueueConnectionSaved> => {
     const w = ws(ctx);
     const id = connection.id ?? newId();
     const existing = connection.id ? await w.store.get<QueueConnection>(QUEUES_COLLECTION, connection.id) : undefined;
     const merged = merge(existing, connection, id);
     const newSecrets = Boolean(secrets && Object.keys(secrets).length);
+    const binds = byUser(ctx) && Object.values(secrets ?? {}).some(Boolean);
+    let dropped: string[] = [];
     if (newSecrets) {
       if (!ctx.host.secrets.available) throw new QuiverError('NOT_SUPPORTED', 'Secret storage is not available on this machine');
-      await writeSecrets(w, ctx.host, id, secrets ?? {});
+      const changes: Record<string, string | null> = { ...(secrets ?? {}) };
+      // One binding covers every secret of the connection: binding the typed ones to a target the stored ones were not
+      // saved for (a pull moved it, or they predate bindings) would let those go there too. They are removed instead.
+      const target = queueSecretTarget(merged);
+      if (binds && target !== null && !(await ctx.host.autoRun?.isApproved(w, 'queue-secret', id, target))) {
+        dropped = Object.keys((await secretNames(w))[id] ?? {}).filter((n) => !secrets?.[n]);
+        for (const n of dropped) changes[n] = null;
+      }
+      await writeSecrets(w, ctx.host, id, changes);
     }
     await w.store.put(QUEUES_COLLECTION, merged);
-    // An access key typed here, or an endpoint or region changed here, is bound to where the connection now points.
-    // A save that leaves them as they are (a rename, say) keeps the binding: an endpoint changed by a pulled commit stays refused.
-    if (merged.kind === 'sqs' && (secrets?.['secretAccessKey'] || !existing || existing.endpoint !== merged.endpoint || existing.region !== merged.region)) {
-      await writeBinding(w, id, sqsSecretBinding(merged));
-    }
+    // A secret the user typed here is bound to where the connection points as saved; an agent's binds nothing. A save
+    // without one (a rename, a new host) leaves the binding as it is, so a moved connection needs its secret typed again.
+    if (binds) await bindSecret(ctx, 'queue-secret', id, () => queueSecretTarget(merged));
+    else if (newSecrets && !Object.keys((await secretNames(w))[id] ?? {}).length) await forgetSecret(ctx, 'queue-secret', id);
     // A running tail keeps the client it started with, so after a change of host, keys or settings it would go on
     // reading from where the connection used to point; it is stopped instead (its buffer stays readable). A rename is not a change.
     if (existing && (newSecrets || settingsKey(existing) !== settingsKey(merged))) await stopConsumers(w.id, id);
     // The store announces the file; the secrets live outside it.
     if (secrets) changed(ctx, 'connections', id);
-    return getConnection(w, id);
+    return { ...(await getConnection(w, id)), ...(dropped.length ? { droppedSecrets: dropped.sort() } : {}) };
   },
 });
 
@@ -307,7 +307,7 @@ const connectionDelete = defineCommand({
     const kind = QueueKindSchema.safeParse(item?.kind);
     await DRIVERS[kind.success ? kind.data : 'memory'].close?.(driverId(w, id));
     await writeSecrets(w, ctx.host, id, Object.fromEntries(Object.keys((await secretNames(w))[id] ?? {}).map((n) => [n, null])));
-    await writeBinding(w, id, null);
+    await forgetSecret(ctx, 'queue-secret', id);
     const deleted = await w.store.remove(QUEUES_COLLECTION, id);
     changed(ctx, 'connections', id);
     return { deleted };
@@ -330,14 +330,12 @@ const connectionTest = defineCommand({
     if (!base && !connection) throw new QuiverError('INVALID_INPUT', 'Give id or connection');
     // An unsaved connection gets an id of its own so it never shares a pooled client.
     const target = merge(base, connection ?? {}, base?.id ?? `test-${newId()}`);
-    // A saved connection tested as it is goes by its binding like any other call; a draft on top is mutating already.
-    const stored = base ? (connection ? await readSecrets(w, ctx.host, base.id) : await withBinding(w, base, await readSecrets(w, ctx.host, base.id))) : {};
-    const merged: QueueSecrets = { ...stored };
-    for (const [name, value] of Object.entries(secrets ?? {})) {
-      if (value) merged[name] = value;
-      else delete merged[name];
-    }
+    const stored = base ? await readSecrets(w, ctx.host, base.id) : {};
+    // The secrets given for this test replace or remove stored ones; the stored ones left go by their binding to where the target points.
+    for (const name of Object.keys(secrets ?? {})) delete stored[name];
     try {
+      const merged: QueueSecrets = base ? await boundSecrets(ctx, base.id, base.name, target, stored) : {};
+      for (const [name, value] of Object.entries(secrets ?? {})) if (value) merged[name] = value;
       return await driverFor(target).test(target, merged);
     } catch (err) {
       return { ok: false, message: (err as Error).message || String(err) };

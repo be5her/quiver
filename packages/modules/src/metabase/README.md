@@ -12,7 +12,7 @@ A connection is one JSON file under `.quiver/metabase-connections/`: a name, the
 
 **Test** asks Metabase who the connection is (`/api/user/current`) and which version it runs, and shows "Signed in as … · Metabase v…". When a request cannot authenticate it fails with a code the views act on:
 - `SIGN_IN_REQUIRED`: a browser connection with no session on this machine. The views offer "Sign in to Metabase".
-- `AUTH_REQUIRED`: an API key connection with no key on this machine.
+- `AUTH_REQUIRED`: an API key connection with no key on this machine, or one whose stored key was set for another address (`details.reason: "secret-unbound"`, see Storage).
 - `AUTH_FAILED`: Metabase refused the key (401 or 403), because it was revoked or mistyped.
 
 For the last two the views offer to open the connection, where the key is set. Other failures show Metabase's own message.
@@ -28,6 +28,8 @@ For the last two the views offer to open the connection, where the key is set. O
 ## Storage
 
 Connections are committed under `.quiver/metabase-connections/` and hold no secret. API keys are encrypted per machine in `.quiver/local` (`metabase-secrets`) and never committed. The native query history is per machine, under `.quiver/local` (`metabase-history`). Browser sign-ins are Electron session partitions in the app data folder, one per Metabase origin. Views refresh on `metabase.changed` when a session, a key or the history changes.
+
+A stored API key is bound on this machine to the origin it was set for: when you set the key in the connection tab (or `metabase.apikey.set` from Quiver or the command line), Quiver records the origin of the connection's address (in `auto-run-approvals.json` in the app data folder, as kind `metabase-secret`, only a SHA-256). Before every request that would carry the key, by anyone, the connection's current origin is compared with it; when it differs the key is not sent and nothing is requested: the call fails with `AUTH_REQUIRED` and `details.reason: "secret-unbound"`, saying the stored API key was saved for a different address and to open the connection and enter it again, and the session check shows the connection signed out with that message, so the views offer to open the connection where the key is set. A pull or an agent's edit that gives the committed connection another address therefore never takes the key along. Saving the new address keeps the old binding; setting the key again binds it to the address the connection has now. The connection tab sends the address it showed with the key (`forUrl`): when the connection was pointed elsewhere meanwhile (a pull, an agent), the key is refused with `CONFLICT` ("This connection's address changed while you were entering the secret (now …)") and neither stored nor sent; from the command line `forUrl` may be left out. Clearing the key or deleting the connection drops the binding, and an agent's `metabase_apikey_set` (mutations allowed) never makes or moves one. Keys stored before Quiver bound them are not bound automatically: each such connection shows the error once ("saved before Quiver recorded the address") until the key is set again. Browser sign-ins are not concerned: their session lives in the partition of the origin itself.
 
 ## Agents
 
@@ -47,7 +49,7 @@ Decided per call:
 
 Gated:
 - `metabase_signout`, which ends a session every connection to that Metabase shares
-- `metabase_apikey_set` and `metabase_apikey_clear`
+- `metabase_apikey_set` and `metabase_apikey_clear`; a key an agent sets is never bound to an address, so it is not sent until you set it in Quiver
 - `metabase_connection_delete`, which also clears the key
 - `metabase_history_clear`
 
@@ -69,6 +71,7 @@ The host-level checks cover:
 - a CSV export as text and an Excel export to a file, and a table export through a filter as CSV text
 - the history and clearing it
 - an API key connection: `AUTH_REQUIRED` before a key, setting it, the test with the key, a summary that says a key is stored but never holds it, and clearing it
+- the key's binding: a UI `apikey.set` binds it and calls work; a change of address in the committed file on disk (as a pull makes it) refuses the next call, an agent's test and the session check with `secret-unbound`, and the fake sees no key; a UI save of the new address, an agent's `apikey.set` (mutations allowed) and a UI `apikey.set` whose `forUrl` is the old address (`CONFLICT`) still refuse; setting it again works; a key written straight into the local secrets file is refused with the "before Quiver recorded" message; deleting drops the binding
 - what agents may call: no sign-in tool, `metabase_table_rows` allowed, an `INSERT` refused and a `SELECT` allowed, and the gated commands refused, and moving a connection with a stored key to another address refused while a rename is allowed
 - sign-out on Metabase and locally
 

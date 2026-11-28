@@ -3,7 +3,7 @@ import path from 'node:path';
 import { parseConnectionUrl } from '@quiver/core';
 import type { DbConnectionSummary, DbExportResult, DbSchemaMatch, DbTableApplyResult, DbTableColumns, DbConnectionTest, DbHistoryEntry, DbQueryResult, DbTable, DbTableDetail, RedisInfo, DbTableRows, RedisKeyDetail, RedisScanResult, SavedQuery } from '@quiver/core';
 import { startFakePostgres } from '../fake-postgres';
-import { definePart, scratchProject, until } from '../part';
+import { definePart, outcomeOf, pullChange, scratchProject, secretBindings, until, type Outcome } from '../part';
 
 export default definePart({
   name: 'db',
@@ -246,6 +246,17 @@ export default definePart({
       agentSources.ok ? sources : said(agentSources),
     );
 
+    // A password left stored from before the connection went through Grafana (unbound: written straight into the local
+    // file) is not one the Grafana driver takes, so it neither locks the connection nor is checked against a binding.
+    {
+      const secretsFile = path.join(folder, '.quiver', 'local', 'db-secrets.json');
+      const before = await fs.readFile(secretsFile, 'utf8').catch(() => '{}');
+      await fs.writeFile(secretsFile, JSON.stringify({ ...(JSON.parse(before) as Record<string, string>), [grafanaRedis.id]: host.api.secrets.encrypt('leftover') }, null, 2));
+      await run('db.connection.disconnect', { id: grafanaRedis.id }, ws.id);
+      const leftover = await outcome('db.connection.test', { id: grafanaRedis.id });
+      await fs.writeFile(secretsFile, before);
+      check('db: a leftover stored password does not lock a Redis connection through Grafana, which takes none', leftover.ok, said(leftover));
+    }
     const grafanaTest = await run<DbConnectionTest>('db.connection.test', { id: grafanaRedis.id }, ws.id);
     check('db: through Grafana the test runs PING and INFO through the data source', grafanaTest.serverVersion === 'Redis 7.2.0-fake via Grafana (Redis-Smoke)', grafanaTest.serverVersion);
     const awkward = 'line one\nline "two" it\'s $HOME';
@@ -522,6 +533,58 @@ export default definePart({
       names.includes('db_connection_databases') && agentById.ok && !agentElsewhere.ok && agentElsewhere.code === 'MUTATION_BLOCKED',
       { agentById: said(agentById), agentElsewhere: said(agentElsewhere) },
     );
+
+    // A stored password is bound on this machine to the address the user saved it for: a pull that points the committed
+    // connection at another server (here another fake PostgreSQL) does not take it along, for anyone, until it is typed again.
+    {
+      const other = await startFakePostgres({ password: 'pg-secret', databases: ['app'] });
+      try {
+        const unbound = (o: Outcome, why: RegExp) => !o.ok && o.code === 'AUTH_REQUIRED' && o.reason === 'secret-unbound' && why.test(o.message ?? '');
+        const bound = await run<DbConnectionSummary>('db.connection.save', { connection: { ...pgDraft('app'), name: 'bound postgres' }, password: 'pg-secret' }, ws.id);
+        const boundOnSave = (await secretBindings(t, 'db-secret')).includes(bound.id);
+        const before = await outcomeOf(t, 'db.connection.test', { id: bound.id });
+        const pulled = await pullChange(t, 'db-connections', bound.id, { port: other.port }, async () => (await run<DbConnectionSummary>('db.connection.get', { id: bound.id }, ws.id)).port === other.port);
+        const afterPull = await outcomeOf(t, 'db.schema.tables', { connectionId: bound.id });
+        const agentAfterPull = await outcomeOf(t, 'db.connection.test', { id: bound.id }, 'mcp');
+        const formAfterPull = await outcomeOf(t, 'db.connection.databases', { connection: { ...pgDraft('app'), port: other.port, id: bound.id, name: 'bound postgres' } });
+        const dialledAfterPull = other.seen.connects.length;
+        // The user saves the new address but leaves the password field as it is: the binding stays where it was.
+        await run('db.connection.save', { connection: { ...pgDraft('app'), id: bound.id, name: 'bound postgres', port: other.port } }, ws.id);
+        const keptStored = await outcomeOf(t, 'db.connection.test', { id: bound.id });
+        // An agent with mutations allowed saves a password: it is stored, but it binds nothing.
+        const agentSave = await outcomeOf(t, 'db.connection.save', { connection: { ...pgDraft('app'), id: bound.id, name: 'bound postgres', port: other.port }, password: 'pg-secret' }, 'mcp', true);
+        const afterAgentSave = await outcomeOf(t, 'db.connection.test', { id: bound.id });
+        const dialledBeforeReentry = other.seen.connects.length;
+        await run('db.connection.save', { connection: { ...pgDraft('app'), id: bound.id, name: 'bound postgres', port: other.port }, password: 'pg-secret' }, ws.id);
+        const reentered = await outcomeOf(t, 'db.connection.test', { id: bound.id });
+        check(
+          'db: a stored password goes only to the address it was saved for: after a pulled change of address the next use, by the UI or an agent, is refused (secret-unbound) and nothing is dialled; saving the new address without the password or an agent saving one does not bind it; typing it again does',
+          boundOnSave && before.ok && pulled &&
+            unbound(afterPull, /saved for a different address/) && unbound(agentAfterPull, /enter the password again/) && unbound(formAfterPull, /different address/) && dialledAfterPull === 0 &&
+            unbound(keptStored, /different address/) && agentSave.ok && unbound(afterAgentSave, /different address/) && dialledBeforeReentry === 0 &&
+            reentered.ok && other.seen.passwords.at(-1) === 'pg-secret',
+          { boundOnSave, before, pulled, afterPull, agentAfterPull, formAfterPull, dialledAfterPull, keptStored, agentSave, afterAgentSave, dialledBeforeReentry, reentered },
+        );
+        // A password stored before Quiver bound them (written straight into the local file, as an older version did) is refused once, with a message saying so.
+        const legacy = await run<DbConnectionSummary>('db.connection.save', { connection: { ...pgDraft('app'), name: 'legacy postgres' } }, ws.id);
+        const secretsFile = path.join(folder, '.quiver', 'local', 'db-secrets.json');
+        const doc = JSON.parse(await fs.readFile(secretsFile, 'utf8')) as Record<string, string>;
+        await fs.writeFile(secretsFile, JSON.stringify({ ...doc, [legacy.id]: doc[bound.id] }, null, 2));
+        const seenBefore = fakePg.seen.connects.length;
+        const legacyUse = await outcomeOf(t, 'db.connection.test', { id: legacy.id });
+        const legacyDialled = fakePg.seen.connects.length - seenBefore;
+        await run('db.connection.delete', { id: bound.id }, ws.id);
+        await run('db.connection.delete', { id: legacy.id }, ws.id);
+        const left = await secretBindings(t, 'db-secret');
+        check(
+          'db: a password stored before bindings is refused with a message to enter it again, and deleting a connection drops its binding',
+          unbound(legacyUse, /before Quiver recorded/) && legacyDialled === 0 && !left.includes(bound.id) && !left.includes(legacy.id),
+          { legacyUse, legacyDialled, left },
+        );
+      } finally {
+        await other.close();
+      }
+    }
 
     check('mcp lists db tools', names.includes('db_query_run') && names.includes('db_redis_keys') && names.includes('db_table_rows'));
     const mcpRead = await rpc('tools/call', { name: 'db_query_run', arguments: { connectionId: sqlite.id, query: 'SELECT name FROM users ORDER BY id' } });

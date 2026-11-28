@@ -6,6 +6,7 @@ import {
   dbConnectionOrderOf,
   QuiverError,
   clusterLabel,
+  dbSecretTarget,
   dotenvToMap,
   findCluster,
   findUnresolved,
@@ -23,6 +24,7 @@ import {
   withStableDynamics,
 } from '@quiver/core';
 import { resolveVariableMap } from '../api/env';
+import { assertSecretBound } from '../secret-binding';
 import { getTeleport } from '../teleport/runtime';
 import type { TunnelSpec } from '../teleport/tunnels';
 import { createDriver, type Driver } from './drivers';
@@ -57,6 +59,21 @@ export async function writePassword(ws: WorkspaceApi, host: HostApi, connectionI
   if (password) secrets[connectionId] = host.secrets.encrypt(password);
   else delete secrets[connectionId];
   await ws.store.writeLocal(SECRETS_DOC, secrets);
+}
+
+/**
+ * The stored password of a connection, for dialling `resolved` (its `{{variables}}` filled in): only while it points
+ * where the user saved the password for (`dbSecretTarget`), otherwise AUTH_REQUIRED with reason `secret-unbound` and
+ * nothing is dialled. '' when none is stored, and without looking at it where the dial takes none: SQLite, and Redis
+ * through Grafana (the Grafana driver gets no password). A Teleport or command tunnel does pass it on, so it is checked.
+ */
+export async function storedPasswordFor(ws: WorkspaceApi, host: HostApi, connectionId: string, resolved: DbConnection): Promise<string> {
+  if (resolved.kind === 'sqlite' || resolved.access.type === 'grafana') return '';
+  const password = await readPassword(ws, host, connectionId);
+  if (!password) return '';
+  const name = (await ws.store.get<DbConnection>(COLLECTIONS.connections, connectionId))?.name ?? resolved.name;
+  await assertSecretBound(host, ws, 'db-secret', connectionId, dbSecretTarget(resolved), name, 'password');
+  return password;
 }
 
 async function hasPasswordSet(ws: WorkspaceApi): Promise<Set<string>> {
@@ -263,9 +280,10 @@ export class DriverPool {
     let pending = this.opening.get(key);
     if (!pending) {
       pending = (async () => {
-        const password = await readPassword(ws, host, connectionId);
         const accessUser = connection.access.type === 'direct' || connection.access.type === 'grafana' ? null : key;
         const resolved = await resolvedConnection(connection, ws, host);
+        // Before any tunnel starts: a stored password only goes where it was saved for.
+        const password = await storedPasswordFor(ws, host, connectionId, resolved);
         const effective = await resolveAccess(resolved, host, key, { ws, template: connection });
         const driver = createDriver(effective, password, ws.path, host);
         try {
@@ -338,16 +356,21 @@ export class DriverPool {
   }
 }
 
+/** The password a throwaway driver dials with: one given for this call, or the one stored for a saved connection (`storedFor`, its id). */
+export type DriverPassword = string | { storedFor: string };
+
 /**
  * Open a throwaway driver for an unsaved connection, e.g. the "Test" button in the editor. `userRan` says the user
- * runs this draft from the form themselves, so its tunnel command needs no earlier approval.
+ * runs this draft from the form themselves, so its tunnel command needs no earlier approval. A stored password is
+ * only used while the draft points where it was saved for (`storedPasswordFor`).
  */
-export async function withTemporaryDriver<T>(connection: DbConnection, password: string, ws: WorkspaceApi, host: HostApi, fn: (driver: Driver) => Promise<T>, userRan = false): Promise<T> {
+export async function withTemporaryDriver<T>(connection: DbConnection, password: DriverPassword, ws: WorkspaceApi, host: HostApi, fn: (driver: Driver) => Promise<T>, userRan = false): Promise<T> {
   const user = `temp/${newId()}`;
   const workspacePath = ws.path;
   const resolved = await resolvedConnection(connection, ws, host);
+  const secret = typeof password === 'string' ? password : await storedPasswordFor(ws, host, password.storedFor, resolved);
   const effective = await resolveAccess(resolved, host, user, { ws, template: connection, userRan });
-  const driver = createDriver(effective, password, workspacePath, host);
+  const driver = createDriver(effective, secret, workspacePath, host);
   try {
     await driver.connect();
     return await fn(driver);

@@ -10,17 +10,21 @@ export function logsSecretName(connectionId: string): string {
   return `logs-connection:${connectionId}`;
 }
 
-/** The password or token of a direct connection on this machine, or '' when there is none (or it no longer decrypts). */
-export async function readLogsSecret(ws: WorkspaceApi, host: HostApi, connectionId: string): Promise<string> {
+/**
+ * The password or token of a direct connection on this machine, or '' when there is none (or it no longer decrypts).
+ * `handed` says it came in for this run (the headless CLI's `--secrets` or `QUIVER_SECRET_<NAME>`) rather than from
+ * what this machine stores, so it has no binding to check.
+ */
+export async function readLogsSecret(ws: WorkspaceApi, host: HostApi, connectionId: string): Promise<{ value: string; handed: boolean }> {
   const name = logsSecretName(connectionId);
   const handed = host.secrets.lookup?.(name);
-  if (handed !== undefined) return handed;
+  if (handed !== undefined) return { value: handed, handed: true };
   const cipher = (await ws.store.readLocal<SecretsDoc>(SECRETS_DOC, {}))[name];
-  if (!cipher) return '';
+  if (!cipher) return { value: '', handed: false };
   try {
-    return host.secrets.decrypt(cipher);
+    return { value: host.secrets.decrypt(cipher), handed: false };
   } catch {
-    return '';
+    return { value: '', handed: false };
   }
 }
 

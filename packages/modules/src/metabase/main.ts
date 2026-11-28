@@ -12,6 +12,7 @@ import {
   defineCommand,
   defineModule,
   newId,
+  metabaseSecretTarget,
   newMetabaseConnection,
   normalizeMetabaseUrl,
   nowIso,
@@ -45,6 +46,7 @@ import {
   search,
   serverVersion,
 } from './client';
+import { assertTargetUnchanged, bindSecret, forgetSecret } from '../secret-binding';
 import { connectionsWithApiKey, hasApiKey, writeApiKey } from './secrets';
 import { metabaseSessions as sessions } from './sessions';
 
@@ -85,7 +87,8 @@ async function checkKey(ctx: CommandContext, conn: MetabaseConnection): Promise<
     const user = await currentUser(ctx.host, ws(ctx), conn);
     return setKeySession(ctx.host, conn, { state: 'signed-in', user, error: null, checkedAt })!;
   } catch (err) {
-    const refused = err instanceof QuiverError && err.code === 'AUTH_FAILED';
+    // A key refused by Metabase, or one Quiver would not send (stored for another address), is signed out with the reason.
+    const refused = err instanceof QuiverError && (err.code === 'AUTH_FAILED' || err.code === 'AUTH_REQUIRED');
     return setKeySession(ctx.host, conn, { state: refused ? 'signed-out' : 'unknown', user: null, error: (err as Error).message, checkedAt })!;
   }
 }
@@ -215,6 +218,7 @@ const connectionDelete = defineCommand({
     const w = ws(ctx);
     await getConnection(w, id);
     await w.store.remove(METABASE_COLLECTION, id);
+    await forgetSecret(ctx, 'metabase-secret', id);
     if (await hasApiKey(w, id)) {
       await writeApiKey(w, ctx.host, id, null);
       ctx.host.emit('metabase.changed', { reason: 'secret', connectionId: id, workspaceId: w.id });
@@ -289,11 +293,19 @@ const apiKeySet = defineCommand({
   description: 'Stores an API key for the connection, encrypted on this machine and never committed. Answers with the connection summary, never the key; metabase.session checks it.',
   scope: 'workspace',
   mutating: true,
-  input: z.object({ connectionId: ConnectionId, apiKey: z.string().min(1) }),
-  handler: async ({ connectionId, apiKey }, ctx): Promise<MetabaseConnectionSummary> => {
+  input: z.object({
+    connectionId: ConnectionId,
+    apiKey: z.string().min(1),
+    forUrl: z.string().optional().describe("The connection's address as the user saw it while typing the key; refused with CONFLICT when the connection now points elsewhere"),
+  }),
+  handler: async ({ connectionId, apiKey, forUrl }, ctx): Promise<MetabaseConnectionSummary> => {
     const w = ws(ctx);
     const conn = await getConnection(w, connectionId);
+    // The key is bound to where the connection points now: that must be where the user was looking when typing it.
+    assertTargetUnchanged(forUrl === undefined ? undefined : metabaseSecretTarget({ url: forUrl }), metabaseSecretTarget(conn), conn.url);
     await writeApiKey(w, ctx.host, conn.id, apiKey.trim());
+    // The key the user typed goes to the address the connection has now; an agent's (with mutations allowed) binds nothing.
+    await bindSecret(ctx, 'metabase-secret', conn.id, () => metabaseSecretTarget(conn));
     ctx.host.emit('metabase.changed', { reason: 'secret', connectionId: conn.id, workspaceId: w.id });
     setKeySession(ctx.host, conn, null);
     return summary(conn, true);
@@ -311,6 +323,7 @@ const apiKeyClear = defineCommand({
     const w = ws(ctx);
     const conn = await getConnection(w, connectionId);
     await writeApiKey(w, ctx.host, conn.id, null);
+    await forgetSecret(ctx, 'metabase-secret', conn.id);
     ctx.host.emit('metabase.changed', { reason: 'secret', connectionId: conn.id, workspaceId: w.id });
     setKeySession(ctx.host, conn, null);
     return summary(conn, false);

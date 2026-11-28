@@ -18,6 +18,7 @@ import {
   SavedQuerySchema,
   buildTableEdits,
   collectRedisKeys,
+  dbSecretTarget,
   dbAccessProblem,
   dbDataCollection,
   defaultPort,
@@ -60,7 +61,8 @@ import {
 } from '@quiver/core';
 import { z } from 'zod';
 import { approveAutoRun, forgetAutoRun } from '../auto-run';
-import { COLLECTIONS, DriverPool, HISTORY_LOG, connectionOrder, explainAccessError, getConnection, hasPassword, listConnections, readPassword, tunnelAutoRunSpec, withTemporaryDriver, writePassword } from './connections';
+import { bindSecret, forgetSecret } from '../secret-binding';
+import { COLLECTIONS, DriverPool, HISTORY_LOG, connectionOrder, explainAccessError, getConnection, hasPassword, listConnections, resolvedConnection, tunnelAutoRunSpec, withTemporaryDriver, writePassword, type DriverPassword } from './connections';
 import { grafanaSessions } from '../grafana/sessions';
 import { loginForUse } from '../teleport/runtime';
 import { grafanaRedisDatasources, type Driver, type RedisDriverApi } from './drivers';
@@ -246,8 +248,14 @@ const connectionSave = defineCommand({
     if (!merged.name.trim()) merged.name = `${merged.kind} connection`;
     await w.store.put(COLLECTIONS.connections, merged);
     await approveTunnel(ctx, merged, true);
-    if (clearPassword) await writePassword(w, ctx.host, merged.id, null);
-    else if (password !== undefined) await writePassword(w, ctx.host, merged.id, password);
+    if (clearPassword || password === '') {
+      await writePassword(w, ctx.host, merged.id, null);
+      await forgetSecret(ctx, 'db-secret', merged.id);
+    } else if (password !== undefined) {
+      await writePassword(w, ctx.host, merged.id, password);
+      // The password the user typed goes where the connection points as saved, its {{variables}} resolved; an agent's binds nothing.
+      await bindSecret(ctx, 'db-secret', merged.id, async () => dbSecretTarget(await resolvedConnection(merged, w, ctx.host)));
+    }
     await pool.close(w.id, merged.id, ctx.host, { immediate: false });
     return getConnection(w, merged.id);
   },
@@ -282,6 +290,7 @@ const connectionDelete = defineCommand({
     const w = ws(ctx);
     await pool.close(w.id, id, ctx.host);
     await writePassword(w, ctx.host, id, null);
+    await forgetSecret(ctx, 'db-secret', id);
     await forgetAutoRun(ctx, 'db-tunnel', id);
     // The connection goes first, so a list reloaded on the state writes below never shows it unplaced.
     const deleted = await w.store.remove(COLLECTIONS.connections, id);
@@ -311,8 +320,8 @@ const connectionTest = defineCommand({
     let serverVersion: string;
     if (input.connection) {
       const draft = checkedAccess(DbConnectionSchema.parse({ ...newDbConnection(input.connection.kind), ...input.connection, id: input.connection.id ?? 'draft' }));
-      // Reuse the stored password when editing an existing connection and the field was left untouched.
-      const password = input.password ?? (input.connection.id ? await readPassword(w, ctx.host, input.connection.id) : '');
+      // Reuse the stored password when editing an existing connection and the field was left untouched (only where it was saved for).
+      const password: DriverPassword = input.password ?? (input.connection.id ? { storedFor: input.connection.id } : '');
       const userRan = await approveTunnel(ctx, draft, false);
       serverVersion = (await retryAfterLogin(ctx, () => withTemporaryDriver(draft, password, w, ctx.host, (d) => d.ping(), userRan))).serverVersion;
     } else if (input.id) {
@@ -344,15 +353,15 @@ const connectionDatabases = defineCommand({
   handler: async (input, ctx): Promise<string[]> => {
     const w = ws(ctx);
     let draft: DbConnection;
-    let password: string;
+    let password: DriverPassword;
     let userRan = false;
     if (input.connection) {
       draft = checkedAccess(DbConnectionSchema.parse({ ...newDbConnection(input.connection.kind), ...input.connection, id: input.connection.id ?? 'draft' }));
-      password = input.password ?? (input.connection.id ? await readPassword(w, ctx.host, input.connection.id) : '');
+      password = input.password ?? (input.connection.id ? { storedFor: input.connection.id } : '');
       userRan = await approveTunnel(ctx, draft, false);
     } else if (input.id) {
       draft = await getConnection(w, input.id);
-      password = await readPassword(w, ctx.host, input.id);
+      password = { storedFor: input.id };
     } else {
       throw new QuiverError('INVALID_INPUT', 'Provide id or connection');
     }

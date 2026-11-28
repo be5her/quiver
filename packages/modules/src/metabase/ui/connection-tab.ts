@@ -83,7 +83,7 @@ import { connectionSessionText, mbSessionDot } from './metabase-format';
                       class="font-mono flex-1"
                       [placeholder]="c.hasApiKey ? 'Paste a new key to replace the stored one' : 'mb_…'"
                       [value]="apiKey()"
-                      (input)="apiKey.set(value($event))"
+                      (input)="typeKey(value($event), c)"
                       (keydown.enter)="saveKey(c)"
                       data-testid="mb-apikey"
                     />
@@ -212,12 +212,24 @@ export class MetabaseConnectionTab implements TabComponent {
     await this.checkSession(conn.id);
   }
 
+  /** The address on screen when the key in the field was started: what it was typed for, whatever reloads since. */
+  private keyTypedFor: string | null = null;
+
+  protected typeKey(value: string, conn: MetabaseConnectionSummary): void {
+    if (!this.apiKey()) this.keyTypedFor = conn.url;
+    if (!value) this.keyTypedFor = null;
+    this.apiKey.set(value);
+  }
+
   protected async saveKey(conn: MetabaseConnectionSummary): Promise<void> {
     const apiKey = this.apiKey().trim();
     if (!apiKey || this.savingKey()) return;
     this.savingKey.set(true);
     try {
-      await this.host.invoke<MetabaseConnectionSummary>('metabase.apikey.set', { connectionId: conn.id, apiKey });
+      // The address the key was typed for goes along (this view reloads when the connection changes elsewhere): the
+      // host refuses the key if the connection points somewhere else by now.
+      await this.host.invoke<MetabaseConnectionSummary>('metabase.apikey.set', { connectionId: conn.id, apiKey, forUrl: this.keyTypedFor ?? conn.url });
+      this.keyTypedFor = null;
       this.apiKey.set('');
       this.testResult.set(null);
       this.summary.reload();

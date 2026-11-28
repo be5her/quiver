@@ -3,7 +3,7 @@ import { createServer as createTcpServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { BrowserWindow } from 'electron';
-import type { Environment, WorkspaceInfo } from '@quiver/core';
+import type { AutoRunKind, Environment, WorkspaceInfo } from '@quiver/core';
 import type { Host } from '../host';
 import type { Fixtures } from './fixtures';
 
@@ -169,4 +169,38 @@ export async function scratchProject(t: SmokeContext, name: string) {
       await fs.rm(folder, { recursive: true, force: true }).catch(() => {});
     },
   };
+}
+
+/** What a command answered, as the secret binding checks read it: ok, or the error's code, message and `details.reason`. */
+export interface Outcome {
+  ok: boolean;
+  code?: string;
+  message?: string;
+  reason?: unknown;
+  result?: unknown;
+}
+
+/** Invoke a command as `caller` without throwing; an `mcp` call with `allowMutations` runs with agent mutations allowed. */
+export async function outcomeOf(t: SmokeContext, id: string, input: unknown, caller: 'ui' | 'mcp' = 'ui', allowMutations = false): Promise<Outcome> {
+  const before = structuredClone(t.host.config.get().mcp);
+  if (allowMutations) await t.run('config.update', { patch: { mcp: { ...before, permissions: { mode: 'allow', rules: [] } } } }, null);
+  try {
+    const out = await t.host.invoke(id, input, { caller, workspaceId: t.ws.id });
+    return out.ok ? { ok: true, result: out.result } : { ok: false, code: out.error.code, message: out.error.message, reason: (out.error.details as { reason?: unknown } | undefined)?.reason };
+  } finally {
+    if (allowMutations) await t.run('config.update', { patch: { mcp: before } }, null);
+  }
+}
+
+/** The connection ids this machine has bound a stored secret of this kind to, in the shared workspace (see `bindSecret`). */
+export async function secretBindings(t: SmokeContext, kind: Extract<AutoRunKind, 'db-secret' | 'logs-secret' | 'metabase-secret' | 'queue-secret'>): Promise<string[]> {
+  return (await t.host.api.autoRun?.list(t.ws, kind)) ?? [];
+}
+
+/** Rewrite a committed item on disk as a pull would (with a new `updatedAt` when it has one), and wait until the store reads it back. */
+export async function pullChange(t: SmokeContext, collection: string, id: string, change: Record<string, unknown>, read: () => Promise<boolean>): Promise<boolean> {
+  const file = path.join(t.folder, '.quiver', collection, `${id}.json`);
+  const item = JSON.parse(await fs.readFile(file, 'utf8')) as Record<string, unknown>;
+  await fs.writeFile(file, JSON.stringify({ ...item, ...change, ...('updatedAt' in item ? { updatedAt: new Date(Date.now() + 1000).toISOString() } : {}) }, null, 2));
+  return until(read, 5000);
 }

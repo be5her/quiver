@@ -3,6 +3,7 @@ import {
   datasetError,
   datasetToResult,
   mbqlTableQuery,
+  metabaseSecretTarget,
   type DbQueryResult,
   type HostApi,
   type MetabaseCard,
@@ -22,6 +23,7 @@ import {
   type WorkspaceApi,
 } from '@quiver/core';
 import { fetchSameOrigin } from '../same-origin-fetch';
+import { assertSecretBound } from '../secret-binding';
 import { readApiKey } from './secrets';
 import { hostOf, metabaseSessions as sessions, metabaseUser, requireBase } from './sessions';
 
@@ -106,6 +108,8 @@ export async function metabaseRaw(host: HostApi, ws: WorkspaceApi, conn: Metabas
   if (conn.auth === 'apikey') {
     const apiKey = await readApiKey(ws, host, conn.id);
     if (!apiKey) throw new QuiverError('AUTH_REQUIRED', `"${conn.name}" has no API key on this machine. Ask the user to add one in the connection's tab in Quiver's Metabase view.`, { connectionId: conn.id });
+    // The key only goes to the address the user set it for.
+    await assertSecretBound(host, ws, 'metabase-secret', conn.id, metabaseSecretTarget(conn), conn.name, 'API key');
     res = await nodeFetch(`${base}${path}`, { method, headers: { ...headers, 'x-api-key': apiKey }, body, timeoutMs });
     if (res.status === 401 || res.status === 403) {
       throw new QuiverError('AUTH_FAILED', `Metabase at ${hostOf(base)} refused the API key of "${conn.name}" (${res.status}): ${answerMessage(res.bytes.toString('utf8')) || 'revoked or mistyped'}`, { connectionId: conn.id });
