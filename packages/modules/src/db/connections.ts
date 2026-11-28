@@ -1,9 +1,14 @@
+import { createHash } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import {
   DB_CONNECTION_ORDER_KEY,
   DbConnectionSchema,
   dbConnectionOrderOf,
   QuiverError,
   clusterLabel,
+  dbAcceptsAnyCertificate,
+  dbExtraCaPath,
   dbSecretTarget,
   dotenvToMap,
   findCluster,
@@ -13,6 +18,7 @@ import {
   isLoginRequiredMessage,
   newId,
   parseDotenv,
+  refuseInsecureForAgent,
   resolveConnectionTemplate,
   resolveTemplate,
   sortDbConnections,
@@ -23,13 +29,14 @@ import {
   type WorkspaceApi,
   withStableDynamics,
 } from '@quiver/core';
+import { resolveProjectPath } from '@quiver/core/node';
 import { agentSecretValues, resolveVariableMap } from '../api/env';
 import { agentPath, realPathOf } from '../api/paths';
 import { readEnvFile } from '../env/files';
 import { assertSecretBound } from '../secret-binding';
 import { getTeleport } from '../teleport/runtime';
 import type { TunnelSpec } from '../teleport/tunnels';
-import { createDriver, sqliteFilePath, type Driver } from './drivers';
+import { createDriver, sqliteFilePath, type DialConnection, type Driver } from './drivers';
 
 export const COLLECTIONS = {
   connections: 'db-connections',
@@ -68,13 +75,14 @@ export async function writePassword(ws: WorkspaceApi, host: HostApi, connectionI
  * where the user saved the password for (`dbSecretTarget`), otherwise AUTH_REQUIRED with reason `secret-unbound` and
  * nothing is dialled. '' when none is stored, and without looking at it where the dial takes none: SQLite, and Redis
  * through Grafana (the Grafana driver gets no password). A Teleport or command tunnel does pass it on, so it is checked.
+ * `ca` is the connection's CA file as read now (`sslCaFor`): its content is part of the target.
  */
-export async function storedPasswordFor(ws: WorkspaceApi, host: HostApi, connectionId: string, resolved: DbConnection): Promise<string> {
+export async function storedPasswordFor(ws: WorkspaceApi, host: HostApi, connectionId: string, resolved: DbConnection, ca: SslCa | null = null): Promise<string> {
   if (resolved.kind === 'sqlite' || resolved.access.type === 'grafana') return '';
   const password = await readPassword(ws, host, connectionId);
   if (!password) return '';
   const name = (await ws.store.get<DbConnection>(COLLECTIONS.connections, connectionId))?.name ?? resolved.name;
-  await assertSecretBound(host, ws, 'db-secret', connectionId, dbSecretTarget(resolved), name, 'password');
+  await assertSecretBound(host, ws, 'db-secret', connectionId, dbSecretTarget(resolved, ca?.sha256), name, 'password');
   return password;
 }
 
@@ -187,6 +195,76 @@ async function sqliteAccess(ws: WorkspaceApi, host: HostApi, template: DbConnect
   return { connection: { ...resolved, file: place.file }, confined: opener === 'agent' || place.inside };
 }
 
+// ---------- TLS: any certificate accepted, a CA file of the connection's own ----------
+
+/**
+ * An agent (`caller` 'mcp') never uses a connection that accepts any certificate (`sslInsecure` where it takes effect:
+ * TLS on, a kind and access that dial with TLS, `dbAcceptsAnyCertificate`), whoever opened it or saved it: the setting
+ * comes from the project, and turning the check off is the user's call (`refuseInsecureForAgent`). A flag left where it
+ * does nothing (a SQLite connection, TLS off) refuses nothing.
+ */
+export function refuseInsecureConnection(caller: string, connection: Pick<DbConnection, 'kind' | 'access' | 'ssl' | 'sslInsecure'>): void {
+  refuseInsecureForAgent(caller, dbAcceptsAnyCertificate(connection));
+}
+
+/** A connection's CA file as read: its PEM text for the driver and the SHA-256 of its bytes for the password binding. */
+export interface SslCa {
+  pem: string;
+  sha256: string;
+}
+
+/**
+ * The CA file a connection trusts on top of the default list (`sslCa`, when it takes effect: `dbExtraCaPath`), read
+ * now, or null. A relative path is a project file (`resolveProjectPath`: not outside the project, not under .git or
+ * .quiver); an absolute one is the user's choice. One that cannot be read, or holds no PEM certificate, is an error
+ * before anything is dialled.
+ */
+export async function sslCaFor(ws: Pick<WorkspaceApi, 'path'>, connection: Pick<DbConnection, 'name' | 'kind' | 'access' | 'ssl' | 'sslInsecure' | 'sslCa'>): Promise<SslCa | null> {
+  const given = dbExtraCaPath(connection);
+  if (!given) return null;
+  const refuse = (why: string) =>
+    new QuiverError('INVALID_INPUT', `The CA file of "${connection.name}" (${given}) ${why}, so nothing was dialled. Open the connection and choose the CA file again under Use TLS.`, { reason: 'ssl-ca-unreadable', file: given });
+  let file = given;
+  if (!path.isAbsolute(given)) {
+    const placed = await resolveProjectPath(ws.path, given);
+    if (placed.refused !== undefined) throw refuse(`is not a file in the project (${placed.refused}); give a path inside the project or an absolute one`);
+    file = placed.abs;
+  }
+  let bytes: Buffer;
+  try {
+    bytes = await fs.readFile(file);
+  } catch (err) {
+    throw refuse(`cannot be read: ${(err as NodeJS.ErrnoException).code === 'ENOENT' ? 'there is no such file' : (err as Error).message}`);
+  }
+  const pem = bytes.toString('utf8');
+  if (!/-----BEGIN CERTIFICATE-----/.test(pem)) throw refuse('holds no PEM certificate (-----BEGIN CERTIFICATE-----)');
+  return { pem, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+/** What the approval of a connection's CA file is bound to: the path as saved and the file's content. */
+export function sslCaApproval(connection: Pick<DbConnection, 'kind' | 'access' | 'ssl' | 'sslInsecure' | 'sslCa'>, ca: SslCa): { file: string; sha256: string } {
+  return { file: dbExtraCaPath(connection), sha256: ca.sha256 };
+}
+
+/**
+ * The CA file of a stored connection (`sslCaFor`), trusted only as the user gave it on this machine: its path and
+ * content were recorded when the user saved the connection (`db-ssl-ca`). A file that changed since, or one
+ * a pulled connection names, is refused before anything is dialled, with or without a stored password, so whoever can
+ * write the file (a pull, an agent writing project files) cannot decide which servers the connection trusts.
+ */
+export async function approvedSslCa(ws: WorkspaceApi, host: HostApi, template: Pick<DbConnection, 'id' | 'name'>, resolved: DbConnection): Promise<SslCa | null> {
+  const ca = await sslCaFor(ws, resolved);
+  if (!ca) return null;
+  if (!(host.autoRun && (await host.autoRun.isApproved(ws, 'db-ssl-ca', template.id, sslCaApproval(resolved, ca))))) {
+    throw new QuiverError(
+      'AUTH_REQUIRED',
+      `The CA file of "${template.name}" (${dbExtraCaPath(resolved)}) is not the one confirmed on this machine (it changed, or the connection came with it), so nothing was dialled. Open the connection, check the CA file, and save it.`,
+      { reason: 'ssl-ca-not-approved', connectionId: template.id },
+    );
+  }
+  return ca;
+}
+
 // ---------- access: direct, Teleport tunnel, or a tunnel command ----------
 
 /**
@@ -236,7 +314,7 @@ async function assertTunnelApproved(template: DbConnection, ws: WorkspaceApi, ho
  * `origin` is the stored connection (its `{{variables}}` as written) and its workspace, for the tunnel command's
  * approval; `userRan` skips that check for a draft the user is testing in the connection form right now.
  */
-export async function resolveAccess(connection: DbConnection, host: HostApi, user: string, origin: { ws: WorkspaceApi; template: DbConnection; userRan?: boolean }): Promise<DbConnection> {
+export async function resolveAccess(connection: DbConnection, host: HostApi, user: string, origin: { ws: WorkspaceApi; template: DbConnection; userRan?: boolean }): Promise<DialConnection> {
   const { access } = connection;
   // A Grafana data source is no tunnel: the driver talks to Grafana itself.
   if (access.type === 'direct' || access.type === 'grafana') return connection;
@@ -252,7 +330,8 @@ export async function resolveAccess(connection: DbConnection, host: HostApi, use
   // Shown (teleport.status) and named in errors as saved: the resolved command can hold a secret variable's value.
   const saved = origin.template.access.type === 'command' ? origin.template.access.command : undefined;
   const tunnel = await tunnels.ensure({ kind: 'command', command: access.command, display: saved, secrets: await tunnelSecrets(saved, origin.ws, host) }, user);
-  return { ...connection, host: '127.0.0.1', port: tunnel.port };
+  // The tunnel forwards raw TCP to the server: TLS still runs end to end with it, and its certificate names the host as saved.
+  return { ...connection, host: '127.0.0.1', port: tunnel.port, tlsHost: connection.host };
 }
 
 /**
@@ -333,11 +412,13 @@ export class DriverPool {
   private readonly opening = new Map<string, Promise<PooledDriver>>();
 
   /**
-   * The pooled driver and its connection, whose access comes back as the driver was opened with (`{{variables}}`
+   * The pooled driver and its connection (refused to an agent when it accepts any certificate), whose access comes back as the driver was opened with (`{{variables}}`
    * resolved), so a failure on it is explained against the cluster and tunnel it really uses, not the template.
    */
-  async acquire(ws: WorkspaceApi, host: HostApi, connectionId: string): Promise<{ connection: DbConnectionSummary; driver: Driver }> {
+  async acquire(ws: WorkspaceApi, host: HostApi, connectionId: string, caller: string): Promise<{ connection: DbConnectionSummary; driver: Driver }> {
     const connection = await getConnection(ws, connectionId);
+    // Before a pooled driver is handed out: the pool is shared, so one the user opened must not reach an agent.
+    refuseInsecureConnection(caller, connection);
     const pool = this.poolFor(ws.id);
     const existing = pool.get(connectionId);
     if (existing && existing.updatedAt === connection.updatedAt && existing.driver.isAlive()) {
@@ -359,10 +440,11 @@ export class DriverPool {
         const resolved = await resolvedConnection(connection, ws, host);
         // Before any driver: a SQLite file outside the project only opens where the user opened it.
         const sqlite = await sqliteAccess(ws, host, connection, resolved, 'stored');
-        // Before any tunnel starts: a stored password only goes where it was saved for.
-        const password = await storedPasswordFor(ws, host, connectionId, resolved);
+        // Before any tunnel starts: the CA file is read, and a stored password only goes where it was saved for (the CA's content included).
+        const ca = await approvedSslCa(ws, host, connection, resolved);
+        const password = await storedPasswordFor(ws, host, connectionId, resolved, ca);
         const effective = await resolveAccess(sqlite.connection, host, key, { ws, template: connection });
-        const driver = createDriver(effective, password, ws.path, host, { confined: sqlite.confined });
+        const driver = createDriver(ca ? { ...effective, tlsCa: ca.pem } : effective, password, ws.path, host, { confined: sqlite.confined });
         try {
           await driver.connect();
         } catch (err) {
@@ -441,6 +523,7 @@ export type DriverPassword = string | { storedFor: string };
  * runs this draft from the form themselves, so its tunnel command needs no earlier approval. A stored password is
  * only used while the draft points where it was saved for (`storedPasswordFor`). `sqlite` says who opens a SQLite
  * draft's file: `user` (the form, from Quiver or the command line) anywhere, an `agent` only inside the project.
+ * `caller` is who runs it: an agent's draft that accepts any certificate is refused before anything is resolved.
  */
 export async function withTemporaryDriver<T>(
   connection: DbConnection,
@@ -448,17 +531,23 @@ export async function withTemporaryDriver<T>(
   ws: WorkspaceApi,
   host: HostApi,
   fn: (driver: Driver) => Promise<T>,
-  userRan = false,
-  sqlite: Exclude<SqliteOpener, 'stored'> = 'agent',
+  options: { caller: string; userRan?: boolean; sqlite?: Exclude<SqliteOpener, 'stored'> },
 ): Promise<T> {
+  const { caller, userRan = false, sqlite = 'agent' } = options;
+  refuseInsecureConnection(caller, connection);
   const user = `temp/${newId()}`;
   const workspacePath = ws.path;
   const resolved = await resolvedConnection(connection, ws, host);
   // Checked with the variables resolved as they are now, before any driver exists.
   const opened = await sqliteAccess(ws, host, connection, resolved, sqlite);
-  const secret = typeof password === 'string' ? password : await storedPasswordFor(ws, host, password.storedFor, resolved);
+  // The user testing a CA file they just chose in the form reads it as it is. A draft that names the stored
+  // connection's own CA file (a test of the connection as saved, an agent's draft) is held to the confirmed file.
+  const stored = await ws.store.get<DbConnection>(COLLECTIONS.connections, connection.id);
+  const ownChoice = (caller === 'ui' || caller === 'cli') && (!stored || dbExtraCaPath(DbConnectionSchema.parse(stored)) !== dbExtraCaPath(connection));
+  const ca = ownChoice ? await sslCaFor(ws, resolved) : await approvedSslCa(ws, host, connection, resolved);
+  const secret = typeof password === 'string' ? password : await storedPasswordFor(ws, host, password.storedFor, resolved, ca);
   const effective = await resolveAccess(opened.connection, host, user, { ws, template: connection, userRan });
-  const driver = createDriver(effective, secret, workspacePath, host, { confined: opened.confined });
+  const driver = createDriver(ca ? { ...effective, tlsCa: ca.pem } : effective, secret, workspacePath, host, { confined: opened.confined });
   try {
     await driver.connect();
     return await fn(driver);

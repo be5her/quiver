@@ -15,10 +15,13 @@ import { listDynamicVariables } from './variables';
  * `secret-origin`, `db-secret`, `logs-secret`, `metabase-secret` and `queue-secret` record where the user sent a
  * secret on this machine (an origin, a connection's address), so an agent's call may send it there and nowhere else.
  *
+ * `db-ssl-ca` records the CA file (its path and content) the user gave a database connection here, so a file changed
+ * since (by a pull, by an agent writing project files) is not trusted until the user looks at the connection again.
+ *
  * `db-sqlite-path` records that the user opened a SQLite connection's file outside the project here (its real path,
  * `{{variables}}` resolved), so a committed connection cannot point Quiver at any other file on the machine.
  */
-export const AUTO_RUN_KINDS = ['mcp-server', 'mock-server', 'realtime-connection', 'db-tunnel', 'db-sqlite-path', 'git-config', 'secret-origin', 'db-secret', 'logs-secret', 'metabase-secret', 'queue-secret'] as const;
+export const AUTO_RUN_KINDS = ['mcp-server', 'mock-server', 'realtime-connection', 'db-tunnel', 'db-sqlite-path', 'db-ssl-ca', 'git-config', 'secret-origin', 'db-secret', 'logs-secret', 'metabase-secret', 'queue-secret'] as const;
 export type AutoRunKind = (typeof AUTO_RUN_KINDS)[number];
 
 /** The approvals of this machine, kept by the host in its data folder (never in the project). */

@@ -1,4 +1,4 @@
-import { defaultPort, type DbConnection } from './models/db';
+import { dbAcceptsAnyCertificate, dbExtraCaPath, defaultPort, type DbConnection } from './models/db';
 import { normalizeVictoriaLogsUrl, type LogsConnection } from './models/logs';
 import { normalizeMetabaseUrl, type MetabaseConnection } from './models/metabase';
 import type { QueueConnection } from './models/queues';
@@ -15,10 +15,25 @@ import { sqsSecretBinding } from './queues-sqs';
  * target. Null when the connection has no target a secret could go to.
  */
 
-/** A database connection's address, its `{{variables}}` resolved: kind, host, port (the kind's default when unset), TLS and the way in. SQLite has no password: null. */
-export function dbSecretTarget(c: Pick<DbConnection, 'kind' | 'host' | 'port' | 'ssl' | 'access'>): unknown {
+/**
+ * A database connection's address, its `{{variables}}` resolved: kind, host, port (the kind's default when unset), TLS,
+ * whether TLS skips the certificate check, the extra CA file it trusts (its path as saved and `caSha256`, the SHA-256 of
+ * its content, so a swapped file counts as another target), and the way in. `sslInsecure` and the CA are only in the
+ * spec while they take effect (`dbAcceptsAnyCertificate`, `dbExtraCaPath`), so the bindings recorded before the options
+ * existed (hashed without them) still match a connection that verifies against the default CAs. SQLite has no password: null.
+ */
+export function dbSecretTarget(c: Pick<DbConnection, 'kind' | 'host' | 'port' | 'ssl' | 'access'> & Partial<Pick<DbConnection, 'sslInsecure' | 'sslCa'>>, caSha256?: string | null): unknown {
   if (c.kind === 'sqlite') return null;
-  return { kind: c.kind, host: c.host.trim().toLowerCase(), port: c.port || defaultPort(c.kind), ssl: c.ssl, access: c.access };
+  const ca = dbExtraCaPath(c);
+  return {
+    kind: c.kind,
+    host: c.host.trim().toLowerCase(),
+    port: c.port || defaultPort(c.kind),
+    ssl: c.ssl,
+    ...(dbAcceptsAnyCertificate(c) ? { sslInsecure: true } : {}),
+    ...(ca ? { sslCa: ca, sslCaSha256: caSha256 ?? null } : {}),
+    access: c.access,
+  };
 }
 
 /** A direct VictoriaLogs connection's origin and the way it authenticates. Null without an http(s) address. */

@@ -1,5 +1,6 @@
-import { QuiverError, parseRedisCommands, type DbConnection, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows, type RedisInfo, type RedisKeyDetail, type RedisKeyInfo, type RedisScanResult } from '@quiver/core';
+import { QuiverError, parseRedisCommands, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows, type RedisInfo, type RedisKeyDetail, type RedisKeyInfo, type RedisScanResult } from '@quiver/core';
 import { Redis } from 'ioredis';
+import { explainTlsFailure, redisTls, type DialConnection } from './tls';
 import { normalizeValue, type RedisDriverApi, type RunOptions, type TableRowsOptions } from './types';
 
 export class RedisDriver implements RedisDriverApi {
@@ -7,7 +8,7 @@ export class RedisDriver implements RedisDriverApi {
   private client: Redis | null = null;
 
   constructor(
-    private readonly config: DbConnection,
+    private readonly config: DialConnection,
     private readonly password: string,
   ) {}
 
@@ -18,7 +19,7 @@ export class RedisDriver implements RedisDriverApi {
       username: this.config.user || undefined,
       password: this.password || undefined,
       db: this.config.dbIndex,
-      tls: this.config.ssl ? { rejectUnauthorized: false } : undefined,
+      tls: redisTls(this.config),
       lazyConnect: true,
       connectTimeout: 10_000,
       maxRetriesPerRequest: 1,
@@ -35,7 +36,8 @@ export class RedisDriver implements RedisDriverApi {
       await client.connect();
     } catch (err) {
       client.disconnect();
-      throw wrapError(lastError && /closed/i.test((err as Error).message ?? '') ? lastError : err);
+      const cause = lastError && /closed/i.test((err as Error).message ?? '') ? lastError : err;
+      throw explainTlsFailure(cause, this.config) ?? explainTlsFailure(lastError, this.config) ?? wrapError(cause);
     }
     this.client = client;
   }

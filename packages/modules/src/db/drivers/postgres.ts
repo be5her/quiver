@@ -1,5 +1,6 @@
-import { DB_QUERY_CANCELLED, QuiverError, assertOneStatement, qualifiedName, quoteIdentifier, splitStatements, tableFilterClause, type DbColumn, type DbConnection, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
+import { DB_QUERY_CANCELLED, QuiverError, assertOneStatement, qualifiedName, quoteIdentifier, splitStatements, tableFilterClause, type DbColumn, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
 import { Client, types, type ClientConfig, type FieldDef, type QueryResult } from 'pg';
+import { explainTlsFailure, postgresSsl, type DialConnection } from './tls';
 import { columnsEntry, emptyResult, normalizeValue, type Driver, type RunOptions, type TableRowsOptions } from './types';
 
 /** Types whose values stay as the server wrote them, so nothing is rounded (int8, numeric) or shifted into the local zone (dates and times). */
@@ -22,7 +23,7 @@ export class PostgresDriver implements Driver {
   private typeNames: Map<number, string> | null = null;
 
   constructor(
-    private readonly config: DbConnection,
+    private readonly config: DialConnection,
     private readonly password: string,
   ) {}
 
@@ -33,7 +34,7 @@ export class PostgresDriver implements Driver {
       user: this.config.user || 'postgres',
       password: this.password,
       database: this.config.database || undefined,
-      ssl: this.config.ssl ? { rejectUnauthorized: false } : undefined,
+      ssl: postgresSsl(this.config),
       connectionTimeoutMillis: 10_000,
       types: customTypes,
       application_name: 'quiver',
@@ -48,7 +49,7 @@ export class PostgresDriver implements Driver {
     try {
       await client.connect();
     } catch (err) {
-      throw wrapError(err);
+      throw explainTlsFailure(err, this.config) ?? wrapError(err);
     }
     this.client = client;
     this.dead = false;

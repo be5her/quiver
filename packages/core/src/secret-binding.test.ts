@@ -24,6 +24,37 @@ describe('dbSecretTarget', () => {
     expect(same(target, dbSecretTarget({ ...base, access: { type: 'command', command: 'ssh -L {port}:db:5432 bastion' } }))).toBe(false);
   });
 
+  it('changes when TLS stops verifying the certificate, and matches the bindings made before the option existed', () => {
+    const base = { kind: 'postgres', host: 'db', port: 5432, ssl: true, access: direct } as const;
+    // A binding recorded by an older version: the spec without the field.
+    const older = { kind: 'postgres', host: 'db', port: 5432, ssl: true, access: direct };
+    expect(same(dbSecretTarget(base), older)).toBe(true);
+    expect(same(dbSecretTarget({ ...base, sslInsecure: false }), older)).toBe(true);
+    expect(same(dbSecretTarget({ ...base, sslInsecure: true }), older)).toBe(false);
+    expect(dbSecretTarget({ ...base, sslInsecure: true })).toMatchObject({ sslInsecure: true });
+  });
+
+  it('changes with the CA file, by its path and its content, and leaves it out where it is not used', () => {
+    const base = { kind: 'postgres', host: 'db', port: 5432, ssl: true, access: direct } as const;
+    const older = { kind: 'postgres', host: 'db', port: 5432, ssl: true, access: direct };
+    // No CA (an empty field): the binding recorded before the option existed still matches.
+    expect(same(dbSecretTarget({ ...base, sslCa: '  ' }, 'abc'), older)).toBe(true);
+    const withCa = dbSecretTarget({ ...base, sslCa: 'certs/ca.pem' }, 'abc');
+    expect(withCa).toMatchObject({ sslCa: 'certs/ca.pem', sslCaSha256: 'abc' });
+    expect(same(withCa, older)).toBe(false);
+    expect(same(withCa, dbSecretTarget({ ...base, sslCa: 'certs/other.pem' }, 'abc'))).toBe(false);
+    expect(same(withCa, dbSecretTarget({ ...base, sslCa: 'certs/ca.pem' }, 'def'))).toBe(false);
+    // Not used without TLS, or while any certificate is accepted (that wins), so not part of the target then.
+    expect(same(dbSecretTarget({ ...base, ssl: false, sslCa: 'certs/ca.pem' }, 'abc'), { ...older, ssl: false })).toBe(true);
+    expect(dbSecretTarget({ ...base, sslInsecure: true, sslCa: 'certs/ca.pem' }, 'abc')).not.toHaveProperty('sslCa');
+  });
+
+  it('leaves out "accept any certificate" where TLS does not apply', () => {
+    const teleport = { type: 'teleport', proxy: 'p', database: 'd', dbUser: 'u' } as const;
+    expect(dbSecretTarget({ kind: 'postgres', host: '127.0.0.1', port: 0, ssl: true, sslInsecure: true, access: teleport })).not.toHaveProperty('sslInsecure');
+    expect(dbSecretTarget({ kind: 'postgres', host: 'db', port: 0, ssl: false, sslInsecure: true, access: direct })).not.toHaveProperty('sslInsecure');
+  });
+
   it('is null for SQLite, which has no password', () => {
     expect(dbSecretTarget({ kind: 'sqlite', host: '', port: 0, ssl: false, access: direct })).toBeNull();
   });

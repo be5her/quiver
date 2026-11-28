@@ -18,6 +18,8 @@ import {
   SavedQuerySchema,
   buildTableEdits,
   collectRedisKeys,
+  dbAcceptsAnyCertificate,
+  dbExtraCaPath,
   dbSecretTarget,
   dbAccessProblem,
   dbDataCollection,
@@ -35,6 +37,7 @@ import {
   redisCommandIsReadOnly,
   redisCommandsAction,
   redisScriptIsReadOnly,
+  refuseInsecureForAgent,
   reorderDbConnections,
   scrubAgentError,
   scrubDeep,
@@ -48,6 +51,7 @@ import {
   tableFilterClause,
   tableFilterIsRead,
   usesVariables,
+  withDbTlsCleared,
   withSchemaFilter,
   type CommandContext,
   type CommandDefinition,
@@ -85,9 +89,12 @@ import {
   hasPassword,
   listConnections,
   readPassword,
+  refuseInsecureConnection,
   resolvedConnection,
   sqliteAutoRunSpec,
   sqlitePlace,
+  sslCaApproval,
+  sslCaFor,
   tunnelAutoRunSpec,
   withTemporaryDriver,
   writePassword,
@@ -121,7 +128,7 @@ async function retryAfterLogin<T>(ctx: CommandContext, fn: () => Promise<T>): Pr
 
 /** The pooled driver, logging in through Quiver first when its Teleport certificate ended (see `retryAfterLogin`). */
 function acquire(ctx: CommandContext, connectionId: string): ReturnType<DriverPool['acquire']> {
-  return retryAfterLogin(ctx, () => pool.acquire(ws(ctx), ctx.host, connectionId));
+  return retryAfterLogin(ctx, () => pool.acquire(ws(ctx), ctx.host, connectionId, ctx.caller));
 }
 
 /** Acquire the pooled driver and translate tunnel/certificate failures into TELEPORT_LOGIN_REQUIRED. */
@@ -171,9 +178,14 @@ function checkedAccess<T extends DbConnection>(connection: T): T {
   return { ...connection, access: { ...access, grafanaUrl } };
 }
 
-/** Where a connection sends its password: the kind, the address, TLS and the way in (a tunnel, a Grafana). */
+/** Where a connection sends its password: the kind, the address, TLS (whether it verifies the certificate, and the CA file it trusts) and the way in (a tunnel, a Grafana). */
 function passwordTarget(c: DbConnection): string {
-  return JSON.stringify([c.kind, c.host.trim().toLowerCase(), c.port || defaultPort(c.kind), c.ssl, c.access]);
+  return JSON.stringify([c.kind, c.host.trim().toLowerCase(), c.port || defaultPort(c.kind), c.ssl, dbAcceptsAnyCertificate(c), dbExtraCaPath(c), c.access]);
+}
+
+/** A draft without the keys it gives as undefined: a field left out keeps the stored value when spread over it. */
+function definedOnly<T extends object>(draft: T): T {
+  return Object.fromEntries(Object.entries(draft).filter(([, value]) => value !== undefined)) as T;
 }
 
 /** What a connection dials with: everything but its name, its production guard and its timestamps. */
@@ -188,8 +200,8 @@ async function mergedDraft(w: WorkspaceApi, given: DbConnectionDraft): Promise<{
   const existing = stored ? DbConnectionSchema.parse(stored) : undefined;
   // The access exactly as an agent was shown it (URL credentials masked) is the stored one, as the save keeps it.
   const draft = existing && given.access && JSON.stringify(connectionForAgent(existing.access)) === JSON.stringify(given.access) ? { ...given, access: existing.access } : given;
-  const parsed = DbConnectionSchema.safeParse({ ...(existing ?? newDbConnection(draft.kind)), ...draft, id: draft.id ?? 'draft', createdAt: 'draft', updatedAt: 'draft' });
-  return parsed.success ? { existing, draft, next: parsed.data } : null;
+  const parsed = DbConnectionSchema.safeParse({ ...(existing ?? newDbConnection(draft.kind)), ...definedOnly(draft), id: draft.id ?? 'draft', createdAt: 'draft', updatedAt: 'draft' });
+  return parsed.success ? { existing, draft, next: withDbTlsCleared(parsed.data) } : null;
 }
 
 /**
@@ -235,6 +247,62 @@ async function refuseAgentSqliteDraft(ctx: CommandContext, given: DbConnectionDr
   if (!place.inside) throw agentSqliteRefusal(place.refused);
 }
 
+const TLS_TRUST_REFUSAL =
+  'What a connection\'s TLS trusts ("Accept any certificate" and the CA file) is for the user to set in Quiver: agents can neither set nor change it, though they can use a connection that has a CA file. Leave sslInsecure and sslCa out (or as they are) and ask the user to change them from the Quiver window.';
+
+/**
+ * An agent never decides what a connection's TLS trusts: the connection as saving or testing would have it (`next`,
+ * its TLS options cleared where they do nothing) must not accept any certificate (`refuseInsecureForAgent`), and its
+ * `sslInsecure` and `sslCa` must be those of `before` (the stored connection, or a new one's defaults) in either
+ * direction, so an agent neither adds a CA nor drops the user's opt-out. A draft that leaves them out keeps them.
+ */
+function refuseAgentTlsTrust(caller: string, before: DbConnection | undefined, next: DbConnection): void {
+  if (caller !== 'mcp') return;
+  const after = withDbTlsCleared(next);
+  refuseInsecureForAgent(caller, dbAcceptsAnyCertificate(after));
+  const was = withDbTlsCleared(before ?? newDbConnection(next.kind));
+  if (after.sslInsecure !== was.sslInsecure || after.sslCa.trim() !== was.sslCa.trim()) throw new QuiverError('INVALID_INPUT', TLS_TRUST_REFUSAL, { reason: 'tls-trust' });
+}
+
+/**
+ * An agent's draft never sets what TLS trusts (`refuseAgentTlsTrust`, over the stored connection it names): refused
+ * before the user is asked and in the handler, whatever the permissions.
+ */
+async function refuseAgentTlsDraft(ctx: CommandContext, given: DbConnectionDraft | undefined): Promise<void> {
+  if (ctx.caller !== 'mcp' || !given) return;
+  const merged = await mergedDraft(ws(ctx), given);
+  if (merged) return refuseAgentTlsTrust(ctx.caller, merged.existing, merged.next);
+  // Not a connection the handler takes; still, nothing that asks for it gets past here.
+  refuseInsecureForAgent(ctx.caller, given.ssl !== false && given.sslInsecure === true);
+  if (given.sslCa?.trim()) throw new QuiverError('INVALID_INPUT', TLS_TRUST_REFUSAL, { reason: 'tls-trust' });
+}
+
+/** What an agent's draft (save, test, list the databases) is refused for before anything else: TLS trust it sets, a SQLite file outside the project. */
+async function refuseAgentDraft(ctx: CommandContext, given: DbConnectionDraft | undefined): Promise<void> {
+  await refuseAgentTlsDraft(ctx, given);
+  await refuseAgentSqliteDraft(ctx, given);
+}
+
+/** An agent naming a stored connection that accepts any certificate (where that takes effect) is refused before it is asked about or opened. */
+async function refuseAgentInsecureStored(ctx: CommandContext, connectionId: unknown): Promise<void> {
+  if (ctx.caller !== 'mcp' || typeof connectionId !== 'string' || !connectionId) return;
+  const stored = await ws(ctx).store.get<DbConnection>(COLLECTIONS.connections, connectionId);
+  const parsed = stored ? DbConnectionSchema.safeParse(stored) : null;
+  if (parsed?.success) refuseInsecureConnection(ctx.caller, parsed.data);
+}
+
+/**
+ * A draft that names a stored connection and leaves its TLS trust out dials with the stored one (as a save would keep
+ * it), not with the defaults: an agent's test of a connection with a CA file uses that file.
+ */
+async function withStoredTls(w: WorkspaceApi, given: DbConnectionDraft): Promise<DbConnectionDraft> {
+  if (!given.id || (given.sslInsecure !== undefined && given.sslCa !== undefined)) return given;
+  const stored = await w.store.get<DbConnection>(COLLECTIONS.connections, given.id);
+  const parsed = stored ? DbConnectionSchema.safeParse(stored) : null;
+  if (!parsed?.success) return given;
+  return { ...given, sslInsecure: given.sslInsecure ?? parsed.data.sslInsecure, sslCa: given.sslCa ?? parsed.data.sslCa };
+}
+
 /**
  * The user saved or tested a SQLite connection (from Quiver or the command line): its file, as it resolves now, may be
  * opened on this machine from then on even outside the project (`db-sqlite-path`). As `approveTunnel`: a draft only
@@ -249,6 +317,21 @@ async function approveSqlitePath(ctx: CommandContext, connection: DbConnection, 
   if (!parsed?.success || parsed.data.kind !== 'sqlite') return;
   const [draftSpec, storedSpec] = await Promise.all([sqliteAutoRunSpec(connection, w, ctx.host), sqliteAutoRunSpec(parsed.data, w, ctx.host)].map((p) => p.catch(() => null)));
   if (draftSpec && storedSpec && draftSpec.file === storedSpec.file) await approveAutoRun(ctx, 'db-sqlite-path', parsed.data.id, () => storedSpec);
+}
+
+/**
+ * The user saving a connection confirms its CA file as it is now, path and content (`db-ssl-ca`); a connection
+ * without one has nothing to confirm. A test does not: it would confirm a file changed behind the user's back.
+ */
+async function approveSslCa(ctx: CommandContext, connection: DbConnection): Promise<void> {
+  if (!byUser(ctx)) return;
+  if (!dbExtraCaPath(connection)) return forgetAutoRun(ctx, 'db-ssl-ca', connection.id);
+  const w = ws(ctx);
+  await approveAutoRun(ctx, 'db-ssl-ca', connection.id, async () => {
+    const resolved = await resolvedConnection(connection, w, ctx.host);
+    const ca = await sslCaFor(w, resolved);
+    return ca ? sslCaApproval(resolved, ca) : null;
+  });
 }
 
 /** The SQL kind of a stored connection, or undefined (none, or Redis). */
@@ -343,6 +426,25 @@ async function dbErrorSecrets(ctx: CommandContext, input: unknown): Promise<stri
   return out.filter(Boolean);
 }
 
+/**
+ * Every db command that names a stored connection (`connectionId`): an agent's call on one that accepts any
+ * certificate is refused before the user is asked about it (the handler's driver refuses it again, see
+ * `DriverPool.acquire`), so no prompt is shown for a call that cannot run.
+ */
+function withInsecureRefusal(commands: CommandDefinition[]): CommandDefinition[] {
+  return commands.map((command) => {
+    if (!('connectionId' in ((command.input as { shape?: object }).shape ?? {}))) return command;
+    const before = command.beforeApproval;
+    return {
+      ...command,
+      beforeApproval: async (input: unknown, ctx: CommandContext) => {
+        await refuseAgentInsecureStored(ctx, (input as { connectionId?: unknown }).connectionId);
+        if (before) await before(input as never, ctx);
+      },
+    };
+  });
+}
+
 /** Every db command's errors, as an agent gets them, scrubbed with `dbErrorSecrets` (the registry masks URL credentials on top). */
 function withDbErrorScrub(commands: CommandDefinition[]): CommandDefinition[] {
   return commands.map((command) => (command.scrubError ? command : { ...command, scrubError: async (err: unknown, input: unknown, ctx: CommandContext) => scrubAgentError(err, await dbErrorSecrets(ctx, input)) }));
@@ -379,7 +481,7 @@ const connectionSave = defineCommand({
   id: 'db.connection.save',
   title: 'Save database connection',
   description:
-      'Creates or updates a connection. Omit id to create. A password given here is encrypted with the OS keychain and stored only on this machine; omit it to keep the stored one, pass clearPassword to remove it. Host, user, database, file and tunnel fields may hold {{variables}} resolved from the API variables and the workspace .env when the connection opens. access is direct, teleport (tsh proxy db), command (a tunnel command with {port}) or, for Redis only, grafana: { type: "grafana", grafanaUrl, datasourceUid, datasourceName } sends every command through that Grafana Redis data source with the Grafana user signed in on this machine (db.grafana.redis.datasources lists them; no password, database index 0). A SQLite file is a path (absolute, or relative to the project), never a file: URI. For agents, a new tunnel command, a repointed connection with a stored password, {{variables}} in a connection that dials anything new, or a SQLite file that is not readOnly or does not exist yet need mutations enabled, and a SQLite file must be inside the project folder (not under .git or .quiver).',
+      'Creates or updates a connection. Omit id to create. A password given here is encrypted with the OS keychain and stored only on this machine; omit it to keep the stored one, pass clearPassword to remove it. Host, user, database, file and tunnel fields may hold {{variables}} resolved from the API variables and the workspace .env when the connection opens. access is direct, teleport (tsh proxy db), command (a tunnel command with {port}) or, for Redis only, grafana: { type: "grafana", grafanaUrl, datasourceUid, datasourceName } sends every command through that Grafana Redis data source with the Grafana user signed in on this machine (db.grafana.redis.datasources lists them; no password, database index 0). A SQLite file is a path (absolute, or relative to the project), never a file: URI. For agents, a new tunnel command, a repointed connection with a stored password, {{variables}} in a connection that dials anything new, or a SQLite file that is not readOnly or does not exist yet need mutations enabled, and a SQLite file must be inside the project folder (not under .git or .quiver). ssl verifies the server certificate (chain and host name; through a command tunnel host is the server name the certificate is checked against). sslInsecure (accept any certificate) and sslCa (a PEM file of extra CAs) are for the user to set in Quiver: agents can neither set nor change them (leave them out to keep them), cannot use a connection with sslInsecure, and can use one with sslCa.',
   scope: 'workspace',
   input: z.object({
     connection: DbConnectionDraftSchema,
@@ -388,41 +490,56 @@ const connectionSave = defineCommand({
   }),
   // A new tunnel command starts a process, and repointing a connection with a stored password would send it elsewhere.
   mutating: async ({ connection, password, clearPassword }, ctx) => draftNeedsMutations(ws(ctx), ctx.host, connection, password, clearPassword),
-  beforeApproval: async ({ connection }, ctx) => refuseAgentSqliteDraft(ctx, connection),
+  beforeApproval: async ({ connection }, ctx) => refuseAgentDraft(ctx, connection),
   handler: async ({ connection: given, password, clearPassword }, ctx): Promise<DbConnectionSummary & { secretsDropped?: string[] }> => {
     const w = ws(ctx);
-    await refuseAgentSqliteDraft(ctx, given);
+    await refuseAgentDraft(ctx, given);
     const stored = given.id ? await w.store.get<DbConnection>(COLLECTIONS.connections, given.id) : undefined;
     // Read through the schema, as the input is: a file written with another key order or without a default still
     // compares equal to what the agent was shown and saves back.
     const parsedStored = stored ? DbConnectionSchema.safeParse(stored) : null;
     const existing = parsedStored?.success ? parsedStored.data : stored;
+    const before = parsedStored?.success ? parsedStored.data : undefined;
     // An agent read the access with its URL credentials masked: saving exactly that back keeps the stored one.
     const keepAccess = ctx.caller === 'mcp' && existing?.access && given.access && JSON.stringify(connectionForAgent(existing.access)) === JSON.stringify(given.access);
     const connection = keepAccess ? { ...given, access: existing.access } : given;
     const ts = nowIso();
-    const merged: DbConnection = checkedAccess(
-      DbConnectionSchema.parse({
-        ...(existing ?? newDbConnection(connection.kind)),
-        ...connection,
-        id: connection.id ?? newId(),
-        createdAt: existing?.createdAt ?? connection.createdAt ?? ts,
-        updatedAt: ts,
-      }),
+    // A field the draft leaves out keeps the stored value; TLS options are cleared where they do nothing (SQLite,
+    // Teleport, Grafana), so none stays set where no form shows it.
+    const merged: DbConnection = withDbTlsCleared(
+      checkedAccess(
+        DbConnectionSchema.parse({
+          ...(existing ?? newDbConnection(connection.kind)),
+          ...definedOnly(connection),
+          id: connection.id ?? newId(),
+          createdAt: existing?.createdAt ?? connection.createdAt ?? ts,
+          updatedAt: ts,
+        }),
+      ),
     );
+    // The connection as it will be stored, an agent's draft over the stored one: its TLS trust is the user's, as it was.
+    refuseAgentTlsTrust(ctx.caller, before, merged);
+    // The user's CA file is read now when the password is bound to it or the path changed, so a wrong one says so at once.
+    const caPath = dbExtraCaPath(merged);
+    if (byUser(ctx) && caPath && (password || caPath !== (before ? dbExtraCaPath(before) : ''))) await sslCaFor(w, merged);
     if (!merged.name.trim()) merged.name = `${merged.kind} connection`;
     // A file: URI is refused for everyone (when it holds no {{variables}} yet; the driver refuses a resolved one).
     if (merged.kind === 'sqlite' && merged.file.trim() && !usesVariables({ file: merged.file }).size) sqliteFilePath(merged.file, w.path);
     await w.store.put(COLLECTIONS.connections, merged);
     await approveTunnel(ctx, merged, true);
     await approveSqlitePath(ctx, merged, true);
+    await approveSslCa(ctx, merged);
     if (clearPassword || password === '') {
       await writePassword(w, ctx.host, merged.id, null);
       await forgetSecret(ctx, 'db-secret', merged.id);
     } else if (password !== undefined) {
       await writePassword(w, ctx.host, merged.id, password);
       // The password the user typed goes where the connection points as saved, its {{variables}} resolved; an agent's binds nothing.
-      await bindSecret(ctx, 'db-secret', merged.id, async () => dbSecretTarget(await resolvedConnection(merged, w, ctx.host)));
+      await bindSecret(ctx, 'db-secret', merged.id, async () => {
+        const resolved = await resolvedConnection(merged, w, ctx.host);
+        // The CA file's content is part of the target: a swapped file asks for the password again.
+        return dbSecretTarget(resolved, (await sslCaFor(w, resolved))?.sha256);
+      });
     }
     await pool.close(w.id, merged.id, ctx.host, { immediate: false });
     const summary = await getConnection(w, merged.id);
@@ -464,6 +581,7 @@ const connectionDelete = defineCommand({
     await forgetSecret(ctx, 'db-secret', id);
     await forgetAutoRun(ctx, 'db-tunnel', id);
     await forgetAutoRun(ctx, 'db-sqlite-path', id);
+    await forgetAutoRun(ctx, 'db-ssl-ca', id);
     // The connection goes first, so a list reloaded on the state writes below never shows it unplaced.
     const deleted = await w.store.remove(COLLECTIONS.connections, id);
     const filters = parseSchemaFilters(await w.getState<unknown>(DB_SCHEMA_FILTER_KEY, null));
@@ -487,19 +605,22 @@ const connectionTest = defineCommand({
   }),
   // An inline connection with a saved id reuses the stored password, and a tunnel command in it runs: the same rule as a save.
   mutating: async ({ connection, password }, ctx) => (connection ? draftNeedsMutations(ws(ctx), ctx.host, connection, password) : false),
-  beforeApproval: async ({ connection }, ctx) => refuseAgentSqliteDraft(ctx, connection),
+  beforeApproval: async ({ id, connection }, ctx) => {
+    await refuseAgentDraft(ctx, connection);
+    if (!connection) await refuseAgentInsecureStored(ctx, id);
+  },
   handler: async (input, ctx): Promise<DbConnectionTest> => {
     const w = ws(ctx);
     const started = performance.now();
     let serverVersion: string;
     if (input.connection) {
-      await refuseAgentSqliteDraft(ctx, input.connection);
-      const draft = checkedAccess(DbConnectionSchema.parse({ ...newDbConnection(input.connection.kind), ...input.connection, id: input.connection.id ?? 'draft' }));
+      await refuseAgentDraft(ctx, input.connection);
+      const draft = withDbTlsCleared(checkedAccess(DbConnectionSchema.parse({ ...newDbConnection(input.connection.kind), ...definedOnly(await withStoredTls(w, input.connection)), id: input.connection.id ?? 'draft' })));
       // Reuse the stored password when editing an existing connection and the field was left untouched (only where it was saved for).
       const password: DriverPassword = input.password ?? (input.connection.id ? { storedFor: input.connection.id } : '');
       const userRan = await approveTunnel(ctx, draft, false);
       await approveSqlitePath(ctx, draft, false);
-      serverVersion = (await retryAfterLogin(ctx, () => withTemporaryDriver(draft, password, w, ctx.host, (d) => d.ping(), userRan, byUser(ctx) ? 'user' : 'agent'))).serverVersion;
+      serverVersion = (await retryAfterLogin(ctx, () => withTemporaryDriver(draft, password, w, ctx.host, (d) => d.ping(), { caller: ctx.caller, userRan, sqlite: byUser(ctx) ? 'user' : 'agent' }))).serverVersion;
     } else if (input.id) {
       // The user testing a saved connection opens its file as it is: that is the approval a file outside the project needs.
       if (byUser(ctx)) await approveSqlitePath(ctx, await getConnection(w, input.id), true);
@@ -528,15 +649,18 @@ const connectionDatabases = defineCommand({
   }),
   // The same rule as db.connection.test: it connects with the same details.
   mutating: async ({ connection, password }, ctx) => (connection ? draftNeedsMutations(ws(ctx), ctx.host, connection, password) : false),
-  beforeApproval: async ({ connection }, ctx) => refuseAgentSqliteDraft(ctx, connection),
+  beforeApproval: async ({ id, connection }, ctx) => {
+    await refuseAgentDraft(ctx, connection);
+    if (!connection) await refuseAgentInsecureStored(ctx, id);
+  },
   handler: async (input, ctx): Promise<string[]> => {
     const w = ws(ctx);
-    await refuseAgentSqliteDraft(ctx, input.connection);
+    await refuseAgentDraft(ctx, input.connection);
     let draft: DbConnection;
     let password: DriverPassword;
     let userRan = false;
     if (input.connection) {
-      draft = checkedAccess(DbConnectionSchema.parse({ ...newDbConnection(input.connection.kind), ...input.connection, id: input.connection.id ?? 'draft' }));
+      draft = withDbTlsCleared(checkedAccess(DbConnectionSchema.parse({ ...newDbConnection(input.connection.kind), ...definedOnly(await withStoredTls(w, input.connection)), id: input.connection.id ?? 'draft' })));
       password = input.password ?? (input.connection.id ? { storedFor: input.connection.id } : '');
       userRan = await approveTunnel(ctx, draft, false);
     } else if (input.id) {
@@ -545,13 +669,13 @@ const connectionDatabases = defineCommand({
     } else {
       throw new QuiverError('INVALID_INPUT', 'Provide id or connection');
     }
-    if (draft.kind === 'mysql') return retryAfterLogin(ctx, () => withTemporaryDriver({ ...draft, database: '' }, password, w, ctx.host, (d) => d.databases(), userRan));
+    if (draft.kind === 'mysql') return retryAfterLogin(ctx, () => withTemporaryDriver({ ...draft, database: '' }, password, w, ctx.host, (d) => d.databases(), { caller: ctx.caller, userRan }));
     if (draft.kind !== 'postgres') throw new QuiverError('INVALID_INPUT', `A ${draft.kind} connection has no databases to pick from`);
     const names = [...new Set([draft.database.trim(), ...POSTGRES_MAINTENANCE_DATABASES].filter(Boolean))];
     let firstRefusal: unknown;
     for (const database of names) {
       try {
-        return await retryAfterLogin(ctx, () => withTemporaryDriver({ ...draft, database }, password, w, ctx.host, (d) => d.serverDatabases!(), userRan));
+        return await retryAfterLogin(ctx, () => withTemporaryDriver({ ...draft, database }, password, w, ctx.host, (d) => d.serverDatabases!(), { caller: ctx.caller, userRan }));
       } catch (err) {
         const code = err instanceof QuiverError ? (err.details as { code?: unknown } | undefined)?.code : undefined;
         if (typeof code !== 'string' || !DATABASE_UNAVAILABLE.has(code)) throw err;
@@ -879,6 +1003,8 @@ const queryCancel = defineCommand({
   scope: 'workspace',
   input: ConnectionIdInput,
   handler: async ({ connectionId }, ctx): Promise<{ supported: boolean; cancelled: boolean }> => {
+    // Cancelling dials the server again with the connection's settings and password.
+    await refuseAgentInsecureStored(ctx, connectionId);
     const driver = pool.peek(ws(ctx).id, connectionId);
     if (!driver?.cancel) return { supported: false, cancelled: false };
     return { supported: true, cancelled: await driver.cancel() };
@@ -1102,7 +1228,7 @@ const redisSuggest = defineCommand({
   input: ConnectionIdInput.extend({ prefix: z.string().default(''), limit: z.number().int().min(1).max(1000).default(200) }),
   // Not through retryAfterLogin: typing in the console must never start a Teleport login.
   handler: async ({ connectionId, prefix, limit }, ctx) => {
-    const { connection, driver } = await pool.acquire(ws(ctx), ctx.host, connectionId);
+    const { connection, driver } = await pool.acquire(ws(ctx), ctx.host, connectionId, ctx.caller);
     const redis = requireRedis(driver);
     try {
       return await collectRedisKeys((cursor, pattern, count) => redis.scanNames(pattern, cursor, count), prefix, { limit, maxCalls: SUGGEST_MAX_CALLS, count: SUGGEST_SCAN_COUNT, budgetMs: SUGGEST_BUDGET_MS });
@@ -1149,7 +1275,7 @@ const redisInfo = defineCommand({
 export const dbModule = defineModule({
   id: 'db',
   collections: { [COLLECTIONS.connections]: DbConnectionSchema, [COLLECTIONS.queries]: SavedQuerySchema },
-  commands: withDbErrorScrub([
+  commands: withInsecureRefusal(withDbErrorScrub([
     connectionList,
     connectionGet,
     connectionSave,
@@ -1183,6 +1309,6 @@ export const dbModule = defineModule({
     grafanaSession,
     grafanaSignIn,
     grafanaRedisSources,
-  ]),
+  ])),
   onWorkspaceClose: (workspace, host) => pool.closeWorkspace(workspace.id, host),
 });

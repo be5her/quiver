@@ -94,8 +94,20 @@ export const DbConnectionSchema = z.object({
   user: z.string().default(''),
   /** MySQL default schema, or the PostgreSQL database to connect to (its schemas are the tree's second level). */
   database: z.string().default(''),
-  /** TLS for MySQL, PostgreSQL and Redis. */
+  /** TLS for MySQL, PostgreSQL and Redis. The server's certificate is verified: its chain against the trusted CAs and the host name. */
   ssl: z.boolean().default(false),
+  /**
+   * With `ssl`: accept any certificate, unverified (a self-signed one), for this connection only. Anyone on the path
+   * can then read the password and the traffic. The user's call, made in Quiver: agents can neither set it nor use a
+   * connection that has it (`refuseInsecureForAgent`). Wins over `sslCa`.
+   */
+  sslInsecure: z.boolean().default(false),
+  /**
+   * With `ssl`: a PEM file with one or more CA certificates the server's chain may also end at (a private or a
+   * provider's CA: RDS, Cloud SQL, Aiven…), trusted on top of the default ones. Relative to the project, or absolute.
+   * The user's call, like `sslInsecure`: agents can use a connection that has it but never set or change it.
+   */
+  sslCa: z.string().default(''),
   /** SQLite file, absolute or relative to the workspace folder. */
   file: z.string().default(''),
   /** SQLite: open without write access. */
@@ -110,8 +122,44 @@ export const DbConnectionSchema = z.object({
 });
 export type DbConnection = z.infer<typeof DbConnectionSchema>;
 
-export const DbConnectionDraftSchema = DbConnectionSchema.partial({ id: true, createdAt: true, updatedAt: true });
+/**
+ * A connection as a save or a test is given it. The TLS trust fields have no default here, so a draft that leaves one
+ * out (an agent's partial save) keeps the stored value instead of resetting it.
+ */
+export const DbConnectionDraftSchema = DbConnectionSchema.partial({ id: true, createdAt: true, updatedAt: true }).extend({
+  sslInsecure: z.boolean().optional(),
+  sslCa: z.string().optional(),
+});
 export type DbConnectionDraft = z.infer<typeof DbConnectionDraftSchema>;
+
+/**
+ * Whether a connection's TLS settings mean anything: MySQL, PostgreSQL and Redis dialled directly or through a command
+ * tunnel. SQLite has no network, Teleport's local tunnel is plain (tsh carries TLS to the cluster) and through Grafana
+ * nothing is dialled.
+ */
+export function dbTlsApplies(c: Pick<DbConnection, 'kind' | 'access'>): boolean {
+  return c.kind !== 'sqlite' && (c.access.type === 'direct' || c.access.type === 'command');
+}
+
+/** Whether the connection really accepts any certificate: TLS on, where TLS applies, with `sslInsecure`. */
+export function dbAcceptsAnyCertificate(c: Pick<DbConnection, 'kind' | 'access' | 'ssl'> & Partial<Pick<DbConnection, 'sslInsecure'>>): boolean {
+  return dbTlsApplies(c) && c.ssl && c.sslInsecure === true;
+}
+
+/** The CA file the connection's TLS trusts on top of the default ones, as saved; '' when none is used (no TLS, or any certificate accepted). */
+export function dbExtraCaPath(c: Pick<DbConnection, 'kind' | 'access' | 'ssl'> & Partial<Pick<DbConnection, 'sslInsecure' | 'sslCa'>>): string {
+  return dbTlsApplies(c) && c.ssl && !c.sslInsecure ? (c.sslCa ?? '').trim() : '';
+}
+
+/**
+ * The connection without TLS options where TLS does not apply (`dbTlsApplies`), so none stays set where no form shows
+ * it. Teleport keeps `ssl` as saved: it is part of a stored password's binding (`dbSecretTarget`), and its tunnel is
+ * dialled without TLS whatever it says.
+ */
+export function withDbTlsCleared<T extends Pick<DbConnection, 'kind' | 'access' | 'ssl' | 'sslInsecure' | 'sslCa'>>(c: T): T {
+  if (dbTlsApplies(c)) return c;
+  return { ...c, sslInsecure: false, sslCa: '', ...(c.access.type === 'teleport' ? {} : { ssl: false }) };
+}
 
 /** What the UI and agents see: the connection plus whether a password is stored on this machine. */
 export interface DbConnectionSummary extends DbConnection {

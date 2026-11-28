@@ -1,8 +1,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { parseConnectionUrl, sqlLiteral } from '@quiver/core';
+import { INSECURE_REFUSAL, parseConnectionUrl, sqlLiteral } from '@quiver/core';
 import type { DbConnectionSummary, DbExportResult, DbSchemaMatch, DbTableApplyResult, DbTableColumns, DbConnectionTest, DbHistoryEntry, DbQueryResult, DbTable, DbTableDetail, RedisInfo, DbTableRows, RedisKeyDetail, RedisScanResult, SavedQuery } from '@quiver/core';
+import { SMOKE_CERTS } from '../fake-network';
 import { startFakePostgres } from '../fake-postgres';
+import { startFakeRedis } from '../fake-redis';
 import { askedOutcome, definePart, outcomeOf, pullChange, scratchProject, secretBindings, until, type Outcome } from '../part';
 
 export default definePart({
@@ -679,6 +681,199 @@ export default definePart({
       }
     }
 
+    // TLS verifies the server's certificate (its chain and the host name) unless the user, in Quiver, accepts any
+    // certificate for one connection; an agent can neither set that nor use a connection that has it. The fakes serve
+    // the smoke's server certificate (certs/), signed by a CA this machine does not trust.
+    let tlsConnectionId: string | null = null;
+    let caConnectionId: string | null = null;
+    {
+      const tlsFiles = { key: await fs.readFile(path.join(SMOKE_CERTS, 'server.key')), cert: await fs.readFile(path.join(SMOKE_CERTS, 'server.crt')) };
+      const tlsPg = await startFakePostgres({ password: 'pg-secret', databases: ['app'], tls: tlsFiles });
+      const tlsRedis = await startFakeRedis({ tls: tlsFiles });
+      try {
+        const unverified = (o: Outcome) => !o.ok && o.reason === 'tls-unverified' && /certificate could not be verified/.test(o.message ?? '') && /Accept any certificate \(not verified\)/.test(o.message ?? '');
+        const agentRefused = (o: Outcome) => !o.ok && o.code === 'INVALID_INPUT' && o.message === INSECURE_REFUSAL;
+        const draft = { kind: 'postgres', name: 'tls postgres', host: '127.0.0.1', port: tlsPg.port, user: 'dev', database: 'app', ssl: true };
+        const saved = await run<DbConnectionSummary>('db.connection.save', { connection: draft, password: 'pg-secret' }, ws.id);
+        tlsConnectionId = saved.id;
+        const byDefault = await outcomeOf(t, 'db.connection.test', { id: saved.id });
+        const formDefault = await outcomeOf(t, 'db.connection.test', { connection: draft, password: 'pg-secret' });
+        check(
+          'db tls: a connection with TLS verifies the server certificate by default: one the machine does not trust is refused with a message naming "Accept any certificate", and no password is sent',
+          unverified(byDefault) && unverified(formDefault) && tlsPg.seen.tls >= 2 && tlsPg.seen.passwords.length === 0 && saved.sslInsecure === false,
+          { byDefault, formDefault, handshakes: tlsPg.seen.tls, passwords: tlsPg.seen.passwords },
+        );
+
+        // An agent never sets the option: on a new draft, over the stored connection, in a test or a database list; with mutations allowed, and before the user is asked.
+        const agentSave = await outcomeOf(t, 'db.connection.save', { connection: { ...draft, id: saved.id, sslInsecure: true } }, 'mcp', true);
+        const agentNew = await outcomeOf(t, 'db.connection.save', { connection: { ...draft, name: 'agent tls', sslInsecure: true } }, 'mcp', true);
+        const agentTest = await outcomeOf(t, 'db.connection.test', { connection: { ...draft, sslInsecure: true }, password: 'pg-secret' }, 'mcp', true);
+        const agentList = await outcomeOf(t, 'db.connection.databases', { connection: { ...draft, sslInsecure: true }, password: 'pg-secret' }, 'mcp', true);
+        const askedSave = await askedOutcome(t, 'db.connection.save', { connection: { ...draft, name: 'agent tls asked', sslInsecure: true } });
+        const stillVerified = (await run<DbConnectionSummary>('db.connection.get', { id: saved.id }, ws.id)).sslInsecure;
+        const agentMade = (await run<DbConnectionSummary[]>('db.connection.list', {}, ws.id)).filter((c) => c.name.startsWith('agent tls'));
+        check(
+          'db tls: an agent cannot turn the certificate check off: saving, testing or listing with sslInsecure is refused, also with mutations allowed and before the user is asked',
+          agentRefused(agentSave) && agentRefused(agentNew) && agentRefused(agentTest) && agentRefused(agentList) && agentRefused(askedSave) && !askedSave.asked && stillVerified === false && agentMade.length === 0 && tlsPg.seen.passwords.length === 0,
+          { agentSave, agentNew, agentTest, agentList, askedSave, stillVerified, agentMade: agentMade.length },
+        );
+
+        // The user ticks it in Quiver, typing the password again (the binding includes the option): it connects.
+        await run('db.connection.save', { connection: { ...draft, id: saved.id, sslInsecure: true }, password: 'pg-secret' }, ws.id);
+        const userTest = await outcomeOf(t, 'db.connection.test', { id: saved.id });
+        const userOpen = await outcomeOf(t, 'db.schema.databases', { connectionId: saved.id });
+        const openForUi = (await run<(DbConnectionSummary & { connected: boolean })[]>('db.connection.list', {}, ws.id)).find((c) => c.id === saved.id)?.connected;
+        check(
+          'db tls: with "Accept any certificate" set from Quiver the connection opens over TLS with its password',
+          userTest.ok && userOpen.ok && openForUi === true && tlsPg.seen.passwords.at(-1) === 'pg-secret',
+          { userTest, userOpen, openForUi },
+        );
+
+        // That connection is the user's: an agent cannot use it, though the UI has its driver open, nor save over it.
+        const passwordsBefore = tlsPg.seen.passwords.length;
+        const agentUse = await outcomeOf(t, 'db.schema.databases', { connectionId: saved.id }, 'mcp');
+        const agentQuery = await outcomeOf(t, 'db.query.run', { connectionId: saved.id, query: 'SELECT version()' }, 'mcp');
+        const agentById = await outcomeOf(t, 'db.connection.test', { id: saved.id }, 'mcp');
+        const agentDatabases = await outcomeOf(t, 'db.connection.databases', { id: saved.id }, 'mcp');
+        const agentCancel = await outcomeOf(t, 'db.query.cancel', { connectionId: saved.id }, 'mcp');
+        // Saving back what it read, renamed: the stored connection accepts any certificate, so that is refused too.
+        const agentRead = await outcomeOf(t, 'db.connection.get', { id: saved.id }, 'mcp');
+        const agentRename = await outcomeOf(t, 'db.connection.save', { connection: { ...(agentRead.result as DbConnectionSummary), name: 'tls postgres (agent)' } }, 'mcp', true);
+        const askedWrite = await askedOutcome(t, 'db.query.run', { connectionId: saved.id, query: 'DELETE FROM orders' });
+        const uiStill = await outcomeOf(t, 'db.schema.databases', { connectionId: saved.id });
+        check(
+          'db tls: an agent cannot use a connection that accepts any certificate, also while the UI has it open (no pooled driver handed over), nor save over it; a write is refused before the user is asked',
+          [agentUse, agentQuery, agentById, agentDatabases, agentCancel, agentRename, askedWrite].every(agentRefused) && !askedWrite.asked && uiStill.ok && tlsPg.seen.passwords.length === passwordsBefore,
+          { agentUse, agentQuery, agentById, agentDatabases, agentCancel, agentRename, askedWrite, uiStill, passwords: tlsPg.seen.passwords.length - passwordsBefore },
+        );
+
+        // A pull that turns the check off on a connection whose password is stored does not take the password along.
+        const pulledTo = await run<DbConnectionSummary>('db.connection.save', { connection: { ...draft, name: 'tls pulled' }, password: 'pg-secret' }, ws.id);
+        const handshakes = tlsPg.seen.tls;
+        const pulled = await pullChange(t, 'db-connections', pulledTo.id, { sslInsecure: true }, async () => (await run<DbConnectionSummary>('db.connection.get', { id: pulledTo.id }, ws.id)).sslInsecure === true);
+        const afterPull = await outcomeOf(t, 'db.connection.test', { id: pulledTo.id });
+        await run('db.connection.delete', { id: pulledTo.id }, ws.id);
+        check(
+          'db tls: a pulled change that sets "Accept any certificate" on a connection with a stored password is refused (secret-unbound) and nothing is dialled',
+          pulled && !afterPull.ok && afterPull.code === 'AUTH_REQUIRED' && afterPull.reason === 'secret-unbound' && tlsPg.seen.tls === handshakes,
+          { pulled, afterPull, handshakes: tlsPg.seen.tls - handshakes },
+        );
+
+        // Redis over TLS: the same check, the same option.
+        const redisDraft = { kind: 'redis', name: 'tls redis', host: '127.0.0.1', port: tlsRedis.port, ssl: true };
+        const redisDefault = await outcomeOf(t, 'db.connection.test', { connection: redisDraft, password: 'hunter2' });
+        const redisInsecure = await outcomeOf(t, 'db.connection.test', { connection: { ...redisDraft, sslInsecure: true }, password: 'hunter2' });
+        check('db tls: Redis over TLS refuses an untrusted certificate by default and connects with "Accept any certificate"', unverified(redisDefault) && redisInsecure.ok, { redisDefault, redisInsecure });
+
+        // A draft that leaves the option out keeps the stored value (so an agent's partial save cannot turn it off by
+        // omission), and an agent's save that turns it off is refused too: either way the user's setting stays.
+        const { sslInsecure: _leftOut, ...readWithoutFlag } = agentRead.result as DbConnectionSummary;
+        const agentPartial = await outcomeOf(t, 'db.connection.save', { connection: { ...readWithoutFlag, name: 'tls postgres partial' } }, 'mcp', true);
+        const agentOff = await outcomeOf(t, 'db.connection.save', { connection: { ...readWithoutFlag, name: 'tls postgres off', sslInsecure: false } }, 'mcp', true);
+        const keptFlag = await run<DbConnectionSummary>('db.connection.get', { id: saved.id }, ws.id);
+        const trustRefused = (o: Outcome) => !o.ok && o.code === 'INVALID_INPUT' && o.reason === 'tls-trust';
+        check(
+          'db tls: an agent draft that leaves "Accept any certificate" out keeps it (and is refused, the connection accepting any certificate), one that turns it off is refused, and the stored option stays',
+          agentRefused(agentPartial) && trustRefused(agentOff) && keptFlag.sslInsecure === true && keptFlag.name === 'tls postgres',
+          { agentPartial, agentOff, keptFlag: { sslInsecure: keptFlag.sslInsecure, name: keptFlag.name } },
+        );
+
+        // The option where TLS does not apply (a SQLite connection) does nothing: an agent is not refused for it, and a save clears it.
+        const sqliteFlagged = await pullChange(t, 'db-connections', sqlite.id, { ssl: true, sslInsecure: true, sslCa: 'x.pem' }, async () => (await run<DbConnectionSummary>('db.connection.get', { id: sqlite.id }, ws.id)).sslInsecure === true);
+        const agentOnSqlite = await outcomeOf(t, 'db.query.run', { connectionId: sqlite.id, query: 'SELECT 1 AS one' }, 'mcp');
+        const resaved = await run<DbConnectionSummary>('db.connection.save', { connection: await run<DbConnectionSummary>('db.connection.get', { id: sqlite.id }, ws.id) }, ws.id);
+        const sqliteDraftAgent = await outcomeOf(t, 'db.connection.test', { connection: { kind: 'sqlite', name: 'agent sqlite tls', file: ':memory:', ssl: true, sslInsecure: true } }, 'mcp', true);
+        check(
+          'db tls: "Accept any certificate" left on a SQLite connection refuses no agent call, and a save clears it with TLS and the CA file',
+          sqliteFlagged && agentOnSqlite.ok && sqliteDraftAgent.ok && resaved.ssl === false && resaved.sslInsecure === false && resaved.sslCa === '',
+          { sqliteFlagged, agentOnSqlite, sqliteDraftAgent, resaved: { ssl: resaved.ssl, sslInsecure: resaved.sslInsecure, sslCa: resaved.sslCa } },
+        );
+
+        // A CA file of the connection's own (a private or a provider's CA) is trusted on top of the default list.
+        const caDir = path.join(t.folder, 'tls-certs');
+        await fs.mkdir(caDir, { recursive: true });
+        const caFile = path.join(caDir, 'smoke-ca.pem');
+        await fs.copyFile(path.join(SMOKE_CERTS, 'ca.crt'), caFile);
+        await fs.copyFile(path.join(SMOKE_CERTS, 'ca.crt'), path.join(caDir, 'copy-ca.pem'));
+        const caDraft = { ...draft, name: 'tls postgres ca', sslCa: 'tls-certs/smoke-ca.pem' };
+        const caSaved = await run<DbConnectionSummary>('db.connection.save', { connection: caDraft, password: 'pg-secret' }, ws.id);
+        caConnectionId = caSaved.id;
+        const caTest = await outcomeOf(t, 'db.connection.test', { id: caSaved.id });
+        const caAbsolute = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: caFile }, password: 'pg-secret' });
+        const handshakesBefore = tlsPg.seen.tls;
+        const caMissing = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: 'tls-certs/missing.pem' }, password: 'pg-secret' });
+        const caOutside = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: '../outside-ca.pem' }, password: 'pg-secret' });
+        const caNotPem = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: 'data/smoke.db' }, password: 'pg-secret' });
+        const caNoHandshake = tlsPg.seen.tls === handshakesBefore;
+        const insecureWins = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: 'tls-certs/missing.pem', sslInsecure: true }, password: 'pg-secret' });
+        const caUnreadable = (o: Outcome, what: RegExp) => !o.ok && o.code === 'INVALID_INPUT' && o.reason === 'ssl-ca-unreadable' && what.test(o.message ?? '');
+        check(
+          'db tls: a connection with its CA file (relative to the project, or absolute) verifies a server that CA signed; a missing file, one outside the project or one with no certificate is a clear error before anything is dialled; "Accept any certificate" wins over the CA file',
+          caTest.ok && caAbsolute.ok && caUnreadable(caMissing, /cannot be read/) && caUnreadable(caOutside, /not a file in the project/) && caUnreadable(caNotPem, /no PEM certificate/) && caNoHandshake && insecureWins.ok,
+          { caTest, caAbsolute, caMissing, caOutside, caNotPem, caNoHandshake, insecureWins },
+        );
+
+        // An agent can use a connection with a CA file, but never sets, changes or drops one.
+        const agentCaUse = await outcomeOf(t, 'db.schema.databases', { connectionId: caSaved.id }, 'mcp');
+        const agentCaTest = await outcomeOf(t, 'db.connection.test', { id: caSaved.id }, 'mcp');
+        const agentCaRead = (await outcomeOf(t, 'db.connection.get', { id: caSaved.id }, 'mcp')).result as DbConnectionSummary;
+        const agentCaDraftTest = await outcomeOf(t, 'db.connection.test', { connection: { ...agentCaRead, sslCa: undefined } }, 'mcp', true);
+        const agentCaRename = await outcomeOf(t, 'db.connection.save', { connection: { ...agentCaRead, name: 'tls postgres ca (agent)' } }, 'mcp', true);
+        const agentCaChange = await outcomeOf(t, 'db.connection.save', { connection: { ...agentCaRead, sslCa: 'tls-certs/copy-ca.pem' } }, 'mcp', true);
+        const agentCaDrop = await outcomeOf(t, 'db.connection.save', { connection: { ...agentCaRead, sslCa: '' } }, 'mcp', true);
+        const agentCaNew = await outcomeOf(t, 'db.connection.save', { connection: { ...caDraft, name: 'agent ca' } }, 'mcp', true);
+        const agentCaNewTest = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: caFile }, password: 'pg-secret' }, 'mcp', true);
+        const askedCa = await askedOutcome(t, 'db.connection.save', { connection: { ...caDraft, name: 'agent ca asked' } });
+        const caStored = await run<DbConnectionSummary>('db.connection.get', { id: caSaved.id }, ws.id);
+        await run('db.connection.save', { connection: { ...caStored, name: 'tls postgres ca' } }, ws.id);
+        const agentCaMade = (await run<DbConnectionSummary[]>('db.connection.list', {}, ws.id)).filter((c) => c.name.startsWith('agent ca'));
+        check(
+          'db tls: an agent can use a connection with a CA file (and a draft of it that leaves the file out uses it), but cannot set, change or drop one, also with mutations allowed and before the user is asked',
+          agentCaUse.ok && agentCaTest.ok && agentCaDraftTest.ok && agentCaRename.ok && [agentCaChange, agentCaDrop, agentCaNew, agentCaNewTest, askedCa].every(trustRefused) && !askedCa.asked && caStored.sslCa === 'tls-certs/smoke-ca.pem' && agentCaMade.length === 0,
+          { agentCaUse, agentCaTest, agentCaDraftTest, agentCaRename, agentCaChange, agentCaDrop, agentCaNew, agentCaNewTest, askedCa, caStored: caStored.sslCa, agentCaMade: agentCaMade.length },
+        );
+
+        // The CA file's path and content are part of what the stored password is bound to: a swapped file or a pulled path asks for it again.
+        const listCa = () => outcomeOf(t, 'db.connection.databases', { id: caSaved.id });
+        const caListed = await listCa();
+        const beforeSwap = tlsPg.seen.tls;
+        await fs.copyFile(path.join(SMOKE_CERTS, 'client.crt'), caFile);
+        const swapped = await listCa();
+        const swapDialled = tlsPg.seen.tls !== beforeSwap;
+        await fs.copyFile(path.join(SMOKE_CERTS, 'ca.crt'), caFile);
+        const restored = await listCa();
+        const pulledCa = await pullChange(t, 'db-connections', caSaved.id, { sslCa: 'tls-certs/copy-ca.pem' }, async () => (await run<DbConnectionSummary>('db.connection.get', { id: caSaved.id }, ws.id)).sslCa === 'tls-certs/copy-ca.pem');
+        const afterCaPull = await listCa();
+        await pullChange(t, 'db-connections', caSaved.id, { sslCa: 'tls-certs/smoke-ca.pem' }, async () => (await run<DbConnectionSummary>('db.connection.get', { id: caSaved.id }, ws.id)).sslCa === 'tls-certs/smoke-ca.pem');
+        // The CA file is confirmed per machine on save, with or without a stored password: that refusal comes first.
+        const unbound = (o: Outcome) => !o.ok && o.code === 'AUTH_REQUIRED' && o.reason === 'ssl-ca-not-approved';
+        check(
+          'db tls: a CA file is trusted only as the user saved it, by path and content: a swapped file or a pulled change of the path is refused (ssl-ca-not-approved) before anything is dialled',
+          caListed.ok && unbound(swapped) && !swapDialled && restored.ok && pulledCa && unbound(afterCaPull),
+          { caListed, swapped, swapDialled, restored, pulledCa, afterCaPull },
+        );
+
+        // Through a command tunnel the certificate is checked against the server name (the host field), not 127.0.0.1.
+        const { fakeTsh } = t.fixtures;
+        const viaTunnel = (host: string, extra: Record<string, unknown> = {}) =>
+          outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, name: 'tls tunnel', host, port: 0, access: { type: 'command', command: `${fakeTsh.command} __forward {port} ${tlsPg.port}` }, ...extra }, password: 'pg-secret' });
+        const named = await viaTunnel('localhost');
+        const wrongName = await viaTunnel('db.example.test');
+        const legacy = await viaTunnel('127.0.0.1', { sslCa: '' });
+        check(
+          'db tls: through a command tunnel the certificate is checked against the server name; a wrong name is refused naming it, and one saved as 127.0.0.1 says to fill in the server name',
+          named.ok && unverified(wrongName) && /not issued for db\.example\.test/.test(wrongName.message ?? '') && unverified(legacy) && /Server name \(for the certificate\)/.test(legacy.message ?? ''),
+          { named, wrongName, legacy },
+        );
+
+        await run('db.connection.disconnect', { id: saved.id }, ws.id);
+        await run('db.connection.disconnect', { id: caSaved.id }, ws.id);
+      } finally {
+        await tlsPg.close();
+        await tlsRedis.close();
+      }
+    }
+
     check('mcp lists db tools', names.includes('db_query_run') && names.includes('db_redis_keys') && names.includes('db_table_rows'));
     const mcpRead = await rpc('tools/call', { name: 'db_query_run', arguments: { connectionId: sqlite.id, query: 'SELECT name FROM users ORDER BY id' } });
     const mcpRows = JSON.parse(mcpRead.result?.content?.[0]?.text ?? '[]') as DbQueryResult[];
@@ -1010,6 +1205,9 @@ export default definePart({
     return {
       after: async () => {
         await removeOrdered();
+        if (tlsConnectionId) await run('db.connection.delete', { id: tlsConnectionId }, ws.id).catch(() => {});
+        if (caConnectionId) await run('db.connection.delete', { id: caConnectionId }, ws.id).catch(() => {});
+        await fs.rm(path.join(t.folder, 'tls-certs'), { recursive: true, force: true });
         await fakePg.close();
       },
       ui: async (u) => {
@@ -1419,6 +1617,87 @@ export default definePart({
           await until(() => js(`Boolean([...document.querySelectorAll('[data-testid=db-database-error]')].find((e) => e.offsetParent !== null))`) as Promise<boolean>, 15000);
           const listError = await js(`[...document.querySelectorAll('[data-testid=db-database-error]')].find((e) => e.offsetParent !== null)?.textContent.trim() ?? null`);
           check('ui: a server that cannot be reached says so under the field, with no menu', typeof listError === 'string' && listError.length > 0 && (await js(`document.querySelectorAll('[data-testid=db-database-option]').length`)) === 0, listError);
+          await js(`(() => { const tab = document.querySelector('[data-testid=tab][aria-selected=true] [aria-label="Close tab"]'); if (tab) tab.click(); })()`);
+          await wait(300);
+          await js(`[...document.querySelectorAll('[role=dialog] button, [data-testid=dialog] button')].find((b) => /discard|don.t save|close/i.test(b.textContent))?.click()`);
+          await wait(200);
+        }
+        // TLS in the connection form: "Accept any certificate" sits under Use TLS, only while TLS is on, with a warning when ticked.
+        {
+          await js(`[...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.title || '').includes('Databases'))?.click()`);
+          await wait(300);
+          await js(`[...document.querySelectorAll('[data-testid=db-connection-row]')].find((r) => r.textContent.includes('tls postgres') && !r.textContent.includes('tls postgres ca'))?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 200, clientY: 200 }))`);
+          await wait(150);
+          await js(`[...document.querySelectorAll('[data-testid=context-menu] button')].find((b) => b.textContent.includes('Edit connection'))?.click()`);
+          const visible = (testId: string) => `[...document.querySelectorAll('[data-testid=${testId}]')].find((e) => e.offsetParent !== null)`;
+          await until(() => js(`Boolean(${visible('db-ssl-insecure')})`) as Promise<boolean>, 4000);
+          const ticked = await js(`${visible('db-ssl-insecure')}?.checked ?? null`);
+          const label = await js(`${visible('db-ssl-insecure')}?.closest('label')?.textContent.trim() ?? null`);
+          const warning = await js(`${visible('db-ssl-insecure-warning')}?.textContent.trim() ?? null`);
+          await shot('08g-db-tls-accept-any-certificate');
+          // TLS off hides the option and clears it; TLS on again shows it unticked, and ticking it back leaves the form as saved.
+          await js(`${visible('db-ssl')}?.click()`);
+          await wait(150);
+          const hiddenWithoutTls = await js(`!${visible('db-ssl-insecure')}`);
+          await js(`${visible('db-ssl')}?.click()`);
+          await wait(150);
+          const untickedAgain = await js(`${visible('db-ssl-insecure')}?.checked ?? null`);
+          await js(`${visible('db-ssl-insecure')}?.click()`);
+          await wait(150);
+          const dirty = await js(`[...document.querySelectorAll('button[title="Ctrl+S"]')].find((b) => b.offsetParent !== null)?.textContent.trim()`);
+          check(
+            'ui: the connection form shows "Accept any certificate (not verified)" under Use TLS with a warning when ticked, hides and clears it without TLS',
+            ticked === true && label === 'Accept any certificate (not verified)' && typeof warning === 'string' && /Agents cannot use this connection/.test(warning) && hiddenWithoutTls === true && untickedAgain === false && dirty === 'Save',
+            { ticked, label, warning, hiddenWithoutTls, untickedAgain, dirty },
+          );
+          await js(`(() => { const tab = document.querySelector('[data-testid=tab][aria-selected=true] [aria-label="Close tab"]'); if (tab) tab.click(); })()`);
+          await wait(300);
+        }
+        // The CA file under Use TLS, the password hint when TLS settings a stored password is bound to change, and the
+        // server name a command tunnel's certificate is checked against.
+        if (caConnectionId) {
+          const visible = (testId: string) => `[...document.querySelectorAll('[data-testid=${testId}]')].find((e) => e.offsetParent !== null)`;
+          await js(`[...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.title || '').includes('Databases'))?.click()`);
+          await wait(300);
+          await js(`[...document.querySelectorAll('[data-testid=db-connection-row]')].find((r) => r.textContent.includes('tls postgres ca'))?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 200, clientY: 200 }))`);
+          await wait(150);
+          await js(`[...document.querySelectorAll('[data-testid=context-menu] button')].find((b) => b.textContent.includes('Edit connection'))?.click()`);
+          await until(() => js(`Boolean(${visible('db-ssl-ca-path')})`) as Promise<boolean>, 4000);
+          const caPath = await js(`${visible('db-ssl-ca-path')}?.value ?? null`);
+          const hintBefore = await js(`Boolean(${visible('db-password-again')})`);
+          await shot('08h-db-tls-ca-file');
+          // Accepting any certificate: the CA field is disabled (that wins), and the stored password must be typed again.
+          await js(`${visible('db-ssl-insecure')}?.click()`);
+          await wait(150);
+          const caDisabled = await js(`${visible('db-ssl-ca-path')}?.disabled ?? null`);
+          const hint = await js(`${visible('db-password-again')}?.textContent.trim() ?? null`);
+          await js(`[...document.querySelectorAll('button')].find((b) => b.offsetParent !== null && b.textContent.trim() === 'Test')?.click()`);
+          await until(() => js(`[...document.querySelectorAll('[role=status]')].some((e) => e.offsetParent !== null && /to test them/.test(e.textContent))`) as Promise<boolean>, 8000);
+          const testMessage = await js(`[...document.querySelectorAll('[role=status]')].find((e) => e.offsetParent !== null && /to test them/.test(e.textContent))?.textContent.trim() ?? null`);
+          await shot('08i-db-tls-password-again');
+          check(
+            'ui: the connection form shows the CA file under Use TLS, disables it while any certificate is accepted, and says to enter the password again (also on Test) when TLS settings a stored password is bound to changed',
+            caPath === 'tls-certs/smoke-ca.pem' && hintBefore === false && caDisabled === true && hint === 'These TLS settings changed: enter the password again' && testMessage === 'These TLS settings changed: enter the password again to test them.',
+            { caPath, hintBefore, caDisabled, hint, testMessage },
+          );
+          // A command tunnel with TLS: the server name field (the host, kept), and its note.
+          await js(`${visible('db-ssl-insecure')}?.click()`);
+          await wait(100);
+          if (!(await js(`Boolean(${visible('db-access')})`))) await js(`${visible('db-access-toggle')}?.click()`);
+          await wait(100);
+          await js(`(() => { const s = ${visible('db-access')}; if (s) { s.value = 'command'; s.dispatchEvent(new Event('change', { bubbles: true })); } })()`);
+          await until(() => js(`Boolean(${visible('db-tls-server-name')})`) as Promise<boolean>, 4000);
+          const serverName = await js(`${visible('db-tls-server-name')}?.querySelector('input')?.value ?? null`);
+          const serverLabel = await js(`${visible('db-tls-server-name')}?.querySelector('label')?.textContent.trim() ?? null`);
+          const serverNote = await js(`${visible('db-tls-server-name')}?.querySelector('p')?.textContent.trim() ?? null`);
+          await js(`${visible('db-tls-server-name')}?.scrollIntoView({ block: 'center' })`);
+          await wait(100);
+          await shot('08j-db-tls-tunnel-server-name');
+          check(
+            'ui: with a command tunnel and TLS the form asks for the server name the certificate is checked against, keeping the host, and says the tunnel is dialled on 127.0.0.1',
+            serverName === '127.0.0.1' && serverLabel === 'Server name (for the certificate)' && typeof serverNote === 'string' && /dialled on 127\.0\.0\.1/.test(serverNote) && /password again/.test(serverNote),
+            { serverName, serverLabel, serverNote },
+          );
           await js(`(() => { const tab = document.querySelector('[data-testid=tab][aria-selected=true] [aria-label="Close tab"]'); if (tab) tab.click(); })()`);
           await wait(300);
           await js(`[...document.querySelectorAll('[role=dialog] button, [data-testid=dialog] button')].find((b) => /discard|don.t save|close/i.test(b.textContent))?.click()`);

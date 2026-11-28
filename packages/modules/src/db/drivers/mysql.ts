@@ -1,6 +1,7 @@
-import { DB_QUERY_CANCELLED, QuiverError, assertOneStatement, qualifiedName, quoteIdentifier, splitStatements, tableFilterClause, type DbColumn, type DbConnection, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
+import { DB_QUERY_CANCELLED, QuiverError, assertOneStatement, qualifiedName, quoteIdentifier, splitStatements, tableFilterClause, type DbColumn, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
 import { Types } from 'mysql2';
 import { createConnection, type Connection, type FieldPacket } from 'mysql2/promise';
+import { explainTlsFailure, mysqlDial, type DialConnection } from './tls';
 import { columnsEntry, emptyResult, normalizeValue, type Driver, type RunOptions, type TableRowsOptions } from './types';
 
 const TYPE_NAMES = Types as unknown as Record<number, string>;
@@ -24,20 +25,20 @@ export class MySqlDriver implements Driver {
   private selectLimit = 0;
 
   constructor(
-    private readonly config: DbConnection,
+    private readonly config: DialConnection,
     private readonly password: string,
   ) {
     this.currentDb = config.database || null;
   }
 
   private connectionOptions() {
+    const port = this.config.port || 3306;
     return {
-      host: this.config.host,
-      port: this.config.port || 3306,
+      ...mysqlDial(this.config, port),
+      port,
       user: this.config.user || 'root',
       password: this.password,
       database: this.config.database || undefined,
-      ssl: this.config.ssl ? { rejectUnauthorized: false } : undefined,
       connectTimeout: 10_000,
       dateStrings: true,
       supportBigNumbers: true,
@@ -49,7 +50,12 @@ export class MySqlDriver implements Driver {
   }
 
   async connect(): Promise<void> {
-    const conn = await createConnection(this.connectionOptions());
+    let conn: Connection;
+    try {
+      conn = await createConnection(this.connectionOptions());
+    } catch (err) {
+      throw explainTlsFailure(err, this.config) ?? err;
+    }
     conn.on('error', () => {
       this.dead = true;
     });
