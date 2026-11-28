@@ -6,10 +6,12 @@ import { createServer, type Socket } from 'node:net';
  * public alone by default) as plain queries, and the catalog queries behind db.schema.table as prepared ones, about one
  * table, whichever is asked for. `missing` databases answer 3D000 (does not exist), `denied` ones 42501. Columns carry
  * the type a real server gives them: `array_agg` of a `name` column is `name[]` unless cast, which pg leaves as the
- * text `{a,b}`.
+ * text `{a,b}`. A table's rows (db.table.rows: `SELECT * FROM …`, its COUNT and its estimate) come back only as prepared
+ * statements, the way a real server refuses more than one statement in one. `seen.queries` has every query with the
+ * protocol it came by: `simple` (Query, any number of statements) or `extended` (Parse, exactly one).
  */
 export async function startFakePostgres(options: { password: string; databases: string[]; schemas?: string[]; missing?: string[]; denied?: string[] }) {
-  const seen: { connects: { database: string; user: string }[]; passwords: string[] } = { connects: [], passwords: [] };
+  const seen: { connects: { database: string; user: string }[]; passwords: string[]; queries: { mode: 'simple' | 'extended'; sql: string }[] } = { connects: [], passwords: [], queries: [] };
   const sockets = new Set<Socket>();
 
   const message = (type: string, body: Buffer) => {
@@ -87,6 +89,10 @@ export async function startFakePostgres(options: { password: string; databases: 
         ['items_order_fk', 'public', 'items', 'public', 'orders', '{tenant_id,order_id}', '{tenant_id,id}', 'f'],
       ]);
     }
+    // A table's rows: two of them, one matching any filter (the fake does not evaluate it).
+    if (/^SELECT \* FROM /.test(sql)) return resultSet([['id', TEXT], ['name', TEXT]], [['1', 'Ada']]);
+    if (/^SELECT COUNT\(\*\) FROM /.test(sql)) return resultSet([['count', TEXT]], [['1']]);
+    if (/^SELECT reltuples FROM pg_class/.test(sql)) return resultSet([['reltuples', TEXT]], [['2']]);
     return null;
   };
 
@@ -127,7 +133,9 @@ export async function startFakePostgres(options: { password: string; databases: 
         return authenticated();
       }
       if (type === 'Q') {
-        const sql = body.toString('utf8');
+        const sql = body.toString('utf8').replace(/\0$/, '');
+        seen.queries.push({ mode: 'simple', sql });
+        if (/FROM pg_type/.test(sql)) return void socket.write(Buffer.concat([resultSet([['oid', TEXT], ['typname', TEXT]], [['25', 'text']]), ready]));
         if (/pg_database/.test(sql)) return void socket.write(rows('datname', options.databases));
         if (/FROM pg_namespace/.test(sql)) return void socket.write(rows('nspname', options.schemas ?? ['public']));
         if (/version\(\)/.test(sql)) return void socket.write(rows('version', ['PostgreSQL 16.0-fake']));
@@ -137,6 +145,7 @@ export async function startFakePostgres(options: { password: string; databases: 
       if (type === 'P') {
         const nameEnd = body.indexOf(0);
         prepared = body.subarray(nameEnd + 1, body.indexOf(0, nameEnd + 1)).toString('utf8');
+        seen.queries.push({ mode: 'extended', sql: prepared });
         return void socket.write(message('1', Buffer.alloc(0)));
       }
       if (type === 'B') return void socket.write(message('2', Buffer.alloc(0)));

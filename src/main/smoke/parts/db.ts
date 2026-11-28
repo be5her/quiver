@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { parseConnectionUrl } from '@quiver/core';
+import { parseConnectionUrl, sqlLiteral } from '@quiver/core';
 import type { DbConnectionSummary, DbExportResult, DbSchemaMatch, DbTableApplyResult, DbTableColumns, DbConnectionTest, DbHistoryEntry, DbQueryResult, DbTable, DbTableDetail, RedisInfo, DbTableRows, RedisKeyDetail, RedisScanResult, SavedQuery } from '@quiver/core';
 import { startFakePostgres } from '../fake-postgres';
 import { askedOutcome, definePart, outcomeOf, pullChange, scratchProject, secretBindings, until, type Outcome } from '../part';
@@ -839,6 +839,169 @@ export default definePart({
     await run('db.connection.delete', { id: joiner.id }, ws.id);
     const orderAfterDelete = (await run<{ value: string[] | null }>('workspace.state.get', { key: 'db.connectionOrder' }, ws.id)).value ?? [];
     check('db: deleting a connection drops its place in the manual order and keeps the others', !orderAfterDelete.includes(joiner.id) && orderAfterDelete.slice(0, 3).join() === [ordered.b.id, ordered.c.id, ordered.a.id].join(), orderAfterDelete);
+    // ---------- the table browser's filter: one read-only expression ----------
+    // The filter goes into WHERE (…) as one balanced expression, for everyone; an agent's must also only read, as every
+    // engine reads it, or it is refused (not gated) before anything is sent. The fake PostgreSQL records every query and
+    // the protocol it came by: a table read goes as one prepared statement (extended), which a server never runs two of.
+    {
+      const agentRows = (where: string, allow = false) => outcomeOf(t, 'db.table.rows', { connectionId: pgSaved.id, table: 'orders', where }, 'mcp', allow);
+      const agentExport = (where: string, allow = true) => outcomeOf(t, 'db.export', { connectionId: pgSaved.id, format: 'csv', table: 'orders', where }, 'mcp', allow);
+      const stacked = 'true; DELETE FROM users; --';
+      const quotedWrite = `"pg_sleep"(10) IS NULL OR pg_catalog."pg_read_file"('/etc/passwd') IS NOT NULL`;
+      const eatsLimit = '1=1 --';
+      // A dollar-quote tag longer than 63 characters once hid the call from the tokenizer; a row lock in a subquery is a write too.
+      const tag = '$' + 'a'.repeat(63) + '$';
+      const longTag = `${tag}'${tag} IS NOT NULL AND pg_sleep(5) IS NOT NULL AND ${tag}'${tag} IS NOT NULL`;
+      const lockingSubquery = 'EXISTS (SELECT 1 FROM users FOR UPDATE)';
+      const queriesBefore = fakePg.seen.queries.length;
+      const refusedRows: Outcome[] = [];
+      for (const [where, allow] of [[stacked, false], [stacked, true], [quotedWrite, false], [quotedWrite, true], ['(@x := 1) = 1', false], [longTag, true], [lockingSubquery, true]] as const) refusedRows.push(await agentRows(where, allow));
+      const refusedExports = [await agentExport(stacked), await agentExport(quotedWrite), await agentExport(stacked, false)];
+      const askedExport = await askedOutcome(t, 'db.export', { connectionId: pgSaved.id, format: 'csv', table: 'orders', where: stacked });
+      const eaten = [await agentRows(eatsLimit), await agentExport(eatsLimit), await agentRows('a = 1) OR (1 = 1', true)];
+      const sentWhileRefused = fakePg.seen.queries.slice(queriesBefore);
+      check(
+        'db agent filter: an agent table filter with a stacked statement, a quoted writing function, a variable assignment, a call behind a long dollar-quote tag or a FOR UPDATE subquery is refused (also with mutations allowed, and for db.export before the user is asked), one that comments out the LIMIT or escapes the parenthesis is INVALID_INPUT, and nothing reaches the server',
+        refusedRows.every((o) => !o.ok && o.code === 'MUTATION_BLOCKED' && o.reason === 'filter-not-read') &&
+          refusedExports.every((o) => !o.ok && o.code === 'MUTATION_BLOCKED') &&
+          !askedExport.ok && !askedExport.asked &&
+          eaten.every((o) => !o.ok && o.code === 'INVALID_INPUT' && o.reason === 'filter-invalid') &&
+          sentWhileRefused.length === 0,
+        { refusedRows, refusedExports, askedExport, eaten, sentWhileRefused },
+      );
+      const plainBefore = fakePg.seen.queries.length;
+      const plain = await agentRows("name = 'Ada'");
+      const plainExport = await outcomeOf(t, 'db.export', { connectionId: pgSaved.id, format: 'csv', table: 'orders', where: "name = 'Ada'" }, 'mcp');
+      const reads = fakePg.seen.queries.slice(plainBefore).filter((q) => /^SELECT (\*|COUNT\(\*\)) FROM "public"\."orders"/.test(q.sql));
+      check(
+        'db agent filter: a plain filter works for an agent, composed as WHERE (…) and sent as one prepared statement (extended protocol), the count too',
+        plain.ok && (plain.result as DbTableRows).rows.length === 1 && plainExport.ok && reads.length === 4 && reads.every((q) => q.mode === 'extended' && q.sql.includes(`WHERE (name = 'Ada')`)),
+        { plain, plainExport: plainExport.ok || plainExport.message, reads },
+      );
+      // "Filter by this value" on a value ending in a backslash: the literal it builds is one string to PostgreSQL by default.
+      const backslashWhere = `name = ${sqlLiteral('postgres', 'Ada\\')}`;
+      const backslashBefore = fakePg.seen.queries.length;
+      const backslash = await outcomeOf(t, 'db.table.rows', { connectionId: pgSaved.id, table: 'orders', where: backslashWhere });
+      const backslashSent = fakePg.seen.queries.slice(backslashBefore).filter((q) => q.sql.includes(`WHERE (${backslashWhere})`));
+      check(
+        "db filter: the UI filters the fake PostgreSQL by a value ending in a backslash, written as Filter by value writes it (name = 'Ada\\'), and it is sent as WHERE (…)",
+        backslashWhere === "name = 'Ada\\'" && backslash.ok && (backslash.result as DbTableRows).rows.length === 1 && backslashSent.length >= 1,
+        { backslashWhere, backslash: backslash.ok ? backslash.result : backslash, backslashSent },
+      );
+      const usersBefore = (await run<DbTableRows>('db.table.rows', { connectionId: sqlite.id, table: 'users' }, ws.id)).total;
+      const uiBad = [await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users', where: eatsLimit }), await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users', where: 'id = 1) OR (1 = 1' }), await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users', where: "1 = 1; DELETE FROM users" })];
+      const uiFine = await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users', where: "name = 'Ada' OR name = 'a)b -- c'", orderBy: 'id' });
+      const uiNames = [await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: '' }), await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users\u0000x' }), await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users', orderBy: '' })];
+      const usersLeft = await run<DbTableRows>('db.table.rows', { connectionId: sqlite.id, table: 'users' }, ws.id);
+      check(
+        'db filter: the UI gets INVALID_INPUT for a filter that is not one balanced expression (nothing runs), and still filters normally with ) and -- inside strings; an empty or NUL table or column name is INVALID_INPUT',
+        uiBad.every((o) => !o.ok && o.code === 'INVALID_INPUT') && uiFine.ok && (uiFine.result as DbTableRows).rows.length === 1 && uiNames.every((o) => !o.ok && o.code === 'INVALID_INPUT') && usersLeft.total === usersBefore,
+        { uiBad, uiFine: uiFine.ok ? uiFine.result : uiFine.message, uiNames, usersLeft: usersLeft.total },
+      );
+    }
+
+    // ---------- SQLite files: agents stay inside the project, a committed file outside it needs the user ----------
+    {
+      const project = await scratchProject(t, 'db-sqlite-path');
+      const outsideDir = await fs.mkdtemp(path.join(t.hooksFolder, 'db-sqlite-outside-'));
+      const outsideDb = path.join(outsideDir, 'outside.db');
+      try {
+        await fs.mkdir(path.join(project.folder, 'data'), { recursive: true });
+        await fs.writeFile(path.join(project.folder, '.env'), 'SMOKE_SQLITE=data/var.db\n');
+        let opened = await project.reopen();
+        const as = async (caller: 'ui' | 'mcp', id: string, input: unknown, allow = false): Promise<Outcome> => {
+          const before = structuredClone(host.config.get().mcp);
+          if (allow) await run('config.update', { patch: { mcp: { ...before, permissions: { mode: 'allow', rules: [] } } } }, null);
+          try {
+            const out = await host.invoke(id, input, { caller, workspaceId: opened.id });
+            return out.ok ? { ok: true, result: out.result } : { ok: false, code: out.error.code, message: out.error.message, reason: (out.error.details as { reason?: unknown } | undefined)?.reason };
+          } finally {
+            if (allow) await run('config.update', { patch: { mcp: before } }, null);
+          }
+        };
+        const exists = (p: string) => fs.stat(p).then(() => true, () => false);
+        // Made by the user (anywhere), so the agent's read-only checks below have files to open.
+        await run('db.connection.test', { connection: { kind: 'sqlite', name: 'make inside', file: 'data/inside.db' } }, opened.id);
+        const sqliteDraft = (file: string, extra: Record<string, unknown> = {}) => ({ kind: 'sqlite', name: 'agent sqlite', file, readOnly: true, ...extra });
+        const outsideRel = path.relative(project.folder, outsideDb);
+        const refusedPaths = [
+          await as('mcp', 'db.connection.save', { connection: sqliteDraft(outsideDb) }, true),
+          await as('mcp', 'db.connection.test', { connection: sqliteDraft(outsideDb) }, true),
+          await as('mcp', 'db.connection.save', { connection: sqliteDraft(outsideRel) }, true),
+          await as('mcp', 'db.connection.test', { connection: sqliteDraft('data/../../outside.db') }, true),
+          await as('mcp', 'db.connection.save', { connection: sqliteDraft('.quiver/local/db-secrets.json') }, true),
+          await as('mcp', 'db.connection.databases', { connection: sqliteDraft(outsideDb) }, true),
+          // Asked about (the file does not exist yet): refused before the user is asked.
+          await askedOutcome(t, 'db.connection.save', { connection: sqliteDraft(outsideDb) }, opened.id),
+        ];
+        const uri = await as('ui', 'db.connection.test', { connection: sqliteDraft(`file:${outsideDb}?mode=ro`) });
+        check(
+          'db sqlite: an agent saving or testing a SQLite connection with an absolute path outside the project, a .. path or one under .quiver is refused (also with mutations allowed); a file: URI is refused for everyone',
+          refusedPaths.every((o) => !o.ok && o.code === 'INVALID_INPUT' && o.reason === 'path-refused' && !('asked' in o && o.asked)) && !uri.ok && uri.code === 'INVALID_INPUT' && !(await exists(outsideDb)),
+          { refusedPaths, uri },
+        );
+        const inside = await as('mcp', 'db.connection.save', { connection: sqliteDraft('data/inside.db') });
+        const insideTest = inside.ok ? await as('mcp', 'db.connection.test', { id: (inside.result as DbConnectionSummary).id }) : inside;
+        const created = await as('mcp', 'db.connection.save', { connection: { kind: 'sqlite', name: 'agent new', file: 'data/new-agent.db', readOnly: false } });
+        const createdTest = await as('mcp', 'db.connection.test', { connection: { kind: 'sqlite', name: 'agent new', file: 'data/new-agent.db', readOnly: true } });
+        check(
+          'db sqlite: an agent may save and test a read-only connection to a file in the project; a writable or new file is MUTATION_BLOCKED for a read-only agent, and nothing is created',
+          inside.ok && insideTest.ok && !created.ok && created.code === 'MUTATION_BLOCKED' && !createdTest.ok && createdTest.code === 'MUTATION_BLOCKED' && !(await exists(path.join(project.folder, 'data', 'new-agent.db'))),
+          { inside, insideTest, created, createdTest },
+        );
+        // A {{variable}} the agent saved pointing inside, then pointed outside: refused at connect time, for everyone.
+        const templated = await as('mcp', 'db.connection.save', { connection: sqliteDraft('{{SMOKE_SQLITE}}', { readOnly: false }) }, true);
+        const templatedId = templated.ok ? (templated.result as DbConnectionSummary).id : '';
+        const templatedFirst = await as('mcp', 'db.schema.tables', { connectionId: templatedId });
+        await fs.writeFile(path.join(project.folder, '.env'), `SMOKE_SQLITE=${outsideDb}\n`);
+        opened = await project.reopen();
+        const templatedDraft = await as('mcp', 'db.connection.test', { connection: sqliteDraft('{{SMOKE_SQLITE}}') }, true);
+        const templatedSave = await as('mcp', 'db.connection.save', { connection: { id: templatedId, kind: 'sqlite', name: 'agent sqlite renamed', file: '{{SMOKE_SQLITE}}' } }, true);
+        const templatedAgent = await as('mcp', 'db.schema.tables', { connectionId: templatedId });
+        const templatedUi = await as('ui', 'db.schema.tables', { connectionId: templatedId });
+        check(
+          'db sqlite: a {{variable}} an agent saved inside the project and then pointed outside is refused, as a draft, a save and at connect time (sqlite-path-not-approved, for the UI too)',
+          templated.ok && templatedFirst.ok && !templatedDraft.ok && templatedDraft.reason === 'path-refused' && !templatedSave.ok && templatedSave.reason === 'path-refused' &&
+            !templatedAgent.ok && templatedAgent.reason === 'sqlite-path-not-approved' && !templatedUi.ok && templatedUi.reason === 'sqlite-path-not-approved' && !(await exists(outsideDb)),
+          { templated, templatedFirst, templatedDraft, templatedSave, templatedAgent, templatedUi },
+        );
+        // A connection planted in .quiver/db-connections/ pointing outside: refused for everyone until the user saves or tests it here.
+        const planted = { id: 'planted-sqlite', name: 'planted sqlite', kind: 'sqlite', file: outsideDb, readOnly: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+        await project.plant('db-connections', planted);
+        opened = await project.reopen();
+        const plantedUi = await as('ui', 'db.schema.tables', { connectionId: planted.id });
+        const plantedAgent = await as('mcp', 'db.query.run', { connectionId: planted.id, query: 'SELECT 1' });
+        const plantedMessage = plantedUi.ok ? '' : (plantedUi.message ?? '');
+        const userTest = await as('ui', 'db.connection.test', { id: planted.id });
+        const approvedUi = await as('ui', 'db.schema.tables', { connectionId: planted.id });
+        const approvedAgent = await as('mcp', 'db.query.run', { connectionId: planted.id, query: 'SELECT 1' });
+        check(
+          'db sqlite: a committed connection to a file outside the project is refused for the UI and agents (sqlite-path-not-approved) until the user tests or saves it here, then opens for both',
+          !plantedUi.ok && plantedUi.reason === 'sqlite-path-not-approved' && /save or test it/.test(plantedMessage) && !plantedAgent.ok && plantedAgent.reason === 'sqlite-path-not-approved' &&
+            userTest.ok && approvedUi.ok && approvedAgent.ok && (await project.approvals()).keys.some((k) => k.endsWith(':db-sqlite-path:planted-sqlite')),
+          { plantedUi, plantedAgent, userTest, approvedUi, approvedAgent, approvals: (await project.approvals()).keys },
+        );
+        // An agent's SQL never opens another file: ATTACH and VACUUM INTO are refused, with mutations allowed and before the user is asked.
+        const attachOutside = path.join(outsideDir, 'attached.db');
+        const insideId = inside.ok ? (inside.result as DbConnectionSummary).id : '';
+        const attach = await as('mcp', 'db.query.run', { connectionId: insideId, query: `ATTACH DATABASE '${attachOutside}' AS x` }, true);
+        const vacuum = await as('mcp', 'db.query.run', { connectionId: insideId, query: `SELECT 1; VACUUM INTO '${attachOutside}'` }, true);
+        const exportAttach = await as('mcp', 'db.export', { connectionId: insideId, format: 'csv', query: `ATTACH '${attachOutside}' AS x` }, true);
+        const tempStore = await as('mcp', 'db.query.run', { connectionId: insideId, query: `PRAGMA temp_store_directory = '${outsideDir}'` }, true);
+        check(
+          'db sqlite: an agent ATTACH DATABASE, VACUUM INTO or PRAGMA temp_store_directory on a SQLite connection is refused, also with mutations allowed, and no file appears',
+          !attach.ok && attach.reason === 'sqlite-file-statement' && !vacuum.ok && vacuum.reason === 'sqlite-file-statement' && !exportAttach.ok && exportAttach.reason === 'sqlite-file-statement' &&
+            !tempStore.ok && tempStore.reason === 'sqlite-file-statement' && !(await exists(attachOutside)),
+          { attach, vacuum, exportAttach, tempStore },
+        );
+        await run('db.connection.delete', { id: planted.id }, opened.id);
+        check('db sqlite: deleting the connection drops its file approval', !(await project.approvals()).keys.some((k) => k.endsWith(':db-sqlite-path:planted-sqlite')), (await project.approvals()).keys);
+      } finally {
+        await project.dispose();
+        await fs.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
     await run('db.connection.reorder', { connectionIds: [ordered.c.id, ordered.a.id, ordered.b.id] }, ws.id);
     const removeOrdered = async () => {
       for (const c of Object.values(ordered)) await run('db.connection.delete', { id: c.id }, ws.id).catch(() => {});

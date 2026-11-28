@@ -3,22 +3,23 @@ import { GrafanaRedisDriver } from './grafana-redis';
 import { MySqlDriver } from './mysql';
 import { PostgresDriver } from './postgres';
 import { RedisDriver } from './redis';
-import { SqliteDriver } from './sqlite';
+import { SqliteDriver, type SqliteDriverOptions } from './sqlite';
 import type { Driver } from './types';
 
 export type { Driver, RedisDriverApi, RunOptions, TableRowsOptions } from './types';
 export { normalizeValue } from './types';
 export { grafanaRedisDatasources } from './grafana-redis';
+export { sqliteFilePath } from './sqlite';
 
 /** One place to add a new database kind: implement `Driver`, add a case here, extend `DbKindSchema`. */
-export function createDriver(connection: DbConnection, password: string, workspacePath: string, host: HostApi): Driver {
+export function createDriver(connection: DbConnection, password: string, workspacePath: string, host: HostApi, sqlite: SqliteDriverOptions = {}): Driver {
   switch (connection.kind) {
     case 'mysql':
       return new MySqlDriver(connection, password);
     case 'postgres':
       return new PostgresDriver(connection, password);
     case 'sqlite':
-      return new SqliteDriver(connection, workspacePath);
+      return new SqliteDriver(connection, workspacePath, sqlite);
     case 'redis':
       return connection.access.type === 'grafana' ? new GrafanaRedisDriver(connection, host) : new RedisDriver(connection, password);
     default: {

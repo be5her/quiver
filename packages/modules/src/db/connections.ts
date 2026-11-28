@@ -24,11 +24,12 @@ import {
   withStableDynamics,
 } from '@quiver/core';
 import { agentSecretValues, resolveVariableMap } from '../api/env';
+import { agentPath, realPathOf } from '../api/paths';
 import { readEnvFile } from '../env/files';
 import { assertSecretBound } from '../secret-binding';
 import { getTeleport } from '../teleport/runtime';
 import type { TunnelSpec } from '../teleport/tunnels';
-import { createDriver, type Driver } from './drivers';
+import { createDriver, sqliteFilePath, type Driver } from './drivers';
 
 export const COLLECTIONS = {
   connections: 'db-connections',
@@ -130,6 +131,60 @@ export async function connectionVariables(ws: WorkspaceApi, host: HostApi): Prom
 /** A connection with its `{{variables}}` filled in, as the driver should dial it. */
 export async function resolvedConnection<T extends DbConnection>(connection: T, ws: WorkspaceApi, host: HostApi): Promise<T> {
   return { ...connection, ...resolveConnectionTemplate(connection, await connectionVariables(ws, host)) };
+}
+
+// ---------- the file of a SQLite connection ----------
+
+/**
+ * Where a SQLite connection's file (its `{{variables}}` resolved) really is: `:memory:`, or its real path (links
+ * followed), `inside` the project as `agentPath` judges it (not under `.git` or `.quiver`), else with the reason it is not.
+ */
+export async function sqlitePlace(file: string, ws: Pick<WorkspaceApi, 'path'>): Promise<{ file: string; inside: boolean; refused?: string }> {
+  const abs = sqliteFilePath(file, ws.path);
+  if (abs === ':memory:') return { file: abs, inside: true };
+  const placed = await agentPath(ws.path, abs);
+  if (placed.refused === undefined) return { file: placed.abs, inside: true };
+  return { file: await realPathOf(abs), inside: false, refused: placed.refused };
+}
+
+/** An agent's SQLite file outside the project folder, or in `.git` or `.quiver`. */
+export function agentSqliteRefusal(refused: string | undefined): QuiverError {
+  return new QuiverError('INVALID_INPUT', `Agents may only open SQLite files inside the project folder (not under .git or .quiver): ${refused ?? 'outside the project folder'}. The user can add the connection in Quiver.`, { reason: 'path-refused' });
+}
+
+/** What the approval of a SQLite file outside the project holds: its real path, `{{variables}}` resolved. Null for `:memory:`. */
+export async function sqliteAutoRunSpec(template: DbConnection, ws: WorkspaceApi, host: HostApi): Promise<{ file: string } | null> {
+  if (template.kind !== 'sqlite') return null;
+  const place = await sqlitePlace((await resolvedConnection(template, ws, host)).file, ws);
+  return place.file === ':memory:' ? null : { file: place.file };
+}
+
+/**
+ * Who opens a SQLite file: an agent's draft (only inside the project), the user's draft in the connection form
+ * (anywhere, as typed), or a stored connection, which comes from the project: inside it, or a file outside it the user
+ * opened on this machine (`db-sqlite-path`, recorded by a save or test from Quiver or the command line).
+ */
+export type SqliteOpener = 'agent' | 'user' | 'stored';
+
+/**
+ * The connection a SQLite driver opens: its file as a plain real path, checked for `opener` with its `{{variables}}`
+ * resolved (so a variable changed later cannot move it), and whether the driver may create folders outside the project.
+ */
+async function sqliteAccess(ws: WorkspaceApi, host: HostApi, template: DbConnection, resolved: DbConnection, opener: SqliteOpener): Promise<{ connection: DbConnection; confined: boolean }> {
+  if (resolved.kind !== 'sqlite') return { connection: resolved, confined: false };
+  const place = await sqlitePlace(resolved.file, ws);
+  if (!place.inside) {
+    if (opener === 'agent') throw agentSqliteRefusal(place.refused);
+    if (opener === 'stored' && !(host.autoRun && (await host.autoRun.isApproved(ws, 'db-sqlite-path', template.id, { file: place.file })))) {
+      throw new QuiverError(
+        'AUTH_REQUIRED',
+        // Says what the file is: outside the project, under .git or .quiver, reached through a link that leads out.
+        `The SQLite file of "${template.name}" is not a project file Quiver opens on its own (${place.refused ?? `${place.file} is outside the project folder`}), and it has not been opened on this machine. Open the connection, check the file, and save or test it to open it.`,
+        { reason: 'sqlite-path-not-approved', connectionId: template.id },
+      );
+    }
+  }
+  return { connection: { ...resolved, file: place.file }, confined: opener === 'agent' || place.inside };
 }
 
 // ---------- access: direct, Teleport tunnel, or a tunnel command ----------
@@ -302,10 +357,12 @@ export class DriverPool {
       pending = (async () => {
         const accessUser = connection.access.type === 'direct' || connection.access.type === 'grafana' ? null : key;
         const resolved = await resolvedConnection(connection, ws, host);
+        // Before any driver: a SQLite file outside the project only opens where the user opened it.
+        const sqlite = await sqliteAccess(ws, host, connection, resolved, 'stored');
         // Before any tunnel starts: a stored password only goes where it was saved for.
         const password = await storedPasswordFor(ws, host, connectionId, resolved);
-        const effective = await resolveAccess(resolved, host, key, { ws, template: connection });
-        const driver = createDriver(effective, password, ws.path, host);
+        const effective = await resolveAccess(sqlite.connection, host, key, { ws, template: connection });
+        const driver = createDriver(effective, password, ws.path, host, { confined: sqlite.confined });
         try {
           await driver.connect();
         } catch (err) {
@@ -382,15 +439,26 @@ export type DriverPassword = string | { storedFor: string };
 /**
  * Open a throwaway driver for an unsaved connection, e.g. the "Test" button in the editor. `userRan` says the user
  * runs this draft from the form themselves, so its tunnel command needs no earlier approval. A stored password is
- * only used while the draft points where it was saved for (`storedPasswordFor`).
+ * only used while the draft points where it was saved for (`storedPasswordFor`). `sqlite` says who opens a SQLite
+ * draft's file: `user` (the form, from Quiver or the command line) anywhere, an `agent` only inside the project.
  */
-export async function withTemporaryDriver<T>(connection: DbConnection, password: DriverPassword, ws: WorkspaceApi, host: HostApi, fn: (driver: Driver) => Promise<T>, userRan = false): Promise<T> {
+export async function withTemporaryDriver<T>(
+  connection: DbConnection,
+  password: DriverPassword,
+  ws: WorkspaceApi,
+  host: HostApi,
+  fn: (driver: Driver) => Promise<T>,
+  userRan = false,
+  sqlite: Exclude<SqliteOpener, 'stored'> = 'agent',
+): Promise<T> {
   const user = `temp/${newId()}`;
   const workspacePath = ws.path;
   const resolved = await resolvedConnection(connection, ws, host);
+  // Checked with the variables resolved as they are now, before any driver exists.
+  const opened = await sqliteAccess(ws, host, connection, resolved, sqlite);
   const secret = typeof password === 'string' ? password : await storedPasswordFor(ws, host, password.storedFor, resolved);
-  const effective = await resolveAccess(resolved, host, user, { ws, template: connection, userRan });
-  const driver = createDriver(effective, secret, workspacePath, host);
+  const effective = await resolveAccess(opened.connection, host, user, { ws, template: connection, userRan });
+  const driver = createDriver(effective, secret, workspacePath, host, { confined: opened.confined });
   try {
     await driver.connect();
     return await fn(driver);

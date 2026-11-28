@@ -43,7 +43,10 @@ import {
   withSecretsDropped,
   scriptAction,
   scriptIsReadOnly,
+  sqliteFileStatement,
   tableEditsAction,
+  tableFilterClause,
+  tableFilterIsRead,
   usesVariables,
   withSchemaFilter,
   type CommandContext,
@@ -63,17 +66,38 @@ import {
   type GrafanaRedisDatasource,
   type LogsSession,
   type SavedQuery,
+  type HostApi,
+  type SqlKind,
+  type SqliteFileStatement,
   type WorkspaceApi,
 } from '@quiver/core';
 import { z } from 'zod';
-import { approveAutoRun, forgetAutoRun } from '../auto-run';
+import { approveAutoRun, byUser, forgetAutoRun } from '../auto-run';
 import { bindSecret, forgetSecret } from '../secret-binding';
-import { COLLECTIONS, DriverPool, HISTORY_LOG, connectionOrder, explainAccessError, getConnection, hasPassword, listConnections, readPassword, resolvedConnection, tunnelAutoRunSpec, withTemporaryDriver, writePassword, type DriverPassword } from './connections';
+import {
+  COLLECTIONS,
+  DriverPool,
+  HISTORY_LOG,
+  agentSqliteRefusal,
+  connectionOrder,
+  explainAccessError,
+  getConnection,
+  hasPassword,
+  listConnections,
+  readPassword,
+  resolvedConnection,
+  sqliteAutoRunSpec,
+  sqlitePlace,
+  tunnelAutoRunSpec,
+  withTemporaryDriver,
+  writePassword,
+  type DriverPassword,
+} from './connections';
 import { agentSecretValues } from '../api/env';
 import { exportPath } from '../api/paths';
 import { grafanaSessions } from '../grafana/sessions';
 import { loginForUse } from '../teleport/runtime';
-import { grafanaRedisDatasources, type Driver, type RedisDriverApi } from './drivers';
+import { grafanaRedisDatasources, sqliteFilePath, type Driver, type RedisDriverApi } from './drivers';
 
 const pool = new DriverPool();
 
@@ -158,28 +182,120 @@ function dialled(c: DbConnection): Omit<DbConnection, 'id' | 'name' | 'productio
   return rest;
 }
 
-/**
- * Whether saving or testing `draft` would do what agents need mutations for: run a tunnel command
- * that is not the one already saved (it starts any process), point a connection whose password
- * is stored at another place without giving a password of its own (the stored one would be sent there),
- * or dial anything new with `{{variables}}` in it (they resolve from `.env` and the API environment's
- * secrets, which would be sent to wherever the draft points). A stored connection dialled as it is
- * saved, or only renamed, is none of these.
- */
-async function draftNeedsMutations(w: WorkspaceApi, given: DbConnectionDraft, password: string | undefined, clearPassword = false): Promise<boolean> {
+/** A draft as saving or testing it would have it: over the stored connection it names, the access an agent was shown kept. Null when it does not parse (the handler refuses it). */
+async function mergedDraft(w: WorkspaceApi, given: DbConnectionDraft): Promise<{ existing?: DbConnection; draft: DbConnectionDraft; next: DbConnection } | null> {
   const stored = given.id ? await w.store.get<DbConnection>(COLLECTIONS.connections, given.id) : undefined;
   const existing = stored ? DbConnectionSchema.parse(stored) : undefined;
   // The access exactly as an agent was shown it (URL credentials masked) is the stored one, as the save keeps it.
   const draft = existing && given.access && JSON.stringify(connectionForAgent(existing.access)) === JSON.stringify(given.access) ? { ...given, access: existing.access } : given;
   const parsed = DbConnectionSchema.safeParse({ ...(existing ?? newDbConnection(draft.kind)), ...draft, id: draft.id ?? 'draft', createdAt: 'draft', updatedAt: 'draft' });
-  // The handler refuses what does not parse.
-  if (!parsed.success) return false;
-  const next = parsed.data;
+  return parsed.success ? { existing, draft, next: parsed.data } : null;
+}
+
+/**
+ * Whether saving or testing `draft` would do what agents need mutations for: run a tunnel command
+ * that is not the one already saved (it starts any process), point a connection whose password
+ * is stored at another place without giving a password of its own (the stored one would be sent there),
+ * dial anything new with `{{variables}}` in it (they resolve from `.env` and the API environment's
+ * secrets, which would be sent to wherever the draft points), or open a SQLite file that may be written
+ * or created (not read-only, or not there yet). A stored connection dialled as it is saved, or only renamed,
+ * is none of the first three.
+ */
+async function draftNeedsMutations(w: WorkspaceApi, host: HostApi, given: DbConnectionDraft, password: string | undefined, clearPassword = false): Promise<boolean> {
+  const merged = await mergedDraft(w, given);
+  if (!merged) return false;
+  const { existing, draft, next } = merged;
+  if (next.kind === 'sqlite') {
+    let file: string;
+    try {
+      file = sqliteFilePath((await resolvedConnection(next, w, host)).file, w.path);
+    } catch {
+      // Refused by the handler.
+      return false;
+    }
+    if (file !== ':memory:' && (!next.readOnly || !(await fs.stat(file).then(() => true, () => false)))) return true;
+  }
   if (next.access.type === 'command' && !(existing?.access.type === 'command' && existing.access.command === next.access.command)) return true;
   if (usesVariables(dialled(next)).size && (!existing || JSON.stringify(dialled(existing)) !== JSON.stringify(dialled(next)))) return true;
   if (!draft.id || password !== undefined || clearPassword || !(await hasPassword(w, draft.id))) return false;
   return !existing || passwordTarget(existing) !== passwordTarget(next);
 }
+
+/**
+ * An agent's SQLite draft opens files inside the project only (not under `.git` or `.quiver`), its `{{variables}}`
+ * resolved as they are now: refused before the user is asked, and again in the handler, whatever the permissions.
+ * The driver checks once more when it opens the file, so a variable changed in between cannot move it.
+ */
+async function refuseAgentSqliteDraft(ctx: CommandContext, given: DbConnectionDraft | undefined): Promise<void> {
+  if (ctx.caller !== 'mcp' || !given) return;
+  const w = ws(ctx);
+  const merged = await mergedDraft(w, given);
+  if (merged?.next.kind !== 'sqlite') return;
+  const place = await sqlitePlace((await resolvedConnection(merged.next, w, ctx.host)).file, w);
+  if (!place.inside) throw agentSqliteRefusal(place.refused);
+}
+
+/**
+ * The user saved or tested a SQLite connection (from Quiver or the command line): its file, as it resolves now, may be
+ * opened on this machine from then on even outside the project (`db-sqlite-path`). As `approveTunnel`: a draft only
+ * approves the stored connection whose id it carries when both resolve to the same file. Agents never approve one.
+ */
+async function approveSqlitePath(ctx: CommandContext, connection: DbConnection, saved: boolean): Promise<void> {
+  if (connection.kind !== 'sqlite' || !byUser(ctx)) return;
+  const w = ws(ctx);
+  if (saved) return approveAutoRun(ctx, 'db-sqlite-path', connection.id, () => sqliteAutoRunSpec(connection, w, ctx.host));
+  const stored = await w.store.get<DbConnection>(COLLECTIONS.connections, connection.id);
+  const parsed = stored ? DbConnectionSchema.safeParse(stored) : null;
+  if (!parsed?.success || parsed.data.kind !== 'sqlite') return;
+  const [draftSpec, storedSpec] = await Promise.all([sqliteAutoRunSpec(connection, w, ctx.host), sqliteAutoRunSpec(parsed.data, w, ctx.host)].map((p) => p.catch(() => null)));
+  if (draftSpec && storedSpec && draftSpec.file === storedSpec.file) await approveAutoRun(ctx, 'db-sqlite-path', parsed.data.id, () => storedSpec);
+}
+
+/** The SQL kind of a stored connection, or undefined (none, or Redis). */
+async function storedSqlKind(ctx: CommandContext, connectionId: string): Promise<SqlKind | undefined> {
+  const kind = (await ws(ctx).store.get<DbConnection>(COLLECTIONS.connections, connectionId))?.kind;
+  return kind && isSqlKind(kind) ? kind : undefined;
+}
+
+/**
+ * An agent's table filter (db.table.rows, db.export of a table) only reads: one statement in every lexing of the
+ * connection's engine (of every engine when it is not known), classified `select` there; anything else is refused, not
+ * gated, so no allow rule for the table browser stands in for a deny rule on db.query.run. One that is not a single
+ * balanced expression in every lexing of the connection's engine is INVALID_INPUT (the user's filter only has to be one
+ * as the server reads it by default). Checked before the user is asked and again in the handler, before anything connects.
+ */
+async function refuseAgentFilter(ctx: CommandContext, connectionId: string, where: string | null | undefined): Promise<void> {
+  if (ctx.caller !== 'mcp' || !where?.trim()) return;
+  const kind = await storedSqlKind(ctx, connectionId);
+  if (!tableFilterIsRead(where, kind)) {
+    throw new QuiverError('MUTATION_BLOCKED', 'A table filter may only read: one condition, with no other statement, writing function, variable assignment or row lock in it. Run anything else with db.query.run.', { reason: 'filter-not-read' });
+  }
+  if (kind) tableFilterClause(kind, where, { strict: true });
+}
+
+const SQLITE_FILE_STATEMENTS: Record<SqliteFileStatement, string> = {
+  attach: 'ATTACH a database',
+  'vacuum-into': 'VACUUM INTO a file',
+  'temp-store-directory': 'set PRAGMA temp_store_directory (a folder anywhere, for the whole app)',
+};
+
+/**
+ * An agent's SQL on a SQLite connection never opens another file: ATTACH, VACUUM INTO and PRAGMA temp_store_directory
+ * are refused outright (the user can run them in Quiver), whatever the permissions.
+ */
+function refuseAgentSqliteFiles(ctx: CommandContext, kind: string | undefined, sql: string | undefined): void {
+  if (ctx.caller !== 'mcp' || kind !== 'sqlite' || !sql) return;
+  const found = sqliteFileStatement(sql);
+  if (!found) return;
+  throw new QuiverError('MUTATION_BLOCKED', `Agents may not ${SQLITE_FILE_STATEMENTS[found]} on a SQLite connection: it reaches other files on this machine. Do it in Quiver.`, { reason: 'sqlite-file-statement' });
+}
+
+async function storedKind(ctx: CommandContext, connectionId: string): Promise<string | undefined> {
+  return (await ws(ctx).store.get<DbConnection>(COLLECTIONS.connections, connectionId))?.kind;
+}
+
+/** A table, schema or column name, quoted as an identifier by the drivers: any characters but NUL, never empty. */
+const SqlName = z.string().min(1, 'must not be empty').regex(/^[^\u0000]+$/, 'must not hold a NUL character');
 
 /**
  * The connection form runs `connection` (a save, or a test of its draft, from Quiver or the command line): its tunnel
@@ -263,7 +379,7 @@ const connectionSave = defineCommand({
   id: 'db.connection.save',
   title: 'Save database connection',
   description:
-    'Creates or updates a connection. Omit id to create. A password given here is encrypted with the OS keychain and stored only on this machine; omit it to keep the stored one, pass clearPassword to remove it. Host, user, database, file and tunnel fields may hold {{variables}} resolved from the API variables and the workspace .env when the connection opens. access is direct, teleport (tsh proxy db), command (a tunnel command with {port}) or, for Redis only, grafana: { type: "grafana", grafanaUrl, datasourceUid, datasourceName } sends every command through that Grafana Redis data source with the Grafana user signed in on this machine (db.grafana.redis.datasources lists them; no password, database index 0). For agents, a new tunnel command, a repointed connection with a stored password, or {{variables}} in a connection that dials anything new need mutations enabled.',
+      'Creates or updates a connection. Omit id to create. A password given here is encrypted with the OS keychain and stored only on this machine; omit it to keep the stored one, pass clearPassword to remove it. Host, user, database, file and tunnel fields may hold {{variables}} resolved from the API variables and the workspace .env when the connection opens. access is direct, teleport (tsh proxy db), command (a tunnel command with {port}) or, for Redis only, grafana: { type: "grafana", grafanaUrl, datasourceUid, datasourceName } sends every command through that Grafana Redis data source with the Grafana user signed in on this machine (db.grafana.redis.datasources lists them; no password, database index 0). A SQLite file is a path (absolute, or relative to the project), never a file: URI. For agents, a new tunnel command, a repointed connection with a stored password, {{variables}} in a connection that dials anything new, or a SQLite file that is not readOnly or does not exist yet need mutations enabled, and a SQLite file must be inside the project folder (not under .git or .quiver).',
   scope: 'workspace',
   input: z.object({
     connection: DbConnectionDraftSchema,
@@ -271,9 +387,11 @@ const connectionSave = defineCommand({
     clearPassword: z.boolean().optional(),
   }),
   // A new tunnel command starts a process, and repointing a connection with a stored password would send it elsewhere.
-  mutating: async ({ connection, password, clearPassword }, ctx) => draftNeedsMutations(ws(ctx), connection, password, clearPassword),
+  mutating: async ({ connection, password, clearPassword }, ctx) => draftNeedsMutations(ws(ctx), ctx.host, connection, password, clearPassword),
+  beforeApproval: async ({ connection }, ctx) => refuseAgentSqliteDraft(ctx, connection),
   handler: async ({ connection: given, password, clearPassword }, ctx): Promise<DbConnectionSummary & { secretsDropped?: string[] }> => {
     const w = ws(ctx);
+    await refuseAgentSqliteDraft(ctx, given);
     const stored = given.id ? await w.store.get<DbConnection>(COLLECTIONS.connections, given.id) : undefined;
     // Read through the schema, as the input is: a file written with another key order or without a default still
     // compares equal to what the agent was shown and saves back.
@@ -293,8 +411,11 @@ const connectionSave = defineCommand({
       }),
     );
     if (!merged.name.trim()) merged.name = `${merged.kind} connection`;
+    // A file: URI is refused for everyone (when it holds no {{variables}} yet; the driver refuses a resolved one).
+    if (merged.kind === 'sqlite' && merged.file.trim() && !usesVariables({ file: merged.file }).size) sqliteFilePath(merged.file, w.path);
     await w.store.put(COLLECTIONS.connections, merged);
     await approveTunnel(ctx, merged, true);
+    await approveSqlitePath(ctx, merged, true);
     if (clearPassword || password === '') {
       await writePassword(w, ctx.host, merged.id, null);
       await forgetSecret(ctx, 'db-secret', merged.id);
@@ -342,6 +463,7 @@ const connectionDelete = defineCommand({
     await writePassword(w, ctx.host, id, null);
     await forgetSecret(ctx, 'db-secret', id);
     await forgetAutoRun(ctx, 'db-tunnel', id);
+    await forgetAutoRun(ctx, 'db-sqlite-path', id);
     // The connection goes first, so a list reloaded on the state writes below never shows it unplaced.
     const deleted = await w.store.remove(COLLECTIONS.connections, id);
     const filters = parseSchemaFilters(await w.getState<unknown>(DB_SCHEMA_FILTER_KEY, null));
@@ -355,7 +477,8 @@ const connectionDelete = defineCommand({
 const connectionTest = defineCommand({
   id: 'db.connection.test',
   title: 'Test database connection',
-  description: 'Opens a connection and reports the server version and latency. Pass a saved id, or an inline connection (with optional password) to test before saving. For agents, an inline connection with {{variables}} in what it dials needs mutations enabled, since they resolve from .env and the API environment.',
+  description:
+    'Opens a connection and reports the server version and latency. Pass a saved id, or an inline connection (with optional password) to test before saving. For agents, an inline connection with {{variables}} in what it dials needs mutations enabled, since they resolve from .env and the API environment, and so does a SQLite file that is not readOnly or does not exist yet; a SQLite file must be inside the project folder.',
   scope: 'workspace',
   input: z.object({
     id: z.string().optional(),
@@ -363,18 +486,23 @@ const connectionTest = defineCommand({
     password: z.string().optional(),
   }),
   // An inline connection with a saved id reuses the stored password, and a tunnel command in it runs: the same rule as a save.
-  mutating: async ({ connection, password }, ctx) => (connection ? draftNeedsMutations(ws(ctx), connection, password) : false),
+  mutating: async ({ connection, password }, ctx) => (connection ? draftNeedsMutations(ws(ctx), ctx.host, connection, password) : false),
+  beforeApproval: async ({ connection }, ctx) => refuseAgentSqliteDraft(ctx, connection),
   handler: async (input, ctx): Promise<DbConnectionTest> => {
     const w = ws(ctx);
     const started = performance.now();
     let serverVersion: string;
     if (input.connection) {
+      await refuseAgentSqliteDraft(ctx, input.connection);
       const draft = checkedAccess(DbConnectionSchema.parse({ ...newDbConnection(input.connection.kind), ...input.connection, id: input.connection.id ?? 'draft' }));
       // Reuse the stored password when editing an existing connection and the field was left untouched (only where it was saved for).
       const password: DriverPassword = input.password ?? (input.connection.id ? { storedFor: input.connection.id } : '');
       const userRan = await approveTunnel(ctx, draft, false);
-      serverVersion = (await retryAfterLogin(ctx, () => withTemporaryDriver(draft, password, w, ctx.host, (d) => d.ping(), userRan))).serverVersion;
+      await approveSqlitePath(ctx, draft, false);
+      serverVersion = (await retryAfterLogin(ctx, () => withTemporaryDriver(draft, password, w, ctx.host, (d) => d.ping(), userRan, byUser(ctx) ? 'user' : 'agent'))).serverVersion;
     } else if (input.id) {
+      // The user testing a saved connection opens its file as it is: that is the approval a file outside the project needs.
+      if (byUser(ctx)) await approveSqlitePath(ctx, await getConnection(w, input.id), true);
       serverVersion = (await withDriver(ctx, input.id, (d) => d.ping())).serverVersion;
     } else {
       throw new QuiverError('INVALID_INPUT', 'Provide id or connection');
@@ -399,9 +527,11 @@ const connectionDatabases = defineCommand({
     password: z.string().optional(),
   }),
   // The same rule as db.connection.test: it connects with the same details.
-  mutating: async ({ connection, password }, ctx) => (connection ? draftNeedsMutations(ws(ctx), connection, password) : false),
+  mutating: async ({ connection, password }, ctx) => (connection ? draftNeedsMutations(ws(ctx), ctx.host, connection, password) : false),
+  beforeApproval: async ({ connection }, ctx) => refuseAgentSqliteDraft(ctx, connection),
   handler: async (input, ctx): Promise<string[]> => {
     const w = ws(ctx);
+    await refuseAgentSqliteDraft(ctx, input.connection);
     let draft: DbConnection;
     let password: DriverPassword;
     let userRan = false;
@@ -572,18 +702,23 @@ const schemaSearch = defineCommand({
 const tableRows = defineCommand({
   id: 'db.table.rows',
   title: 'Browse table rows',
-  description: 'Pages through a table with optional WHERE filter and ordering. Returns rows as arrays in column order plus the total count.',
+  description:
+    'Pages through a table with optional WHERE filter and ordering. Returns rows as arrays in column order plus the total count. The filter is one condition, as written after WHERE (it goes in parentheses): no semicolons or comments, parentheses balanced. For agents it must only read (no writing function or variable assignment); anything else is refused, run it with db.query.run.',
   scope: 'workspace',
   input: ConnectionIdInput.extend({
-    table: z.string(),
-    database: z.string().nullable().optional(),
+    table: SqlName,
+    database: SqlName.nullable().optional(),
     limit: z.number().int().min(1).max(5000).default(100),
     offset: z.number().int().min(0).default(0),
-    orderBy: z.string().nullable().optional(),
+    orderBy: SqlName.nullable().optional(),
     direction: z.enum(['asc', 'desc']).optional(),
-    where: z.string().nullable().optional().describe('Raw SQL placed after WHERE'),
+    where: z.string().nullable().optional().describe('One condition, as written after WHERE, e.g. status = \'open\' AND total > 10'),
   }),
-  handler: async (input, ctx) => withDriver(ctx, input.connectionId, (d) => d.tableRows(input.table, input)),
+  beforeApproval: async ({ connectionId, where }, ctx) => refuseAgentFilter(ctx, connectionId, where),
+  handler: async (input, ctx) => {
+    await refuseAgentFilter(ctx, input.connectionId, input.where);
+    return withDriver(ctx, input.connectionId, (d) => d.tableRows(input.table, input));
+  },
 });
 
 const tableApply = defineCommand({
@@ -691,9 +826,14 @@ const queryRun = defineCommand({
     describe: { ...SQL_ACTION_DESCRIPTIONS, other: `${SQL_ACTION_DESCRIPTIONS.other}; a Redis command that writes` },
   },
   input: RunInput,
+  beforeApproval: async ({ connectionId, query }, ctx) => refuseAgentSqliteFiles(ctx, await storedKind(ctx, connectionId), query),
   handler: async (input, ctx): Promise<DbQueryResult[]> => {
     const w = ws(ctx);
+    // Before anything connects, and again for the connection acquired when its kind is not the one checked.
+    const kind = await storedKind(ctx, input.connectionId);
+    refuseAgentSqliteFiles(ctx, kind, input.query);
     const { connection, driver } = await acquire(ctx, input.connectionId);
+    if (connection.kind !== kind) refuseAgentSqliteFiles(ctx, connection.kind, input.query);
     const started = performance.now();
     const entry: DbHistoryEntry = {
       id: newId(),
@@ -829,21 +969,21 @@ const exportRows = defineCommand({
   id: 'db.export',
   title: 'Export rows',
   description:
-    'Runs a query or reads a table (with optional filter and ordering) and renders the rows as csv, json, markdown or sql (INSERT statements). Returns the text, or writes it to path (relative to the workspace) and returns the file. Writing a file, or a query that writes, is mutating.',
+    'Runs a query or reads a table (with optional filter and ordering) and renders the rows as csv, json, markdown or sql (INSERT statements). Returns the text, or writes it to path (relative to the workspace) and returns the file. Writing a file, or a query that writes, is mutating. A table filter is one condition as in db.table.rows; for agents it must only read.',
   scope: 'workspace',
-  mutating: async ({ path: target, query, connectionId }, ctx) => {
+  mutating: async ({ path: target, query, table, where, connectionId }, ctx) => {
     if (target) return true;
-    if (!query) return false;
+    if (!query) return Boolean(table && where?.trim() && !tableFilterIsRead(where, await storedSqlKind(ctx, connectionId)));
     const conn = await ws(ctx).store.get<DbConnection>(COLLECTIONS.connections, connectionId);
     return conn ? !scriptIsReadOnly(query) : false;
   },
   input: ConnectionIdInput.extend({
     format: z.enum(['csv', 'json', 'markdown', 'sql']),
     query: z.string().optional().describe('A SELECT; its first result set is exported'),
-    table: z.string().optional().describe('Instead of query: the table to read'),
-    database: z.string().nullable().optional(),
-    where: z.string().nullable().optional(),
-    orderBy: z.string().nullable().optional(),
+    table: SqlName.optional().describe('Instead of query: the table to read'),
+    database: SqlName.nullable().optional(),
+    where: z.string().nullable().optional().describe('With table: one condition, as written after WHERE'),
+    orderBy: SqlName.nullable().optional(),
     direction: z.enum(['asc', 'desc']).optional(),
     maxRows: z.number().int().min(1).max(EXPORT_MAX_ROWS).default(10_000),
     path: z.string().optional().describe('Write to this file instead of returning the text; agents only inside the project folder (not .git or .quiver)'),
@@ -851,12 +991,18 @@ const exportRows = defineCommand({
   // An agent's file is refused before the user is asked, and before any query runs.
   beforeApproval: async (input, ctx) => {
     if (input.path) await exportPath(ws(ctx).path, input.path, EXPORT_EXTENSIONS[input.format as DbExportFormat], ctx.caller);
+    if (input.query) refuseAgentSqliteFiles(ctx, await storedKind(ctx, input.connectionId), input.query);
+    else if (input.table) await refuseAgentFilter(ctx, input.connectionId, input.where);
   },
   handler: async (input, ctx): Promise<DbExportResult> => {
     const w = ws(ctx);
     const named = input.path ? await exportPath(w.path, input.path, EXPORT_EXTENSIONS[input.format as DbExportFormat], ctx.caller) : null;
+    const storedAs = await storedKind(ctx, input.connectionId);
+    if (input.query) refuseAgentSqliteFiles(ctx, storedAs, input.query);
+    else if (input.table) await refuseAgentFilter(ctx, input.connectionId, input.where);
     const { connection, driver } = await acquire(ctx, input.connectionId);
     requireSql(connection);
+    if (input.query && connection.kind !== storedAs) refuseAgentSqliteFiles(ctx, connection.kind, input.query);
     const kind = connection.kind as 'mysql' | 'postgres' | 'sqlite';
     let columns: { name: string }[];
     let rows: unknown[][];

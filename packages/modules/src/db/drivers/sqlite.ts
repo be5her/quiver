@@ -1,12 +1,31 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { QuiverError, qualifiedName, quoteIdentifier, splitStatements, type DbColumn, type DbConnection, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
+import { realPathOf } from '@quiver/core/node';
+import { QuiverError, assertOneStatement, qualifiedName, quoteIdentifier, splitStatements, tableFilterClause, type DbColumn, type DbConnection, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
 import { columnsEntry, emptyResult, normalizeValue, type Driver, type RunOptions, type TableRowsOptions } from './types';
 
 interface ColumnMeta {
   name: string;
   type: string | null;
+}
+
+/**
+ * The file a SQLite connection opens (`file` with its `{{variables}}` resolved): `:memory:`, or a plain absolute path,
+ * relative ones against the project folder. A `file:` URI is refused: SQLite's URI mode could name another file in its
+ * query (`?vfs=`, `?modeof=`) than the path anyone checked.
+ */
+export function sqliteFilePath(file: string, workspacePath: string): string {
+  const given = file.trim();
+  if (!given) throw new QuiverError('INVALID_INPUT', 'SQLite connection needs a file path');
+  if (given === ':memory:') return given;
+  if (/^file:/i.test(given)) throw new QuiverError('INVALID_INPUT', 'A SQLite file is a path, not a file: URI', { reason: 'sqlite-uri' });
+  return path.resolve(workspacePath, given);
+}
+
+export interface SqliteDriverOptions {
+  /** Never create a folder outside the project folder (an agent's connection): the nearest one that exists must be in it. */
+  confined?: boolean;
 }
 
 /**
@@ -20,16 +39,18 @@ export class SqliteDriver implements Driver {
 
   constructor(
     private readonly config: DbConnection,
-    workspacePath: string,
+    private readonly workspacePath: string,
+    private readonly options: SqliteDriverOptions = {},
   ) {
-    const file = config.file.trim();
-    if (!file) throw new QuiverError('INVALID_INPUT', 'SQLite connection needs a file path');
-    this.file = file === ':memory:' ? file : path.isAbsolute(file) ? file : path.resolve(workspacePath, file);
+    this.file = sqliteFilePath(config.file, workspacePath);
   }
 
   async connect(): Promise<void> {
     // SQLite creates the file but not its folder; do that for relative project paths like data/app.db.
-    if (this.file !== ':memory:' && !this.config.readOnly) await fs.mkdir(path.dirname(this.file), { recursive: true }).catch(() => {});
+    if (this.file !== ':memory:' && !this.config.readOnly) {
+      if (this.options.confined) await assertCreatesInside(path.dirname(this.file), this.workspacePath);
+      await fs.mkdir(path.dirname(this.file), { recursive: true }).catch(() => {});
+    }
     try {
       this.db = new DatabaseSync(this.file, { readOnly: this.config.readOnly });
     } catch (err) {
@@ -193,10 +214,13 @@ export class SqliteDriver implements Driver {
 
   async tableRows(name: string, options: TableRowsOptions): Promise<DbTableRows> {
     const target = qualifiedName('sqlite', name, options.database && options.database !== 'main' ? options.database : null);
-    const where = options.where?.trim() ? ` WHERE ${options.where.trim()}` : '';
+    const where = tableFilterClause('sqlite', options.where);
     const order = options.orderBy ? ` ORDER BY ${quoteIdentifier('sqlite', options.orderBy)} ${options.direction === 'desc' ? 'DESC' : 'ASC'}` : '';
+    const select = `SELECT * FROM ${target}${where}${order} LIMIT ${options.limit} OFFSET ${options.offset}`;
+    // prepare compiles the first statement and drops the rest without a word: a second one is an error instead.
+    assertOneStatement('sqlite', select);
     const started = performance.now();
-    const stmt = this.prepare(`SELECT * FROM ${target}${where}${order} LIMIT ${options.limit} OFFSET ${options.offset}`);
+    const stmt = this.prepare(select);
     const columns = columnsOf(stmt);
     let rows: unknown[][];
     let total: number;
@@ -207,6 +231,21 @@ export class SqliteDriver implements Driver {
       throw wrapError(err);
     }
     return { columns, rows, total, approximate: false, limit: options.limit, offset: options.offset, durationMs: performance.now() - started };
+  }
+}
+
+/** Throws unless the nearest existing folder of `dir` really is inside the project folder (links followed). */
+async function assertCreatesInside(dir: string, workspacePath: string): Promise<void> {
+  let existing = path.resolve(dir);
+  while (!(await fs.stat(existing).then((s) => s.isDirectory(), () => false))) {
+    const parent = path.dirname(existing);
+    if (parent === existing) break;
+    existing = parent;
+  }
+  const [root, real] = await Promise.all([realPathOf(workspacePath), realPathOf(existing)]);
+  const back = path.relative(root, real);
+  if (back.startsWith('..') || path.isAbsolute(back)) {
+    throw new QuiverError('INVALID_INPUT', `Quiver does not create folders outside the project folder for an agent's SQLite connection (${dir})`, { reason: 'path-refused' });
   }
 }
 
