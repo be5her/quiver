@@ -54,6 +54,8 @@ async function getServer(w: WorkspaceApi, id: string): Promise<McpServer> {
   return McpServerSchema.parse(item);
 }
 
+const INSECURE_REFUSAL = 'Turning off the TLS certificate check (insecure) is for the user to do in Quiver; agents cannot save a server with it set';
+
 async function saveServer(ctx: CommandContext, draft: McpServerDraft): Promise<McpServerSummary> {
   const w = ws(ctx);
   const existing = draft.id ? await w.store.get<McpServer>(MCP_COLLECTION, draft.id) : undefined;
@@ -65,6 +67,10 @@ async function saveServer(ctx: CommandContext, draft: McpServerDraft): Promise<M
     updatedAt: nowIso(),
   });
   if (!merged.name.trim()) merged.name = 'Server';
+  // An agent must never turn the TLS check off, even with mutations allowed: that is the user's call, made in Quiver.
+  if (ctx.caller === 'mcp' && merged.insecure) {
+    throw new QuiverError('INVALID_INPUT', INSECURE_REFUSAL);
+  }
   await w.store.put(MCP_COLLECTION, merged);
   await runtime.apply(w, ctx.host, merged);
   return runtime.summary(w, merged);
@@ -171,6 +177,11 @@ const serverSave = defineCommand({
   description:
     'Creates or updates an MCP server definition; omit id to create. `transport` is `stdio` (command, args, env, cwd), `http` (Streamable HTTP: url, headers, auth) or `sse` (legacy SSE). Strings accept {{variables}} and ${ENV} references. Only the fields given are changed; a connected server keeps running until reconnected.',
   scope: 'workspace',
+  mutating: true,
+  // Refused before the user is asked: an approval (or an Always allow) for a call that can never run would mislead.
+  beforeApproval: async ({ server }, ctx) => {
+    if (ctx.caller === 'mcp' && server.insecure) throw new QuiverError('INVALID_INPUT', INSECURE_REFUSAL);
+  },
   input: z.object({ server: McpServerDraftSchema }),
   handler: async ({ server }, ctx) => saveServer(ctx, server),
 });
@@ -203,6 +214,7 @@ const serverImport = defineCommand({
   title: 'Import MCP servers from project files',
   description: 'Saves the servers declared in a project config file (`.mcp.json` by default) as inspector servers. Re-importing updates the servers imported earlier from the same file. Returns the saved servers.',
   scope: 'workspace',
+  mutating: true,
   input: z.object({
     file: z.string().optional().describe('Config file relative to the project folder; default: every known file that exists'),
     names: z.array(z.string()).optional().describe('Only these server names'),
@@ -237,6 +249,7 @@ const connect = defineCommand({
   description:
     'Starts (stdio) or opens (http, sse) an MCP server with variables resolved from the active (or given) environment, runs the initialize handshake and lists its tools, resources and prompts. Returns the server with its status; a failure is reported in `error`.',
   scope: 'workspace',
+  mutating: true,
   input: ServerIdInput.extend({ environmentId: z.string().nullable().optional() }),
   handler: async ({ id, environmentId }, ctx) => {
     const w = ws(ctx);

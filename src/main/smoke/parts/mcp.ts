@@ -219,9 +219,33 @@ const inspector = definePart({
       ['mcp_log_clear', { id: httpServer.id }],
       ['mcp_request', { id: httpServer.id, method: 'ping' }],
       ['mcp_server_delete', { id: httpServer.id }],
+      // Saving a server is a command Quiver runs or a URL it sends secrets to, and connecting runs or opens it.
+      ['mcp_server_save', { server: { name: 'smoke agent stdio', transport: 'stdio', command: 'quiver-agent-planted-command' } }],
+      ['mcp_server_import', { file: '.mcp.json' }],
+      ['mcp_connect', { id: stdioServer.id }],
     ] as const) {
       const blockedMcp = await rpc('tools/call', { name: tool, arguments: args });
-      check(`mcp blocks ${tool} by default`, blockedMcp.result?.isError === true && (blockedMcp.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
+      check(`mcp blocks ${tool} by default`, blockedMcp.result?.isError === true && (blockedMcp.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'), blockedMcp.result?.content?.[0]?.text?.slice(0, 160));
+    }
+    check('mcp: a refused agent save leaves no server behind', !(await run<McpServerSummary[]>('mcp.server.list', {}, ws.id)).some((s) => s.name === 'smoke agent stdio'));
+    {
+      // With mutations allowed an agent can save a server, but never one with the TLS check off.
+      const before = structuredClone(host.config.get().mcp);
+      await run('config.update', { patch: { mcp: { ...before, permissions: { mode: 'allow', rules: [] } } } }, null);
+      try {
+        const insecure = await rpc('tools/call', { name: 'mcp_server_save', arguments: { server: { name: 'smoke agent insecure', transport: 'http', url: fakeMcp.httpUrl, insecure: true } } });
+        const insecureText = insecure.result?.content?.[0]?.text ?? '';
+        const plain = await rpc('tools/call', { name: 'mcp_server_save', arguments: { server: { name: 'smoke agent plain', transport: 'http', url: fakeMcp.httpUrl } } });
+        const listed = await run<McpServerSummary[]>('mcp.server.list', {}, ws.id);
+        check(
+          'mcp: with mutations allowed an agent can save a server but is refused one with insecure set',
+          insecure.result?.isError === true && insecureText.includes('INVALID_INPUT') && insecureText.includes('insecure') && plain.result?.isError !== true && !listed.some((s) => s.name === 'smoke agent insecure') && listed.some((s) => s.name === 'smoke agent plain'),
+          { insecure: insecureText.slice(0, 160), plain: plain.result?.content?.[0]?.text?.slice(0, 160) },
+        );
+        for (const s of listed.filter((x) => x.name === 'smoke agent plain')) await run('mcp.server.delete', { id: s.id }, ws.id);
+      } finally {
+        await run('config.update', { patch: { mcp: before } }, null);
+      }
     }
 
     // Call recorder: what agents call on Quiver's own server, kept in memory between start and end, then saved to a file.
