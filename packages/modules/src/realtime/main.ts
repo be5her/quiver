@@ -38,7 +38,7 @@ import {
 } from '@quiver/core';
 import { z } from 'zod';
 import { agentSecretValues, resolveVariableMap, secretVariableNames, secretVariableValues } from '../api/env';
-import { certificateFingerprint, presentsCertificate, readCertificates } from '../api/network';
+import { certificateErrorForAgent, certificateErrorsForAgent, certificateFingerprint, presentsCertificate, readCertificates } from '../api/network';
 import { approveAutoRun, autoRunEnabled, forgetAutoRun, mayAutoRun } from '../auto-run';
 import { guardsSecretOrigins, isTrustedOrigin, refuseUntrustedSecret, trustOrigin } from '../secret-origins';
 import { RealtimeRuntime, type ResolvedTarget } from './runtime';
@@ -189,17 +189,19 @@ async function agentSecrets(ctx: CommandContext, connectionId: string): Promise<
 function scrubMessage(message: RealtimeMessage, values: SecretValues): RealtimeMessage {
   if (!message) return message;
   const text = (t: string | null) => (t === null ? t : scrubText(t, values));
-  return { ...message, data: message.encoding === 'utf8' ? scrubText(message.data, values) : message.data, event: text(message.event), eventId: text(message.eventId) };
+  // A system line that quotes a certificate error names the file by its base name only for an agent.
+  const data = message.encoding === 'utf8' ? scrubText(message.direction === 'system' ? certificateErrorsForAgent(message.data) : message.data, values) : message.data;
+  return { ...message, data, event: text(message.event), eventId: text(message.eventId) };
 }
 
 async function summaryForAgent(ctx: CommandContext, summary: RealtimeConnectionSummary): Promise<RealtimeConnectionSummary> {
-  return redactRealtimeConnection(summary, await agentSecrets(ctx, summary.id));
+  return redactRealtimeConnection({ ...summary, error: certificateErrorsForAgent(summary.error) }, await agentSecrets(ctx, summary.id));
 }
 
 /** An error, as an agent gets it: the connection's secrets scrubbed (the registry masks URL credentials on top). */
 async function scrubErrorForAgent(err: unknown, input: object, ctx: CommandContext): Promise<unknown> {
   const id = (input as { id?: unknown }).id ?? (input as { connection?: { id?: unknown } }).connection?.id;
-  return scrubAgentError(err, typeof id === 'string' ? await agentSecrets(ctx, id) : await agentSecretValues(ws(ctx), ctx.host));
+  return scrubAgentError(certificateErrorForAgent(err), typeof id === 'string' ? await agentSecrets(ctx, id) : await agentSecretValues(ws(ctx), ctx.host));
 }
 
 const ConnectionIdInput = z.object({ id: z.string().describe('Id of a connection (see realtime.connection.list)') });

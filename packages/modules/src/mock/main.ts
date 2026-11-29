@@ -29,6 +29,7 @@ import {
   type CommandContext,
   type HostApi,
   type MockCapturedRequest,
+  type MockPortRecord,
   type MockReplayResult,
   type MockServer,
   type MockServerDraft,
@@ -68,16 +69,20 @@ async function getServer(w: WorkspaceApi, id: string): Promise<MockServer> {
 
 /** Remember the ports of these servers in the global config, so new servers in any project on this machine avoid them. */
 async function rememberPorts(host: HostApi, w: WorkspaceApi, servers: MockServer[]): Promise<void> {
-  const current = host.config.get().mock.ports;
-  let next = current;
-  for (const s of servers) next = withPortRecord(next, { port: s.port, workspace: w.path, serverId: s.id, name: s.name });
-  if (next !== current) await host.config.update({ mock: { ports: next } });
+  const withServers = (current: MockPortRecord[]) => servers.reduce((next, s) => withPortRecord(next, { port: s.port, workspace: w.path, serverId: s.id, name: s.name }), current);
+  // Decided on the list as it is on disk at the write, so a port another workspace or process recorded (or dropped)
+  // meanwhile is seen: nothing changes when every record is already there.
+  await host.config.update(({ mock }) => {
+    const next = withServers(mock.ports);
+    return next === mock.ports ? {} : { mock: { ports: next } };
+  });
 }
 
 async function forgetPort(host: HostApi, w: WorkspaceApi, serverId: string): Promise<void> {
-  const current = host.config.get().mock.ports;
-  const next = withoutPortRecord(current, w.path, serverId);
-  if (next !== current) await host.config.update({ mock: { ports: next } });
+  await host.config.update(({ mock }) => {
+    const next = withoutPortRecord(mock.ports, w.path, serverId);
+    return next === mock.ports ? {} : { mock: { ports: next } };
+  });
 }
 
 /** Ports a new server must steer clear of: every recorded one, the servers of every open workspace and the MCP port. */
@@ -110,7 +115,9 @@ async function saveServer(ctx: CommandContext, draft: MockServerDraft, byHand = 
   await w.store.put(MOCK_COLLECTION, merged);
   // Turning on "start when the workspace opens" (or creating a server with it) by hand approves it as it is now.
   if (byHand && merged.autoStart && !existing?.autoStart) await approveAutoRun(ctx, 'mock-server', merged.id, () => mockAutoRunSpec(merged));
-  await rememberPorts(ctx.host, w, [merged]);
+  // An agent's save of a stopped server records nothing in the machine-wide config: its port is recorded when it starts
+  // (or when the workspace opens), so a read-only agent cannot fill that list.
+  if (!(ctx.caller === 'mcp' && !runtime.isRunning(w.id, merged.id))) await rememberPorts(ctx.host, w, [merged]);
   await runtime.apply(w, ctx.host, merged);
   return runtime.summary(w, merged);
 }
@@ -126,6 +133,30 @@ async function captureSecrets(ctx: CommandContext, serverId: string): Promise<st
 /** A captured request as an agent reads it (`redactCapturedRequest`), with the workspace's secret variables and the forward URL's credentials scrubbed from it too. */
 async function capturedForAgent(ctx: CommandContext, serverId: string, request: MockCapturedRequest): Promise<MockCapturedRequest> {
   return redactCapturedRequest(request, await captureSecrets(ctx, serverId));
+}
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+/**
+ * Whether an agent's save of a server needs mutations: a running server (what the user's app is served changes now),
+ * one that ends up listening beyond this machine, starting by itself or forwarding unmatched requests, or a save that
+ * changes any of those. A stopped, loopback, canned mock stays free. Anything it cannot work out counts as mutating.
+ */
+async function serverSaveMutates(draft: MockServerDraft, ctx: CommandContext): Promise<boolean> {
+  try {
+    const w = ws(ctx);
+    const stored = draft.id ? await w.store.get<MockServer>(MOCK_COLLECTION, draft.id) : undefined;
+    const existing = stored ? MockServerSchema.parse(stored) : undefined;
+    if (existing && runtime.isRunning(w.id, existing.id)) return true;
+    const host = draft.host ?? existing?.host ?? '127.0.0.1';
+    const autoStart = draft.autoStart ?? existing?.autoStart ?? false;
+    const fallback = draft.fallback ?? existing?.fallback;
+    if (!LOOPBACK_HOSTS.has(host) || autoStart || fallback?.type === 'forward') return true;
+    if (!existing) return false;
+    return existing.host !== host || existing.autoStart !== autoStart || existing.fallback.type !== fallback?.type;
+  } catch {
+    return true;
+  }
 }
 
 const ServerIdInput = z.object({ serverId: z.string().describe('Id of a mock server (see mock.server.list)') });
@@ -161,6 +192,7 @@ const serverSave = defineCommand({
   description:
     'Creates or updates a mock server (omit id to create). Port 0 picks a random free port that no other Quiver mock server on this machine uses. Routes match in order, first enabled match wins; `:name` captures a path segment and a trailing `*` the rest. Response bodies and headers may use {{params.x}}, {{query.x}}, {{headers.x}}, {{body.field}} and {{$uuid}}. A running server picks up changes immediately; a new port or host restarts it. For agents, headers shown masked (••••••••) keep their stored values only while the fallback keeps its `type` and (forwarding) its `url` exactly as shown; otherwise the masks are saved as written (`secretsDropped` in the answer names the fields whose stored secret they replaced, for the user to enter again) and the user has to enter those values again.',
   scope: 'workspace',
+  mutating: ({ server }, ctx) => serverSaveMutates(server, ctx),
   input: z.object({ server: MockServerDraftSchema }),
   handler: async ({ server }, ctx) => {
     // What an agent read had its credentials masked: saving it back keeps the stored ones.
@@ -195,11 +227,14 @@ const serverStart = defineCommand({
   title: 'Start mock server',
   description: 'Starts listening on the server port. Fails when the port is taken.',
   scope: 'workspace',
+  // A listening server answers whatever reaches its port (all interfaces when its host is 0.0.0.0), and forwards.
+  mutating: true,
   input: z.object({ id: z.string() }),
   handler: async ({ id }, ctx) => {
     const server = await getServer(ws(ctx), id);
     // The user starting it here approves it, as it is now, to start by itself when the workspace opens.
     await approveAutoRun(ctx, 'mock-server', server.id, () => mockAutoRunSpec(server));
+    await rememberPorts(ctx.host, ws(ctx), [server]);
     return runtime.start(ws(ctx), ctx.host, server);
   },
   redact: redactMockServer,
@@ -228,6 +263,9 @@ const routeSave = defineCommand({
   title: 'Save mock route',
   description: 'Adds or updates one route of a mock server (omit route.id to add). Position inserts a new route at that index; routes match in order.',
   scope: 'workspace',
+  // As a save of its server: on a running one it changes, at once, what the user's app is served; on a stopped one that
+  // listens beyond this machine, starts by itself or forwards, it changes what will be served there.
+  mutating: ({ serverId }, ctx) => serverSaveMutates({ id: serverId } as MockServerDraft, ctx),
   input: ServerIdInput.extend({ route: MockRouteDraftSchema, position: z.number().int().min(0).optional() }),
   handler: async ({ serverId, route: given, position }, ctx) => {
     const w = ws(ctx);

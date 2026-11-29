@@ -309,6 +309,16 @@ export default definePart({
       JSON.stringify(grafanaOnDisk.access) === JSON.stringify({ type: 'grafana', grafanaUrl: fakeGrafana.url, datasourceUid: 'redis-smoke', datasourceName: 'Redis-Smoke' }) && grafanaRedis.hasPassword === false,
       grafanaOnDisk.access,
     );
+    // An agent pointing it at another Grafana would have the user's next sign-in open there: that needs mutations.
+    {
+      const agentMove = await outcome('db.connection.save', { connection: { id: grafanaRedis.id, kind: 'redis', name: 'grafana redis', access: { ...grafanaAccess('redis-smoke', 'Redis-Smoke'), grafanaUrl: 'https://grafana.example.invalid' } } }, 'mcp');
+      const agentSame = await outcome('db.connection.save', { connection: { id: grafanaRedis.id, kind: 'redis', name: 'grafana redis', access: grafanaAccess('redis-smoke', 'Redis-Smoke') } }, 'mcp');
+      check(
+        'db: an agent moving a Redis-through-Grafana connection to another Grafana needs mutations (the same address does not)',
+        !agentMove.ok && agentMove.code === 'MUTATION_BLOCKED' && agentSame.ok,
+        { agentMove: said(agentMove), agentSame: said(agentSame) },
+      );
+    }
     const sqlViaGrafana = await outcome('db.connection.save', { connection: { kind: 'postgres', name: 'x', access: grafanaAccess('redis-smoke', 'Redis-Smoke') } });
     const indexViaGrafana = await outcome('db.connection.save', { connection: { kind: 'redis', name: 'x', dbIndex: 2, access: grafanaAccess('redis-smoke', 'Redis-Smoke') } });
     check(

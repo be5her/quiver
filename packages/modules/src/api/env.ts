@@ -102,6 +102,9 @@ function safeDecrypt(host: HostApi, cipher: string, env: Environment, v: Variabl
   try {
     return host.secrets.decrypt(cipher);
   } catch (err) {
+    // A value not encrypted on this machine (it came with the project) is no secret of the user's: treated as unset,
+    // so the editor shows it empty for the user to enter again.
+    if (err instanceof QuiverError && (err.details as { reason?: unknown } | undefined)?.reason === 'not-encrypted-here') return '';
     // A host that cannot read this machine's secrets says so, rather than sending an empty value.
     if (err instanceof QuiverError && err.code === 'SECRET_UNAVAILABLE') {
       throw new QuiverError('SECRET_UNAVAILABLE', `The secret variable "${v.key}" of environment "${env.name}" is encrypted for the Quiver app on this machine. ${err.message} Pass it as ${secretEnvName(v.key)}.`);
@@ -252,11 +255,14 @@ export async function setResolvedVariable(ws: WorkspaceApi, host: HostApi, name:
     await saveEnvironment(ws, host, { ...env, variables: envRows }, true);
     return { name, source: 'environment' };
   }
-  const globalRows = setVariableValue(host.config.get().globalVariables, name, value);
-  if (globalRows) {
-    await host.config.update({ globalVariables: globalRows });
-    return { name, source: 'global' };
-  }
+  // Decided on the global variables as they are on disk at the write, so one changed meanwhile is kept.
+  let found = false;
+  await host.config.update(({ globalVariables }) => {
+    const rows = setVariableValue(globalVariables, name, value);
+    found = Boolean(rows);
+    return rows ? { globalVariables: rows } : {};
+  });
+  if (found) return { name, source: 'global' };
   throw new QuiverError('NOT_FOUND', `No variable named ${name} in the active environment or the global variables`);
 }
 
@@ -277,7 +283,7 @@ export async function defineVariable(
 ): Promise<{ name: string; target: VariableTarget; environmentName?: string }> {
   if (target.kind === 'global') {
     if (secret) throw new QuiverError('INVALID_INPUT', 'Global variables are stored in plain config; keep secrets in an environment');
-    await host.config.update({ globalVariables: defineVariableIn(host.config.get().globalVariables, name, value, newId()) });
+    await host.config.update(({ globalVariables }) => ({ globalVariables: defineVariableIn(globalVariables, name, value, newId()) }));
     return { name, target };
   }
   const env = await getEnvironment(ws, host, target.id, true);

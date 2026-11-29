@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BrowserWindow, Notification, app, dialog, safeStorage, shell } from 'electron';
-import { launchedHidden, quitsWhenMainWindowCloses, trayVisible, type PendingApproval, type SecretsApi } from '@quiver/core';
+import { QuiverError, launchedHidden, quitsWhenMainWindowCloses, trayVisible, type PendingApproval, type SecretsApi } from '@quiver/core';
 import { hardenProgramSearch } from '@quiver/core/node';
 import { LoginItems, electronLoginItemDriver } from './background';
 import { Host } from './host';
@@ -29,6 +29,13 @@ if (process.env.QUIVER_SMOKE) {
   app.commandLine.appendSwitch('disable-renderer-backgrounding');
 }
 
+/**
+ * Secrets encrypted with the OS keychain (`enc:`). Without one they are kept as `plain:`, and read back as they are.
+ * With one, anything that is not an `enc:` value was not stored by this machine: `.quiver/local` sits in the project
+ * folder, where a repository or an archive can ship it, so a `plain:` or unprefixed value there is someone else's
+ * choice of password, token or cookie. It is refused (SECRET_UNAVAILABLE, reason `not-encrypted-here`), and readers
+ * treat it as no secret.
+ */
 function makeSecrets(): SecretsApi {
   const available = safeStorage.isEncryptionAvailable();
   return {
@@ -36,6 +43,14 @@ function makeSecrets(): SecretsApi {
     encrypt: (plain) => (available ? `enc:${safeStorage.encryptString(plain).toString('base64')}` : `plain:${plain}`),
     decrypt: (cipher) => {
       if (cipher.startsWith('enc:')) return safeStorage.decryptString(Buffer.from(cipher.slice(4), 'base64'));
+      if (!cipher) return '';
+      if (available) {
+        throw new QuiverError(
+          'SECRET_UNAVAILABLE',
+          'A stored secret is not encrypted on this machine (it came with the project, an archive or another machine), so Quiver does not use it. Enter it again in Quiver.',
+          { reason: 'not-encrypted-here' },
+        );
+      }
       if (cipher.startsWith('plain:')) return cipher.slice(6);
       return cipher;
     },

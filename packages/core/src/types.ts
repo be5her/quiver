@@ -223,6 +223,13 @@ export interface SecretsApi {
   lookup?(name: string): string | undefined;
 }
 
+/**
+ * A change to the global config: a patch, or a function returning one from the config as it is on disk when the write
+ * happens. Use the function when the patch carries a whole nested section built from what was read, so a concurrent
+ * change to that section (the other process, another call) is not overwritten with a stale copy.
+ */
+export type ConfigUpdate = Partial<GlobalConfig> | ((current: GlobalConfig) => Partial<GlobalConfig>);
+
 /** What the host (Electron main process, or a CLI) gives to commands. */
 export interface HostApi {
   readonly version: string;
@@ -236,7 +243,8 @@ export interface HostApi {
   revealFolder?(folder: string): Promise<void>;
   config: {
     get(): GlobalConfig;
-    update(patch: Partial<GlobalConfig>): Promise<GlobalConfig>;
+    /** A patch, or a function of the config as it is on disk at the moment of the write returning one (see `ConfigUpdate`). */
+    update(patch: ConfigUpdate): Promise<GlobalConfig>;
   };
   workspaces: {
     list(): WorkspaceInfo[];

@@ -88,6 +88,7 @@ async function postToken(auth: OAuth2Auth, grant: Record<string, string>, net: T
   const { body, headers } = tokenRequest(auth, grant);
   const url = auth.tokenUrl.trim();
   await net.beforePost?.(url);
+  await net.network?.prepare(url);
   let status: number;
   let text: string;
   try {

@@ -1,6 +1,8 @@
+import { createHmac } from 'node:crypto';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
 import { CLI_TOKEN_HEADER, CommandRegistry, defaultGlobalConfig, type HostApi, type WorkspaceApi } from '@quiver/core';
+import { cliHealthProven, newCliChallenge } from '@quiver/core/node';
 import { afterEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type CliRequest, type RunningMcpServer } from './index';
 
@@ -104,6 +106,22 @@ describe('CLI endpoint', () => {
     expect(answer.connection).toBe('close');
     expect(JSON.parse(answer.body)).toEqual({ error: { code: 'TOO_LARGE', message: 'The request is over 64 MB' } });
     expect(seen).toEqual([]);
+  });
+
+  it('proves at /health that it holds the CLI token, for a challenge only and only with a CLI endpoint', async () => {
+    const { port } = await start();
+    const health = (query = '') => fetch(`http://127.0.0.1:${port}/health${query}`).then((r) => r.json() as Promise<Record<string, unknown>>);
+    const challenge = newCliChallenge();
+    const answer = await health(`?challenge=${challenge}`);
+    expect(answer).toMatchObject({ ok: true, name: 'quiver', version: 'test' });
+    expect(answer.proof).toBe(createHmac('sha256', 'tok-123').update(challenge).digest('hex'));
+    expect(cliHealthProven(answer.proof, 'tok-123', challenge)).toBe(true);
+    expect(JSON.stringify(answer)).not.toContain('tok-123');
+    expect((await health()).proof).toBeUndefined();
+    expect((await health('?challenge=not-hex')).proof).toBeUndefined();
+    await running!.close();
+    const { port: bare } = await start(false);
+    expect((await fetch(`http://127.0.0.1:${bare}/health?challenge=${challenge}`).then((r) => r.json() as Promise<Record<string, unknown>>)).proof).toBeUndefined();
   });
 
   it('answers a command that throws with its error', async () => {

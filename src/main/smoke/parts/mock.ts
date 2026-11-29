@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { MockCapturedRequest, MockReplayResult, MockRoute, MockServerSummary, WorkspaceInfo } from '@quiver/core';
-import { definePart, freePort, scratchProject, until } from '../part';
+import { definePart, freePort, outcomeOf, scratchProject, until } from '../part';
 
 export default definePart({
   name: 'mock',
@@ -157,10 +157,45 @@ export default definePart({
       const blockedMock = await rpc('tools/call', { name: tool, arguments: args });
       check(`mcp blocks ${tool} by default`, blockedMock.result?.isError === true && (blockedMock.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
     }
-    const mcpMockRoute = await rpc('tools/call', { name: 'mock_route_save', arguments: { serverId: mock.id, route: { method: 'GET', path: '/from-agent', body: '{"agent":true}' } } });
+    // A route saved on a running server changes what the user's app is served at once: it needs mutations.
+    const blockedRoute = await rpc('tools/call', { name: 'mock_route_save', arguments: { serverId: mock.id, route: { method: 'GET', path: '/from-agent', body: '{"agent":true}' } } });
+    check('mcp blocks mock_route_save on a running server by default', blockedRoute.result?.isError === true && (blockedRoute.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'), blockedRoute.result?.content?.[0]?.text?.slice(0, 120));
+    const mcpMockRoute = await outcomeOf(t, 'mock.route.save', { serverId: mock.id, route: { method: 'GET', path: '/from-agent', body: '{"agent":true}' } }, 'mcp', true);
     const agentRoute = await fetch(`${base}/from-agent`);
-    check('mcp can add a mock route that serves immediately', mcpMockRoute.result?.isError !== true && agentRoute.status === 200 && ((await agentRoute.json()) as { agent: boolean }).agent === true, mcpMockRoute.result?.content?.[0]?.text?.slice(0, 120));
+    check('mcp can add a mock route that serves immediately, with mutations allowed', mcpMockRoute.ok && agentRoute.status === 200 && ((await agentRoute.json()) as { agent: boolean }).agent === true, mcpMockRoute.message);
     await fetch(`${base}/from-agent`, { method: 'DELETE' });
+
+    // What an agent may do to a server without mutations: a stopped, loopback, canned mock and its routes, nothing else.
+    {
+      const free = await outcomeOf(t, 'mock.server.save', { server: { name: 'smoke agent gating', routes: [] } }, 'mcp');
+      const id = (free.result as MockServerSummary | undefined)?.id ?? '';
+      const freeRoute = await outcomeOf(t, 'mock.route.save', { serverId: id, route: { method: 'GET', path: '/a', body: 'a' } }, 'mcp');
+      const blocked = await Promise.all([
+        outcomeOf(t, 'mock.server.start', { id }, 'mcp'),
+        outcomeOf(t, 'mock.server.save', { server: { id, host: '0.0.0.0' } }, 'mcp'),
+        outcomeOf(t, 'mock.server.save', { server: { id, autoStart: true } }, 'mcp'),
+        outcomeOf(t, 'mock.server.save', { server: { id, fallback: { type: 'forward', url: `http://127.0.0.1:${echoPort}` } } }, 'mcp'),
+        outcomeOf(t, 'mock.server.save', { server: { name: 'smoke agent lan', host: '0.0.0.0' } }, 'mcp'),
+      ]);
+      // The free save of a stopped server records no port in the machine-wide config.
+      const recorded = host.config.get().mock.ports.some((r) => r.serverId === id);
+      await run('mock.server.save', { server: { id, host: '0.0.0.0' } }, ws.id);
+      // Its routes, while it is stopped but listens beyond this machine, need mutations as its save does.
+      const lanRoute = await outcomeOf(t, 'mock.route.save', { serverId: id, route: { method: 'GET', path: '/b', body: 'b' } }, 'mcp');
+      check('mock: an agent saving a stopped server records no port, and a route of a stopped server listening beyond loopback needs mutations', !recorded && lanRoute.code === 'MUTATION_BLOCKED', { recorded, lanRoute: lanRoute.code });
+      const backToLoopback = await outcomeOf(t, 'mock.server.save', { server: { id, host: '127.0.0.1' } }, 'mcp');
+      await run('mock.server.save', { server: { id, host: '127.0.0.1' } }, ws.id);
+      await run('mock.server.start', { id }, ws.id);
+      const whileRunning = await outcomeOf(t, 'mock.server.save', { server: { id, name: 'renamed' } }, 'mcp');
+      check(
+        'mock: an agent saves a stopped loopback canned server and its routes freely; start, a LAN host, autoStart, a forward, changing those, or saving a running one needs mutations',
+        free.ok && freeRoute.ok && [...blocked, backToLoopback, whileRunning].every((o) => o.code === 'MUTATION_BLOCKED'),
+        { free: free.code, freeRoute: freeRoute.code, blocked: [...blocked, backToLoopback, whileRunning].map((o) => o.code) },
+      );
+      if (id) await run('mock.server.delete', { id }, ws.id);
+      const lan = (await run<MockServerSummary[]>('mock.server.list', {}, ws.id)).find((s) => s.name === 'smoke agent lan');
+      if (lan) await run('mock.server.delete', { id: lan.id }, ws.id);
+    }
 
     // What an agent reads of a mock server and of what it captured: credentials masked; its save back keeps them.
     {
@@ -180,12 +215,13 @@ export default definePart({
       const agentServer = await asAgent('mock.server.get', { id: masked.id });
       const file = path.join(folder, '.quiver', 'mock-servers', `${masked.id}.json`);
       const before = await fs.readFile(file, 'utf8');
-      const back = await asAgent('mock.server.save', { server: agentServer.ok ? agentServer.result : {} });
+      // It is running, so the save needs mutations.
+      const back = await outcomeOf(t, 'mock.server.save', { server: agentServer.ok ? agentServer.result : {} }, 'mcp', true);
       const after = await fs.readFile(file, 'utf8');
       check(
         'mock agent masks: mock_server_get masks route headers, and an agent saving it back changes nothing on disk',
         agentServer.ok && leaks(agentServer.result).length === 0 && back.ok && JSON.stringify({ ...JSON.parse(after), updatedAt: '' }) === JSON.stringify({ ...JSON.parse(before), updatedAt: '' }),
-        { back: back.ok || back.error, after: (JSON.parse(after) as MockServerSummary).routes[0]?.headers },
+        { back: back.ok || back.message, after: (JSON.parse(after) as MockServerSummary).routes[0]?.headers },
       );
       // An agent's path filter looks at the path as the agent reads it: a pattern naming a secret the request carried matches nothing.
       await fetch(`${started.url}/p/mk-tok-12345`, { headers: { authorization: 'Bearer mk-tok-12345' } });

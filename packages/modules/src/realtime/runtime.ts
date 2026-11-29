@@ -358,6 +358,7 @@ export class RealtimeRuntime {
     s.status = s.attempts > 0 ? 'reconnecting' : 'connecting';
     this.notify(s, 'status');
     s.network = s.host ? await resolveNetwork(s.host, s.workspace) : undefined;
+    if (s.network && s.target) await s.network.prepare(toHttpUrl(s.target.url)).catch(() => undefined);
     return s.definition.kind === 'sse' ? this.openSse(s) : this.openSocket(s);
   }
 
@@ -543,7 +544,13 @@ export class RealtimeRuntime {
     s.reconnectTimer = setTimeout(() => {
       s.reconnectTimer = null;
       if (s.manual) return;
-      void this.open(s);
+      // A reconnect nobody awaits: a failure to even start (the network settings unreadable) ends it, said once.
+      this.open(s).catch((err) => {
+        s.error = errorMessage(err, 'Could not reconnect');
+        s.status = 'disconnected';
+        this.record(s, system(s, 'error', s.error));
+        this.notify(s, 'status');
+      });
     }, delay);
   }
 

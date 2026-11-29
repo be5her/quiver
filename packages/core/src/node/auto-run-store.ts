@@ -37,6 +37,15 @@ export class AutoRunApprovals implements AutoRunApi {
     }
   }
 
+  /** A file that cannot be read (after a few tries) has none. */
+  async has(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string): Promise<boolean> {
+    try {
+      return typeof (await this.read()).approved[autoRunKey(ws.id, kind, id)] === 'string';
+    } catch {
+      return false;
+    }
+  }
+
   approve(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string, spec: unknown): Promise<void> {
     if (spec === null || spec === undefined) return Promise.resolve();
     const hash = autoRunHash(spec);
@@ -113,7 +122,7 @@ export class AutoRunApprovals implements AutoRunApi {
 }
 
 /** Windows refuses a read of, or a rename over, a file another process has open for a moment (EPERM, EBUSY); try a few times. */
-async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
+export async function withRetry<T>(fn: () => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await fn();

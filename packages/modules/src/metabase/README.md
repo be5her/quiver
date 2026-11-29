@@ -27,7 +27,7 @@ For the last two the views offer to open the connection, where the key is set. O
 
 ## Storage
 
-Connections are committed under `.quiver/metabase-connections/` and hold no secret. API keys are encrypted per machine in `.quiver/local` (`metabase-secrets`) and never committed. The native query history is per machine, under `.quiver/local` (`metabase-history`). Browser sign-ins are Electron session partitions in the app data folder, one per Metabase origin. Views refresh on `metabase.changed` when a session, a key or the history changes.
+Connections are committed under `.quiver/metabase-connections/` and hold no secret. API keys are encrypted per machine in `.quiver/local` (`metabase-secrets`) and never committed. A key in that file that was not encrypted on this machine (it came with the project, an archive or another machine) is not used and counts as not stored (`hasApiKey` false), and the connection's session says once that it must be entered again; deleting the connection removes it. The native query history is per machine, under `.quiver/local` (`metabase-history`). Browser sign-ins are Electron session partitions in the app data folder, one per Metabase origin. Views refresh on `metabase.changed` when a session, a key or the history changes.
 
 A stored API key is bound on this machine to the origin it was set for: when you set the key in the connection tab (or `metabase.apikey.set` from Quiver or the command line), Quiver records the origin of the connection's address (in `auto-run-approvals.json` in the app data folder, as kind `metabase-secret`, only a SHA-256). Before every request that would carry the key, by anyone, the connection's current origin is compared with it; when it differs the key is not sent and nothing is requested: the call fails with `AUTH_REQUIRED` and `details.reason: "secret-unbound"`, saying the stored API key was saved for a different address and to open the connection and enter it again, and the session check shows the connection signed out with that message, so the views offer to open the connection where the key is set. A pull or an agent's edit that gives the committed connection another address therefore never takes the key along. Saving the new address keeps the old binding; setting the key again binds it to the address the connection has now. The connection tab sends the address it showed with the key (`forUrl`): when the connection was pointed elsewhere meanwhile (a pull, an agent), the key is refused with `CONFLICT` ("This connection's address changed while you were entering the secret (now …)") and neither stored nor sent; from the command line `forUrl` may be left out. Clearing the key or deleting the connection drops the binding, and an agent's `metabase_apikey_set` (mutations allowed) never makes or moves one. Keys stored before Quiver bound them are not bound automatically: each such connection shows the error once ("saved before Quiver recorded the address") until the key is set again. Browser sign-ins are not concerned: their session lives in the partition of the origin itself.
 
@@ -45,7 +45,7 @@ Allowed:
 - `metabase_history_list`
 
 Decided per call:
-- `metabase_connection_save`: gated when it gives a connection with a stored API key another `url` (the key would be sent there); creating, renaming and other changes are allowed
+- `metabase_connection_save`: gated when it gives a connection with a stored API key another `url` (the key would be sent there), or a browser sign-in connection another `url` (your next sign-in would open its page); creating, renaming and other changes are allowed
 - `metabase_query_run`: `SELECT`, `SHOW` and `EXPLAIN` work, anything that writes is gated
 - `metabase_export`: exports a question (`cardId`), SQL (`sql`) or a table through filters (`tableId`); gated when it writes a file, or when its SQL writes; without a path it returns CSV or JSON as text. With mutations enabled an agent's file (its name with the extension added) must still be inside the workspace folder, links followed, not a link itself and never under `.git` or `.quiver` (in any spelling Windows opens the same, `.GIT`, `.quiver.`), checked before anything reaches Metabase and before the user is asked; the user exports anywhere
 
@@ -54,6 +54,8 @@ Gated:
 - `metabase_apikey_set` and `metabase_apikey_clear`; a key an agent sets is never bound to an address, so it is not sent until you set it in Quiver
 - `metabase_connection_delete`, which also clears the key
 - `metabase_history_clear`
+
+The sign-in window shows https only, or plain http on this machine (`127.0.0.1`, `localhost`, `[::1]`): a page navigating, a server redirecting or a popup opening anywhere else is stopped, and the window's title names the origin shown (a page cannot change it). A frame inside the page is held to the same rule, and a download the page starts is cancelled. A browser connection whose address is plain http on the network (a LAN name such as `http://metabase.lan`) is refused for sign-in with INVALID_INPUT saying that sign-in pages must be https, or http on this machine only, as the password and session would cross the network readable; there is no way around it, so use its https address.
 
 Signing in is not a tool: it needs a person at the window, so `metabase.signin` is hidden from MCP and the palette. A call from an agent when nobody is signed in fails with `SIGN_IN_REQUIRED`, and its message tells the agent to ask you to sign in from Quiver's Metabase view. API keys are never returned: `metabase_apikey_set` answers with the connection summary, which says only whether a key is stored (`hasApiKey`).
 
@@ -65,6 +67,8 @@ The smoke runs a fake Metabase. Its login page signs in the way Google's button 
 
 The host-level checks cover:
 - normalising the address and refusing a bad one
+- an agent moving a browser connection to another address gated (the same address not), and a sign-in at a plain http address on the network refused
+- an API key not encrypted on this machine reported as not stored, the session saying to enter it again, and deleting the connection removing it
 - `SIGN_IN_REQUIRED` before signing in, then sign-in, who is signed in, the session cookie kept for 14 days so it survives a restart, and a second sign-in that opens no window and keeps a session cookie that has no expiry yet
 - databases, tables with their fields, the collection tree and items, and search
 - a question with a parameter and its columns, and a dashboard's questions

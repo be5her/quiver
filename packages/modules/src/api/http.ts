@@ -344,6 +344,8 @@ export async function sendPrepared(prepared: PreparedRequest, options: SendOptio
       const hopHeaders = withJarCookies(current.headers, jarCookies);
       const first = redirects.length === 0;
       const userCookies = cookies?.secretCookiesFor?.(current.url) ?? [];
+      // The certificate entry for this hop's host only, read now (a redirect may lead to another).
+      await network?.prepare(current.url);
       const own = userCookies.length > 0 || (network ? presentsCertificate(current.url, network) : false);
       // Without a guard nothing tells what the request carries: taken as secret, so the cookies it gets are the user's.
       const carriesSecrets = (first && (guard?.carries ?? true)) || own;

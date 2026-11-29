@@ -158,19 +158,16 @@ export default definePart({
         );
         opened = await project.reopen();
         const withCa = await status(opened, planted.id);
-        await run('realtime.connect', { id: planted.id }, opened.id);
-        opened = await project.reopen();
-        const caApproved = await status(opened, planted.id);
-        await fs.writeFile(caFile, rootCertificates[1]);
-        opened = await project.reopen();
-        const caChanged = await status(opened, planted.id);
+        // An entry the user never saved here is not applied at all (api-certificate): a hand connect fails naming it.
+        const byHand = await host.invoke('realtime.connect', { id: planted.id }, { caller: 'ui', workspaceId: opened.id });
+        const byHandError = byHand.ok ? ((byHand.result as RealtimeConnectionSummary).error ?? '') : byHand.error.message;
         await fs.rm(path.join(local, 'certificates.json'), { force: true });
         opened = await project.reopen();
         const caGone = await status(opened, planted.id);
         check(
-          'realtime: adding a CA for the host, changing its file or removing it revokes it, and connecting by hand approves the CA as it is',
-          withCa === 'disconnected' && caApproved === 'open' && caChanged === 'disconnected' && caGone === 'disconnected',
-          { withCa, caApproved, caChanged, caGone },
+          'realtime: a CA entry planted for the host stops it connecting by itself and is not applied to a hand connect (which fails naming it), and with it gone the earlier approval holds again',
+          withCa === 'disconnected' && (!byHand.ok || (byHand.result as RealtimeConnectionSummary).status !== 'open') && byHandError.includes('not the one confirmed') && caGone === 'open',
+          { withCa, byHand: byHandError, caGone },
         );
         await project.plant('realtime-connections', { ...planted, url: `ws://127.0.0.1:${wsPort}/chat?room=changed` });
         opened = await project.reopen();

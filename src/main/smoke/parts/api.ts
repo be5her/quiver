@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { REDACTED } from '@quiver/core';
 import type { ApiCollection, ApiRequest, ApiResponse, ApiRun, StreamRead, JarCookie, GraphqlSchemaDoc, Environment, HistoryEntry, WorkspaceInfo } from '@quiver/core';
-import { askedOutcome, definePart, outcomeOf, until } from '../part';
+import { askedOutcome, definePart, outcomeOf, until, type Outcome } from '../part';
 
 export default definePart({
   name: 'api',
@@ -1538,6 +1538,114 @@ export default definePart({
       }
       await run('api.certificate.delete', { id: pem.id }, ws.id);
 
+      // .quiver/local sits in the project folder, where a repository or an archive can ship it: a certificate entry or
+      // file not as the user saved it here is not applied (for its hosts only), a value not encrypted on this machine is
+      // no secret, and a cookie jar in the old plain format is no jar.
+      {
+        const local = path.join(folder, '.quiver', 'local');
+        const certsFile = path.join(local, 'certificates.json');
+        const certsBefore = await fs.readFile(certsFile, 'utf8').catch(() => null);
+        const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-certs-'));
+        const copy = async (name: string) => {
+          await fs.copyFile(path.join(certs, name), path.join(scratch, name));
+          return path.join(scratch, name);
+        };
+        const [crt, key, ca] = [await copy('client.crt'), await copy('client.key'), await copy('ca.crt')];
+        const pattern = `127.0.0.1:${mtlsPort}`;
+        const send = async (caller: 'ui' | 'mcp' = 'ui') => outcomeOf(t, 'api.request.send', { request: plain(mtlsUrl), record: false }, caller, caller === 'mcp');
+        const statusOf = (o: Outcome) => (o.ok ? (o.result as ApiResponse).status : o.message);
+        try {
+          // Planted straight into the file: not applied to its host, which fails saying so; other hosts are untouched.
+          await fs.writeFile(certsFile, JSON.stringify([{ id: 'planted-cert', hostPattern: pattern, certPath: crt, keyPath: key, pfxPath: '', caPath: ca, passphraseCipher: '' }]));
+          const planted = await send();
+          const otherHost = await outcomeOf(t, 'api.request.send', { request: plain(`http://127.0.0.1:${echoPort}/other`), record: false });
+          await run('api.certificate.save', { certificate: { id: 'planted-cert', hostPattern: pattern, certPath: crt, keyPath: key, caPath: ca } }, ws.id);
+          const saved = await send();
+          // A file changed since the save (a pull, an agent writing project files) is not applied until saved again.
+          await fs.appendFile(crt, '\n');
+          const changed = await send();
+          await run('api.certificate.save', { certificate: { id: 'planted-cert', hostPattern: pattern, certPath: crt, keyPath: key, caPath: ca } }, ws.id);
+          const savedAgain = await send();
+          check(
+            'certificates: an entry planted in certificates.json or a file changed since the save is not applied (its host fails naming it, others are untouched) until the user saves it in Quiver',
+            !planted.ok && (planted.message ?? '').includes('not the one confirmed') && (planted.message ?? '').includes('save it') && otherHost.ok &&
+              statusOf(saved) === 200 && !changed.ok && (changed.message ?? '').includes('not the one confirmed') && statusOf(savedAgain) === 200,
+            { planted: statusOf(planted), otherHost: statusOf(otherHost), saved: statusOf(saved), changed: statusOf(changed), savedAgain: statusOf(savedAgain) },
+          );
+          // A file that cannot be read: the user gets its path and the error code, an agent its base name only.
+          await fs.rm(crt);
+          const uiGone = await send();
+          const agentGone = await send('mcp');
+          check(
+            'certificates: an unreadable certificate file is reported with its path and error code to the user and by its base name only to an agent',
+            (uiGone.message ?? '').includes(crt) && (uiGone.message ?? '').includes('ENOENT') &&
+              (agentGone.message ?? '').includes('(client.crt)') && !(agentGone.message ?? '').includes(scratch) && !(agentGone.message ?? '').includes('ENOENT'),
+            { ui: uiGone.message, agent: agentGone.message },
+          );
+          // Recorded in the history by the user's send, it reaches an agent by its base name too: the text is recognised by its shape.
+          await outcomeOf(t, 'api.request.send', { request: plain(mtlsUrl) });
+          const agentHistory = await outcomeOf(t, 'api.history.list', { limit: 1 }, 'mcp');
+          const historyError = agentHistory.ok ? String((agentHistory.result as { error?: string }[])[0]?.error ?? '') : (agentHistory.message ?? '');
+          check(
+            'certificates: a recorded certificate read error reaches an agent by the base name only (api.history.list)',
+            historyError.includes('(client.crt)') && !historyError.includes(scratch) && !historyError.includes('ENOENT'),
+            historyError,
+          );
+          // The user may save an entry that only trusts a CA for its hosts; an agent may not.
+          const caOnly = await outcomeOf(t, 'api.certificate.save', { certificate: { hostPattern: 'ca-only.example.com', caPath: ca } });
+          const caOnlyAgent = await outcomeOf(t, 'api.certificate.save', { certificate: { hostPattern: 'ca-only-agent.example.com', caPath: ca } }, 'mcp', true);
+          if (caOnly.ok) await run('api.certificate.delete', { id: (caOnly.result as { id: string }).id }, ws.id);
+          check('certificates: the user can save an entry with only a CA file, an agent cannot', caOnly.ok && !caOnlyAgent.ok && caOnlyAgent.code === 'INVALID_INPUT', { caOnly: caOnly.ok || caOnly.message, agent: caOnlyAgent.ok || caOnlyAgent.message });
+          // An agent's save (inside the project, no CA) is not applied either until the user saves it once.
+          await fs.mkdir(path.join(folder, 'certs'), { recursive: true });
+          await fs.copyFile(path.join(certs, 'client.p12'), path.join(folder, 'certs', 'agent.p12'));
+          await fs.writeFile(certsFile, '[]');
+          const byAgent = await outcomeOf(t, 'api.certificate.save', { certificate: { hostPattern: pattern, pfxPath: 'certs/agent.p12', passphrase: 'smoke-pass' } }, 'mcp', true);
+          const agentId = (byAgent.result as { id?: string } | undefined)?.id ?? '';
+          const insecure = (o: { request: ApiRequest }) => outcomeOf(t, 'api.request.send', { ...o, record: false, options: { insecure: true } });
+          const agentSaved = await insecure({ request: plain(mtlsUrl) });
+          const stored = (await run<{ id: string; pfxPath: string }[]>('api.certificate.list', {}, ws.id)).find((c) => c.id === agentId);
+          await run('api.certificate.save', { certificate: { id: agentId, hostPattern: pattern, pfxPath: stored?.pfxPath ?? '' } }, ws.id);
+          const userSaved = await insecure({ request: plain(mtlsUrl) });
+          check(
+            'certificates: a certificate an agent saved is not applied until the user saves it in Quiver',
+            byAgent.ok && !agentSaved.ok && (agentSaved.message ?? '').includes('not the one confirmed') && statusOf(userSaved) === 200,
+            { byAgent: byAgent.ok || byAgent.message, agentSaved: statusOf(agentSaved), userSaved: statusOf(userSaved) },
+          );
+          await run('api.certificate.delete', { id: agentId }, ws.id);
+        } finally {
+          if (certsBefore === null) await fs.rm(certsFile, { force: true });
+          else await fs.writeFile(certsFile, certsBefore);
+          await fs.rm(scratch, { recursive: true, force: true });
+          await fs.rm(path.join(folder, 'certs'), { recursive: true, force: true });
+        }
+        // A value not encrypted on this machine is refused where the keychain is there; the cookie jar's old plain
+        // format and a jar not encrypted here are no jar.
+        const secrets = host.api.secrets;
+        const refusedPlain = (() => {
+          try {
+            secrets.decrypt('plain:planted');
+            return 'read';
+          } catch (err) {
+            return (err as { details?: { reason?: string } }).details?.reason ?? 'other';
+          }
+        })();
+        const jarFile = path.join(local, 'cookies.json');
+        const jarBefore = await fs.readFile(jarFile, 'utf8').catch(() => null);
+        const plantedCookie: JarCookie = { name: 'planted', value: 'x', domain: '127.0.0.1', path: '/', hostOnly: true, secure: false, httpOnly: false, expiresAt: null, createdAt: Date.now() };
+        await fs.writeFile(jarFile, JSON.stringify([plantedCookie]));
+        const fromArray = await run<unknown[]>('api.cookie.list', {}, ws.id);
+        await fs.writeFile(jarFile, JSON.stringify({ cipher: `plain:${JSON.stringify([plantedCookie])}` }));
+        const fromPlain = await run<unknown[]>('api.cookie.list', {}, ws.id);
+        if (jarBefore === null) await fs.rm(jarFile, { force: true });
+        else await fs.writeFile(jarFile, jarBefore);
+        check(
+          'secrets: with the keychain there, a value not encrypted on this machine is refused, and a planted plain cookie jar (old array or plain cipher) reads as empty',
+          !secrets.available || (refusedPlain === 'not-encrypted-here' && secrets.decrypt(secrets.encrypt('round')) === 'round' && fromArray.length === 0 && fromPlain.length === 0),
+          { available: secrets.available, refusedPlain, fromArray: fromArray.length, fromPlain: fromPlain.length },
+        );
+      }
+
       // The proxy: undici tunnels every request with CONNECT (https with the certificate again), with the proxy credentials; the bypass list goes direct.
       const before = proxySeen.length;
       await run('api.network.save', { proxy: 'manual', url: `http://127.0.0.1:${proxyPort}`, noProxy: [], username: 'smoke', password: 'proxy-pass' }, null);
@@ -1559,6 +1667,23 @@ export default definePart({
       const shown = await run<{ hasPassword: boolean; passwordCipher?: string }>('api.network.get', {}, null);
       const agentNet = await host.invoke('api.network.save', { proxy: 'none' }, { caller: 'mcp' });
       await run('api.network.save', { proxy: 'none', url: '', noProxy: ['localhost', '127.0.0.1', '::1'], username: '', password: '' }, null);
+      // A proxy password saved while the keychain was unavailable (`plain:`) cannot be read now: it breaks nothing while
+      // no manual proxy with a user name uses it; through that proxy the request fails saying so; Settings sees it and can clear it.
+      if (host.api.secrets.available) {
+        await run('config.update', { patch: { network: { passwordCipher: 'plain:old-pass' } } }, null);
+        const unaffected = await outcomeOf(t, 'api.request.send', { request: plain(`http://127.0.0.1:${echoPort}/no-proxy`), record: false });
+        await run('config.update', { patch: { network: { proxy: 'manual', url: `http://127.0.0.1:${proxyPort}`, username: 'smoke', noProxy: [] } } }, null);
+        const throughIt = await outcomeOf(t, 'api.request.send', { request: plain(`http://127.0.0.1:${echoPort}/through-unreadable`), record: false });
+        const seenUnreadable = await run<{ hasPassword: boolean; passwordUnreadable?: boolean }>('api.network.get', {}, null);
+        await run('api.network.save', { proxy: 'manual', url: `http://127.0.0.1:${proxyPort}`, noProxy: [], username: 'smoke', password: '' }, null);
+        const cleared = await run<{ hasPassword: boolean; passwordUnreadable?: boolean }>('api.network.get', {}, null);
+        await run('api.network.save', { proxy: 'none', url: '', noProxy: ['localhost', '127.0.0.1', '::1'], username: '', password: '' }, null);
+        check(
+          'proxy: an unreadable stored password breaks no request without a manual proxy, fails a request through one saying to enter it again, and Settings shows and clears it',
+          unaffected.ok && !throughIt.ok && (throughIt.message ?? '').includes('cannot be read on this machine') && seenUnreadable.hasPassword && seenUnreadable.passwordUnreadable === true && !cleared.hasPassword && cleared.passwordUnreadable === false,
+          { unaffected: unaffected.ok || unaffected.message, throughIt: throughIt.ok || throughIt.message, seenUnreadable, cleared },
+        );
+      }
       check(
         'proxy: a manual proxy carries http and https requests and OAuth 2.0 token requests with its credentials, the bypass list goes direct, the password stays hidden, agents may not change it',
         viaProxy.status === 200 &&

@@ -26,7 +26,6 @@ import {
   parseTshDatabases,
   parseTshKubeClusters,
   proxiesToAutoLogin,
-  proxyAddress,
   resolveKubeAction,
   sameProxy,
   setAutoRenew,
@@ -34,6 +33,8 @@ import {
   setKubeProtected,
   teleportSignInPartition,
   togglePin,
+  validProxyAddress,
+  proxyAddress,
   type Caller,
   type DbConnection,
   type DbConnectionSummary,
@@ -139,6 +140,34 @@ async function listKubeClusters(host: HostApi, proxy: string | undefined, refres
   return out;
 }
 
+/** How many clusters and pins the global config keeps at most, like the protected Kubernetes clusters. */
+const MAX_CLUSTERS = 200;
+const MAX_PINS = 200;
+
+/** A proxy address fit to store or hand to tsh (`validProxyAddress`), or INVALID_INPUT saying what it must look like. */
+function requireProxy(proxy: string): string {
+  const addr = validProxyAddress(proxy);
+  if (!addr) throw new QuiverError('INVALID_INPUT', proxy.trim() ? 'A Teleport proxy address is host[:port], e.g. teleport.example.com:443: a DNS name, IPv4 or [IPv6] address and a port from 1 to 65535, nothing else' : 'Proxy address is empty', { proxy });
+  return addr;
+}
+
+/**
+ * A proxy address for taking something away (an unpin, turning a setting off): any stored entry, valid or not, since an
+ * entry saved before addresses were checked (or hand-edited) must still be removable. Only an empty one is refused.
+ */
+function removableProxy(proxy: string): string {
+  const addr = proxyAddress(proxy);
+  if (!addr) throw new QuiverError('INVALID_INPUT', 'Proxy address is empty', { proxy });
+  return addr;
+}
+
+/** An agent's login names its cluster, so the approval shows where it logs in, and a valid one. */
+function requireAgentLoginProxy(caller: Caller, proxy: string | undefined): void {
+  if (caller !== 'mcp') return;
+  if (!proxy?.trim()) throw new QuiverError('INVALID_INPUT', 'Name the cluster to log in to: pass proxy (teleport.status lists them)');
+  requireProxy(proxy);
+}
+
 const ProxyInput = z.string().optional().describe('Proxy address of the cluster (see teleport.status). Defaults to the only usable cluster, else the current tsh profile.');
 
 // ---------- session ----------
@@ -165,10 +194,13 @@ const login = defineCommand({
     'Runs tsh login --proxy=<addr> for one cluster. The cluster default connector is SSO, so a browser window opens (a Quiver sign-in window when Sign in inside Quiver is on for the cluster, which shows itself only if the identity provider wants the user) and the call returns when tsh exits (up to five minutes). Output lines are returned so links and MFA prompts are visible.',
   scope: 'global',
   mutating: true,
-  input: z.object({ proxy: z.string().optional().describe('Proxy address to log in to; required when several clusters are known') }),
+  input: z.object({ proxy: z.string().optional().describe('Proxy address to log in to; required for agents, and when several clusters are known') }),
+  // Refused before the user is asked: an approval that does not say where the login goes.
+  beforeApproval: async ({ proxy }, ctx) => requireAgentLoginProxy(ctx.caller, proxy),
   handler: async ({ proxy }, ctx): Promise<TeleportLoginResult> => {
+    requireAgentLoginProxy(ctx.caller, proxy);
     const { session } = getTeleport(ctx.host);
-    const result = await session.login(proxy);
+    const result = await session.login(proxy?.trim() ? requireProxy(proxy) : proxy);
     invalidateCaches(result.proxy);
     return result;
   },
@@ -212,12 +244,17 @@ const clusterAdd = defineCommand({
   title: 'Add Teleport cluster',
   description: 'Adds a proxy address to the clusters shown in the Teleport module. Clusters tsh already has a profile for appear without this.',
   scope: 'global',
+  // A cluster Quiver logs in to (by itself too, with Keep me logged in): shared state the user decides on.
+  mutating: true,
   input: z.object({ proxy: z.string().describe('Proxy address, e.g. teleport.example.com:443') }),
   handler: async ({ proxy }, ctx): Promise<TeleportStatus> => {
-    const addr = proxyAddress(proxy);
-    if (!addr) throw new QuiverError('INVALID_INPUT', 'Proxy address is empty');
-    const teleport = ctx.host.config.get().teleport;
-    if (!teleport.proxies.some((p) => sameProxy(p, addr))) await ctx.host.config.update({ teleport: { ...teleport, proxies: [...teleport.proxies, addr] } });
+    const addr = requireProxy(proxy);
+    // Decided on the list as it is on disk at the write: nothing is written when the cluster is there already.
+    await ctx.host.config.update(({ teleport }) => {
+      if (teleport.proxies.some((p) => sameProxy(p, addr))) return {};
+      if (teleport.proxies.length >= MAX_CLUSTERS) throw new QuiverError('INVALID_INPUT', `At most ${MAX_CLUSTERS} Teleport clusters can be added. Remove one first.`, { max: MAX_CLUSTERS });
+      return { teleport: { ...teleport, proxies: [...teleport.proxies, addr] } };
+    });
     return getTeleport(ctx.host).session.refresh();
   },
 });
@@ -232,11 +269,10 @@ const clusterRemove = defineCommand({
   input: z.object({ proxy: z.string() }),
   handler: async ({ proxy }, ctx): Promise<TeleportStatus> => {
     const { session, tunnels, forwards } = getTeleport(ctx.host);
-    const teleport = ctx.host.config.get().teleport;
     session.forgetRenewals(proxy);
     await Promise.all([tunnels.stopCluster(proxy), forwards.stopCluster(proxy)]);
     invalidateCaches(proxy);
-    await ctx.host.config.update({
+    await ctx.host.config.update(({ teleport }) => ({
       teleport: {
         ...teleport,
         proxies: teleport.proxies.filter((p) => !sameProxy(p, proxy)),
@@ -244,7 +280,7 @@ const clusterRemove = defineCommand({
         autoRenew: setAutoRenew(teleport.autoRenew, proxy, false),
         inAppSignIn: setProxyListed(teleport.inAppSignIn, proxy, false),
       },
-    });
+    }));
     await forgetSignIn(ctx.host, proxy);
     return session.refresh();
   },
@@ -260,10 +296,9 @@ const clusterAutoRenew = defineCommand({
   mutating: true,
   input: z.object({ proxy: z.string().describe('Proxy address of the cluster (see teleport.status)'), enabled: z.boolean() }),
   handler: async ({ proxy, enabled }, ctx): Promise<TeleportStatus> => {
-    const addr = proxyAddress(proxy);
-    if (!addr) throw new QuiverError('INVALID_INPUT', 'Proxy address is empty');
-    const teleport = ctx.host.config.get().teleport;
-    if (isAutoRenewOn(teleport, addr) !== enabled) await ctx.host.config.update({ teleport: { ...teleport, autoRenew: setAutoRenew(teleport.autoRenew, addr, enabled) } });
+    // Turning it off works for any stored entry, one that would not pass as an address today too.
+    const addr = enabled ? requireProxy(proxy) : removableProxy(proxy);
+    await ctx.host.config.update(({ teleport }) => (isAutoRenewOn(teleport, addr) === enabled ? {} : { teleport: { ...teleport, autoRenew: setAutoRenew(teleport.autoRenew, addr, enabled) } }));
     // Turned off while its renewal runs or waits: that tsh login is cancelled, not left to finish.
     if (!enabled) getTeleport(ctx.host).session.forgetRenewals(addr);
     ctx.host.emit('teleport.changed', { reason: 'status' });
@@ -287,11 +322,9 @@ const clusterInAppSignIn = defineCommand({
   mutating: true,
   input: z.object({ proxy: z.string().describe('Proxy address of the cluster (see teleport.status)'), enabled: z.boolean() }),
   handler: async ({ proxy, enabled }, ctx): Promise<TeleportStatus> => {
-    const addr = proxyAddress(proxy);
-    if (!addr) throw new QuiverError('INVALID_INPUT', 'Proxy address is empty');
+    const addr = enabled ? requireProxy(proxy) : removableProxy(proxy);
     if (enabled && !ctx.host.web) throw new QuiverError('INVALID_INPUT', 'Signing in inside Quiver needs the Quiver desktop app');
-    const teleport = ctx.host.config.get().teleport;
-    if (isInAppSignInOn(teleport, addr) !== enabled) await ctx.host.config.update({ teleport: { ...teleport, inAppSignIn: setProxyListed(teleport.inAppSignIn, addr, enabled) } });
+    await ctx.host.config.update(({ teleport }) => (isInAppSignInOn(teleport, addr) === enabled ? {} : { teleport: { ...teleport, inAppSignIn: setProxyListed(teleport.inAppSignIn, addr, enabled) } }));
     if (!enabled) await forgetSignIn(ctx.host, addr);
     ctx.host.emit('teleport.changed', { reason: 'status' });
     return getTeleport(ctx.host).session.refresh();
@@ -320,19 +353,28 @@ const pin = defineCommand({
   title: 'Pin Teleport resource',
   description: 'Pins or unpins a database or Kubernetes cluster of a Teleport cluster so it shows at the top of the Teleport sidebar. Omit pinned to toggle. Returns the full pin list.',
   scope: 'global',
+  // The global config, shared by every workspace on this machine.
+  mutating: true,
   input: z.object({
     proxy: z.string().describe('Proxy address of the cluster the resource belongs to'),
     kind: z.enum(['db', 'kube']),
     name: z.string(),
     pinned: z.boolean().optional(),
   }),
-  handler: async ({ proxy, kind, name, pinned }, ctx): Promise<TeleportPin[]> => {
-    const teleport = ctx.host.config.get().teleport;
-    const next = pinned ?? !isPinned(teleport.pins, kind, proxy, name);
-    const pins = togglePin(teleport.pins, { proxy, kind, name }, next);
-    await ctx.host.config.update({ teleport: { ...teleport, pins } });
+  handler: async ({ proxy: given, kind, name, pinned }, ctx): Promise<TeleportPin[]> => {
+    // An unpin works for any stored entry; only a pin needs an address that passes today.
+    const proxy = pinned === false ? removableProxy(given) : (validProxyAddress(given) ?? removableProxy(given));
+    // Decided on the list as it is on disk at the write, so a pin added meanwhile (the other process) stays.
+    const saved = await ctx.host.config.update(({ teleport }) => {
+      const next = pinned ?? !isPinned(teleport.pins, kind, proxy, name);
+      if (next) requireProxy(given);
+      if (next && !isPinned(teleport.pins, kind, proxy, name) && teleport.pins.length >= MAX_PINS) {
+        throw new QuiverError('INVALID_INPUT', `At most ${MAX_PINS} Teleport resources can be pinned. Unpin one first.`, { max: MAX_PINS });
+      }
+      return { teleport: { ...teleport, pins: togglePin(teleport.pins, { proxy, kind, name }, next) } };
+    });
     ctx.host.emit('teleport.changed', { reason: 'pins' });
-    return pins;
+    return saved.teleport.pins;
   },
 });
 
@@ -660,11 +702,13 @@ const kubeProtect = defineCommand({
     const proxy = await resolveKubeProxy(ctx.host, proxyArg, cluster);
     // An agent's entry under a name tsh does not list would protect nothing while looking as if it did.
     if (on && ctx.caller === 'mcp') await requireExactKube(ctx.host, proxy, cluster);
-    const teleport = ctx.host.config.get().teleport;
-    if (on && !isKubeProtected(teleport.protectedKubes, proxy, cluster) && teleport.protectedKubes.length >= MAX_PROTECTED_KUBES) {
-      throw new QuiverError('INVALID_INPUT', `At most ${MAX_PROTECTED_KUBES} Kubernetes clusters can be protected. Unprotect one in Quiver first.`, { max: MAX_PROTECTED_KUBES });
-    }
-    await ctx.host.config.update({ teleport: { ...teleport, protectedKubes: setKubeProtected(teleport.protectedKubes, { proxy, name: cluster }, on) } });
+    // The cap is checked on the list as it is on disk at the write.
+    await ctx.host.config.update(({ teleport: current }) => {
+      if (on && !isKubeProtected(current.protectedKubes, proxy, cluster) && current.protectedKubes.length >= MAX_PROTECTED_KUBES) {
+        throw new QuiverError('INVALID_INPUT', `At most ${MAX_PROTECTED_KUBES} Kubernetes clusters can be protected. Unprotect one in Quiver first.`, { max: MAX_PROTECTED_KUBES });
+      }
+      return { teleport: { ...current, protectedKubes: setKubeProtected(current.protectedKubes, { proxy, name: cluster }, on) } };
+    });
     ctx.host.emit('teleport.changed', { reason: 'protected' });
     return { proxy, cluster, protected: on };
   },

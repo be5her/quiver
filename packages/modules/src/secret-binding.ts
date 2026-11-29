@@ -48,3 +48,32 @@ export function assertTargetUnchanged(seen: unknown, current: unknown, now: stri
   if (seen === undefined || canonicalJson(seen) === canonicalJson(current)) return;
   throw new QuiverError('CONFLICT', `This connection's address changed while you were entering the secret (now ${now || 'no address'}). Check it and enter the secret again.`, { reason: 'target-changed' });
 }
+
+/** Whether `err` is the host refusing a stored value that was not encrypted on this machine (reason `not-encrypted-here`). */
+export function isNotEncryptedHere(err: unknown): boolean {
+  return err instanceof QuiverError && err.code === 'SECRET_UNAVAILABLE' && (err.details as { reason?: unknown } | undefined)?.reason === 'not-encrypted-here';
+}
+
+/**
+ * Whether a stored cipher counts as a secret stored on this machine: not one the host refuses as not encrypted here
+ * (one that came with the project, an archive or another machine), which is never used and so is reported as not
+ * stored, for the forms to ask for it again. A value this host merely cannot read (the headless CLI) is still stored.
+ */
+export function storedHere(host: HostApi, cipher: string | undefined): boolean {
+  if (!cipher) return false;
+  try {
+    host.secrets.decrypt(cipher);
+    return true;
+  } catch (err) {
+    return !isNotEncryptedHere(err);
+  }
+}
+
+/** The error a connection shows, once, when its stored secret was refused as not encrypted on this machine. */
+export function notEncryptedHereError(what: string, name: string, connectionId: string): QuiverError {
+  return new QuiverError(
+    'AUTH_REQUIRED',
+    `The stored ${what} of "${name}" was not encrypted on this machine (it came with the project, an archive or another machine), so it is not used. Enter it again in Quiver.`,
+    { reason: 'not-encrypted-here', connectionId },
+  );
+}

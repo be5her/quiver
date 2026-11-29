@@ -4,7 +4,11 @@ import type { CookieHooks } from './http';
 /** The workspace's cookie jar, per machine under `.quiver/local`. */
 export const COOKIES_DOC = 'cookies';
 
-/** The file: the jar's JSON encrypted with the OS keychain, like OAuth tokens. A jar written before that is a plain array, read once and rewritten encrypted. */
+/**
+ * The file: the jar's JSON encrypted with the OS keychain, like OAuth tokens. `.quiver/local` sits in the project
+ * folder, where a repository or an archive can ship a jar of someone else's cookies: a jar in the old plain-array
+ * format, or one not encrypted on this machine, counts as empty, and the next write replaces it.
+ */
 interface JarDoc {
   cipher: string;
 }
@@ -15,6 +19,11 @@ interface JarDoc {
  */
 const sealedJars = new Map<string, JarCookie[]>();
 
+/** A host that cannot read what the app on this machine encrypted (the headless CLI); not a value this machine never encrypted. */
+function sealedError(err: unknown): boolean {
+  return err instanceof QuiverError && err.code === 'SECRET_UNAVAILABLE' && (err.details as { reason?: unknown } | undefined)?.reason !== 'not-encrypted-here';
+}
+
 /** Whether the jar on disk is one this host cannot decrypt, though the app on this machine can. */
 function sealed(host: HostApi, doc: JarDoc | JarCookie[]): boolean {
   if (Array.isArray(doc) || !doc || typeof doc.cipher !== 'string') return false;
@@ -22,21 +31,21 @@ function sealed(host: HostApi, doc: JarDoc | JarCookie[]): boolean {
     host.secrets.decrypt(doc.cipher);
     return false;
   } catch (err) {
-    return err instanceof QuiverError && err.code === 'SECRET_UNAVAILABLE';
+    return sealedError(err);
   }
 }
 
 export async function readJar(w: WorkspaceApi, host: HostApi): Promise<JarCookie[]> {
   const doc = await w.store.readLocal<JarDoc | JarCookie[]>(COOKIES_DOC, []);
   let jar: unknown = [];
-  if (Array.isArray(doc)) jar = doc;
-  else if (doc && typeof doc.cipher === 'string') {
+  // A plain array (the format before the jar was encrypted) is not read: anyone could have written it.
+  if (doc && !Array.isArray(doc) && typeof doc.cipher === 'string') {
     try {
       jar = JSON.parse(host.secrets.decrypt(doc.cipher));
     } catch (err) {
       // Sealed for the app on this machine: this run's own jar. Otherwise written on another machine, or by
       // another user: there is no reading it, and the next write replaces it.
-      jar = err instanceof QuiverError && err.code === 'SECRET_UNAVAILABLE' ? (sealedJars.get(w.id) ?? []) : [];
+      jar = sealedError(err) ? (sealedJars.get(w.id) ?? []) : [];
     }
   }
   return expireCookies(Array.isArray(jar) ? (jar as JarCookie[]) : [], Date.now());

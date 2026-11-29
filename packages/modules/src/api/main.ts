@@ -64,7 +64,9 @@ import {
   toCode,
   CODE_TARGETS,
   type ClientCertificate,
+  type HostApi,
   type NetworkConfig,
+  defaultNetworkConfig,
   toHistoryResponse,
   pruneHistory,
   createLineSplitter,
@@ -126,8 +128,9 @@ import { graphqlEndpoint, introspect, readSchema } from './graphql';
 import { prepareRequest, sendPrepared, type HopGuard } from './http';
 import { cachedOAuthToken, clearOAuthToken, getOAuthToken, oauthStatus } from './oauth';
 import { jarSession, readJar, updateJar } from './cookies';
-import { CERTIFICATES_DOC, networkConfig, presentsCertificate, readCertificates, resolveNetwork, type NetworkContext } from './network';
+import { CERTIFICATES_DOC, certificateApproval, certificateErrorForAgent, certificateErrorsForAgent, networkConfig, presentsCertificate, readCertificates, readProxyPassword, resolveNetwork, type NetworkContext } from './network';
 import { agentPath } from './paths';
+import { approveAutoRun, forgetAutoRun } from '../auto-run';
 import { forgetTrustedOrigin, guardsSecretOrigins, isTrustedOrigin, listTrustedOrigins, refuseUntrustedSecret, trustOrigin } from '../secret-origins';
 
 const HISTORY_LOG = 'history';
@@ -422,6 +425,8 @@ async function tokenFor(ctx: CommandContext, auth: OAuth2Auth, options: { insecu
  * request resolved to can be in any of them).
  */
 function errorForAgent(err: unknown, secrets: RedactUrlOptions): unknown {
+  // A certificate file that cannot be read is named by its base name only, without the path or the error code.
+  err = certificateErrorForAgent(err);
   // A plain Error (a failed fetch, a parser's) quotes URLs and values just the same.
   if (!(err instanceof QuiverError)) return scrubAgentError(err, secrets.values ?? []);
   const details = err.details && typeof err.details === 'object' ? (err.details as { url?: unknown; redirects?: unknown }) : null;
@@ -681,7 +686,7 @@ async function sendRequest(ctx: CommandContext, input: z.infer<typeof SendInput>
   const { merged, resolved, vars } = await resolveRequest(ctx, request, input.environmentId);
   const material = requestSecretMaterial(merged, resolved, await secretVariableNames(w, ctx.host, input.environmentId));
   // The proxy and client certificates, read once for the token request and every hop of the send.
-  const network = await resolveNetwork(ctx.host, w);
+  const network = await resolveNetwork(ctx.host, w, { forAgent: ctx.caller === 'mcp' });
   const sendable = await applyOAuth(ctx, resolved, 'send', network, options.insecure);
   const prepared = await prepareRequest(sendable, { baseDir: w.path, agent: ctx.caller === 'mcp' });
   // Known before sending, so a failed send is recorded just as carefully; an OAuth token too.
@@ -936,14 +941,15 @@ const oauthToken = defineCommand({
   scrubError: async (err, input, ctx) => {
     const found = await oauthFor(ctx, input).catch(() => null);
     const values = [...(found ? [found.auth.clientSecret, ...oauthClientBasicForms(found.auth.clientId, found.auth.clientSecret), ...urlScrubValues(found.auth.tokenUrl)] : []), ...(await agentSecretValues(ws(ctx), ctx.host))];
-    return scrubAgentError(err, values);
+    // A token request the user's own call started may be the one this call waited on: its certificate error is the user's text.
+    return scrubAgentError(certificateErrorForAgent(err), values);
   },
   input: OAuthRefInput.extend({ force: z.boolean().optional() }),
   handler: async (input, ctx) => {
     const { auth, insecure } = await oauthFor(ctx, input);
     // A saved request that accepts invalid certificates reaches its token URL that way too: never for an agent.
     refuseInsecureForAgent(ctx.caller, insecure);
-    const { token, source } = await tokenFor(ctx, auth, { force: input.force, insecure, network: await resolveNetwork(ctx.host, ws(ctx)) });
+    const { token, source } = await tokenFor(ctx, auth, { force: input.force, insecure, network: await resolveNetwork(ctx.host, ws(ctx), { forAgent: ctx.caller === 'mcp' }) });
     return {
       source,
       tokenType: token.tokenType,
@@ -1092,7 +1098,7 @@ const graphqlIntrospect = defineCommand({
     refuseInsecureForAgent(ctx.caller, effectiveSendOptions(request.options).insecure);
     // The introspection query replaces the request's body.
     const { merged, resolved: written } = await resolveRequest(ctx, { ...request, body: { type: 'none' } }, input.environmentId);
-    const network = await resolveNetwork(ctx.host, ws(ctx));
+    const network = await resolveNetwork(ctx.host, ws(ctx), { forAgent: ctx.caller === 'mcp' });
     const resolved = await applyOAuth(ctx, written, 'send', network);
     // Credentials and secret variables, the OAuth 2.0 token among them: what a redirect hop must not carry on for an agent.
     const secrets = await knownSecrets(ctx, written, input.environmentId);
@@ -1436,7 +1442,13 @@ const historyList = defineCommand({
       return { ...rest, hasResponse: true };
     });
   },
+  // A certificate error the user's send recorded names the file's path: an agent gets its base name only.
+  redact: (entries) => entries.map(historyForAgent),
 });
+
+function historyForAgent<T extends { error?: string | null }>(entry: T): T {
+  return typeof entry.error === 'string' ? { ...entry, error: certificateErrorsForAgent(entry.error) } : entry;
+}
 
 const historyGet = defineCommand({
   id: 'api.history.get',
@@ -1450,6 +1462,7 @@ const historyGet = defineCommand({
     if (!entry) throw new QuiverError('NOT_FOUND', `History entry ${id} not found`);
     return redactHistoryEntry(entry);
   },
+  redact: historyForAgent,
 });
 
 const historyClear = defineCommand({
@@ -1788,7 +1801,13 @@ const runGet = defineCommand({
     if (!logged) throw new QuiverError('NOT_FOUND', `Run ${runId} not found`);
     return logged;
   },
+  // An item's error is the send's, which may be a certificate read error naming the file's path: an agent gets its base name only.
+  redact: (run) => runForAgent(run),
 });
+
+function runForAgent(run: ApiRun): ApiRun {
+  return { ...run, items: run.items.map(historyForAgent) };
+}
 
 const runCancel = defineCommand({
   id: 'api.run.cancel',
@@ -1816,6 +1835,7 @@ const runList = defineCommand({
     const finished = await w.store.readLog<ApiRun>(RUNS_LOG, collectionId ? 500 : limit);
     return [...running.reverse(), ...finished].filter((r) => !collectionId || r.collectionId === collectionId).slice(0, limit);
   },
+  redact: (list) => list.map(runForAgent),
 });
 
 const collectionReorder = defineCommand({
@@ -1842,10 +1862,13 @@ const collectionReorder = defineCommand({
 
 // ---------- network: proxy and client certificates ----------
 
-/** The proxy settings without the encrypted password, which no caller needs back. */
-function proxyView(config: NetworkConfig) {
+/**
+ * The proxy settings without the encrypted password, which no caller needs back: only whether one is stored and,
+ * `passwordUnreadable`, whether that one cannot be read on this machine (Settings asks for it again).
+ */
+function proxyView(host: HostApi, config: NetworkConfig) {
   const { passwordCipher, ...rest } = config;
-  return { ...rest, hasPassword: Boolean(passwordCipher) };
+  return { ...rest, hasPassword: Boolean(passwordCipher), passwordUnreadable: readProxyPassword(host, config).unreadable };
 }
 
 const networkGet = defineCommand({
@@ -1854,7 +1877,7 @@ const networkGet = defineCommand({
   description: 'How the API client, realtime connections and GraphQL introspection reach the network: no proxy, the system proxy (HTTPS_PROXY, HTTP_PROXY, NO_PROXY) or a manual one, with the hosts that bypass it. The proxy password is never returned.',
   scope: 'global',
   input: z.object({}),
-  handler: async (_i, ctx) => proxyView(networkConfig(ctx.host)),
+  handler: async (_i, ctx) => proxyView(ctx.host, networkConfig(ctx.host)),
   redact: (view) => ({ ...view, url: redactUrl(view.url) }),
 });
 
@@ -1881,13 +1904,16 @@ const networkSave = defineCommand({
       }
       if (!parsed || !/^https?:$/.test(parsed.protocol)) throw new QuiverError('INVALID_INPUT', 'A manual proxy needs a URL like http://proxy.example.com:3128');
     }
-    const current = networkConfig(ctx.host);
-    const passwordCipher = password === undefined ? current.passwordCipher : password ? ctx.host.secrets.encrypt(password) : '';
-    // An agent read the URL with its password masked: saving exactly that back keeps the stored one; any other URL is saved as written.
-    const nextUrl = ctx.caller === 'mcp' ? restoreMaskedProxyUrl(current.url, url.trim()) : url.trim();
-    const next: NetworkConfig = { proxy, url: nextUrl, noProxy: noProxy.map((h) => h.trim()).filter(Boolean), username: username.trim(), passwordCipher };
-    await ctx.host.config.update({ network: next });
-    return proxyView(next);
+    const given = password ? ctx.host.secrets.encrypt(password) : '';
+    // Built from the section as it is on disk at the write, so the stored password and URL kept are the current ones.
+    const saved = await ctx.host.config.update(({ network }) => {
+      const current = { ...defaultNetworkConfig(), ...(network ?? {}) };
+      // An agent read the URL with its password masked: saving exactly that back keeps the stored one; any other URL is saved as written.
+      const nextUrl = ctx.caller === 'mcp' ? restoreMaskedProxyUrl(current.url, url.trim()) : url.trim();
+      const next: NetworkConfig = { proxy, url: nextUrl, noProxy: noProxy.map((h) => h.trim()).filter(Boolean), username: username.trim(), passwordCipher: password === undefined ? current.passwordCipher : given };
+      return { network: next };
+    });
+    return proxyView(ctx.host, { ...defaultNetworkConfig(), ...(saved.network ?? {}) });
   },
   redact: (view) => ({ ...view, url: redactUrl(view.url) }),
 });
@@ -1950,8 +1976,10 @@ const certificateSave = defineCommand({
   },
   handler: async ({ certificate: given }, ctx) => {
     const w = ws(ctx);
-    if (!given.pfxPath.trim() && !(given.certPath.trim() && given.keyPath.trim())) {
-      throw new QuiverError('INVALID_INPUT', 'Give a certificate and its key (PEM), or a PKCS#12 file');
+    // The user may give only a CA to trust for those hosts (agents never set one, see `agentCertificatePaths`).
+    const caOnly = ctx.caller !== 'mcp' && given.caPath.trim() && !given.pfxPath.trim() && !given.certPath.trim() && !given.keyPath.trim();
+    if (!caOnly && !given.pfxPath.trim() && !(given.certPath.trim() && given.keyPath.trim())) {
+      throw new QuiverError('INVALID_INPUT', ctx.caller === 'mcp' ? 'Give a certificate and its key (PEM), or a PKCS#12 file' : 'Give a certificate and its key (PEM), a PKCS#12 file, or only a CA file to trust for these hosts');
     }
     const certificate = await agentCertificatePaths(ctx, given);
     const all = await readCertificates(w);
@@ -1971,6 +1999,9 @@ const certificateSave = defineCommand({
       passphraseCipher: passphrase === undefined ? (existing?.passphraseCipher ?? '') : passphrase ? ctx.host.secrets.encrypt(passphrase) : '',
     };
     await w.store.writeLocal(CERTIFICATES_DOC, existing ? all.map((c) => (c.id === saved.id ? saved : c)) : [...all, saved]);
+    // The user saving it here confirms it as it is now, files and all (`api-certificate`); an agent's save does not, so a
+    // certificate an agent added or changed is not applied until the user saves it once in Quiver.
+    await approveAutoRun(ctx, 'api-certificate', saved.id, () => certificateApproval(w, saved));
     ctx.host.emit('store.changed', { workspaceId: w.id, collection: CERTIFICATES_DOC });
     return certificateView(saved, ctx.caller === 'mcp');
   },
@@ -1988,6 +2019,7 @@ const certificateDelete = defineCommand({
     const all = await readCertificates(w);
     const left = all.filter((c) => c.id !== id);
     await w.store.writeLocal(CERTIFICATES_DOC, left);
+    await forgetAutoRun(ctx, 'api-certificate', id);
     ctx.host.emit('store.changed', { workspaceId: w.id, collection: CERTIFICATES_DOC });
     return { deleted: left.length !== all.length };
   },

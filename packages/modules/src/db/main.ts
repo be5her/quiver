@@ -228,8 +228,12 @@ async function draftNeedsMutations(w: WorkspaceApi, host: HostApi, given: DbConn
     if (file !== ':memory:' && (!next.readOnly || !(await fs.stat(file).then(() => true, () => false)))) return true;
   }
   if (next.access.type === 'command' && !(existing?.access.type === 'command' && existing.access.command === next.access.command)) return true;
+  // A Redis through Grafana signs in in a Quiver window, as Logs and Metabase do: moving it to another Grafana would open
+  // the user's next sign-in there, where a look-alike page could ask for the password.
+  // Also a connection switched to Grafana access: the next sign-in window on it would open at the address given.
+  if (existing && next.access.type === 'grafana' && (existing.access.type !== 'grafana' || normalizeGrafanaUrl(existing.access.grafanaUrl) !== normalizeGrafanaUrl(next.access.grafanaUrl))) return true;
   if (usesVariables(dialled(next)).size && (!existing || JSON.stringify(dialled(existing)) !== JSON.stringify(dialled(next)))) return true;
-  if (!draft.id || password !== undefined || clearPassword || !(await hasPassword(w, draft.id))) return false;
+  if (!draft.id || password !== undefined || clearPassword || !(await hasPassword(w, draft.id, host))) return false;
   return !existing || passwordTarget(existing) !== passwordTarget(next);
 }
 
@@ -461,7 +465,7 @@ const connectionList = defineCommand({
   input: z.object({ kind: DbKindSchema.optional() }),
   handler: async ({ kind }, ctx) => {
     const w = ws(ctx);
-    const all = await listConnections(w);
+    const all = await listConnections(w, ctx.host);
     return (kind ? all.filter((c) => c.kind === kind) : all).map((c) => ({ ...c, connected: pool.isOpen(w.id, c.id), inTransaction: pool.isInTransaction(w.id, c.id) }));
   },
   redact: connectionForAgent,
@@ -473,7 +477,7 @@ const connectionGet = defineCommand({
   description: 'Returns one saved connection by id.',
   scope: 'workspace',
   input: z.object({ id: z.string() }),
-  handler: async ({ id }, ctx) => getConnection(ws(ctx), id),
+  handler: async ({ id }, ctx) => getConnection(ws(ctx), id, ctx.host),
   redact: connectionForAgent,
 });
 
@@ -542,7 +546,7 @@ const connectionSave = defineCommand({
       });
     }
     await pool.close(w.id, merged.id, ctx.host, { immediate: false });
-    const summary = await getConnection(w, merged.id);
+    const summary = await getConnection(w, merged.id, ctx.host);
     // An agent's save that changed the access keeps the masks it was shown: the stored credentials they replaced, named.
     return ctx.caller === 'mcp' && existing ? withSecretsDropped(summary, existing, merged) : summary;
   },

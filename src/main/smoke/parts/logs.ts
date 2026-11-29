@@ -33,6 +33,19 @@ export default definePart({
       const badUrl = await fail('logs.connection.save', { connection: { id: created.id, grafanaUrl: 'ftp://nowhere' } });
       const noSource = await fail('logs.query', { id: created.id });
       check('logs: a bad address is refused and a connection without a data source cannot query', badUrl.startsWith('INVALID_INPUT') && noSource.startsWith('INVALID_INPUT') && noSource.includes('no data source'), { badUrl, noSource });
+      // An agent pointing a Grafana connection at another Grafana would have the user sign in there: that needs mutations.
+      {
+        const agentMove = await fail('logs.connection.save', { connection: { id: created.id, grafanaUrl: 'https://grafana.example.invalid' } }, 'mcp');
+        const agentSame = await fail('logs.connection.save', { connection: { id: created.id, grafanaUrl: fakeGrafana.url } }, 'mcp');
+        const plain = await run<LogsConnectionSummary>('logs.connection.save', { connection: { name: 'Smoke plain http', grafanaUrl: 'http://grafana.example.invalid' } }, ws.id);
+        const plainSignIn = await fail('logs.signin', { id: plain.id });
+        await run('logs.connection.delete', { id: plain.id }, ws.id);
+        check(
+          'logs: an agent moving a Grafana connection to another address needs mutations (the same address does not), and a sign-in over plain http on the network is refused',
+          agentMove.startsWith('MUTATION_BLOCKED') && agentSame === 'ok' && plainSignIn.startsWith('INVALID_INPUT') && plainSignIn.includes('plain http'),
+          { agentMove, agentSame, plainSignIn },
+        );
+      }
 
       const signedOut = await run<LogsSession>('logs.session', { id: created.id }, ws.id);
       const sourcesSignedOut = await fail('logs.datasources', { id: created.id });
@@ -500,6 +513,22 @@ async function directChecks(t: SmokeContext, vl: FakeVictoriaLogs): Promise<{ ui
       unbound(legacyUse, /before Quiver recorded/) && legacySent === 0 && !left.includes(bound.id) && !left.includes(legacy.id),
       { legacyUse, legacySent, left },
     );
+    // A value not encrypted on this machine (shipped with the project) is not reported as stored, and using it says why, once.
+    if (t.host.api.secrets.available) {
+      const shipped = await run<LogsConnectionSummary>('logs.connection.save', { connection: { name: 'VL-Shipped', kind: 'victorialogs', url: vl.url, auth: 'bearer' } }, ws.id);
+      const current = JSON.parse(await fs.readFile(secretsFile, 'utf8')) as Record<string, string>;
+      await fs.writeFile(secretsFile, JSON.stringify({ ...current, [`logs-connection:${shipped.id}`]: 'plain:shipped-token' }, null, 2));
+      const shown = await run<LogsConnectionSummary>('logs.connection.get', { id: shipped.id }, ws.id);
+      const sentBefore = vl.seen.length;
+      const used = await outcomeOf(t, 'logs.query', { id: shipped.id });
+      const sent = vl.seen.length - sentBefore;
+      await run('logs.connection.delete', { id: shipped.id }, ws.id);
+      check(
+        'logs: a token not encrypted on this machine is reported as not stored, and a query says it must be entered again (nothing is sent)',
+        shown.hasSecret === false && !used.ok && (used.message ?? '').includes('not encrypted on this machine') && sent === 0,
+        { hasSecret: shown.hasSecret, used: used.message, sent },
+      );
+    }
   }
 
   // An unreachable server: a port nothing listens on.

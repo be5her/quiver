@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { tokenizeShell } from '../curl';
 import {
   aggregateState,
+  validProxyAddress,
   certificateEnding,
   buildClusters,
   dbKindForProtocol,
@@ -352,5 +353,49 @@ describe('certificate guard', () => {
   it('does not guess without an expiry', () => {
     expect(certificateEnding(null, now)).toBe(false);
     expect(certificateEnding('soon', now)).toBe(false);
+  });
+});
+
+describe('validProxyAddress', () => {
+  it('takes host[:port] with a DNS name, IPv4 or bracketed IPv6, dropping a scheme and trailing slash', () => {
+    expect(validProxyAddress('teleport.example.com')).toBe('teleport.example.com');
+    expect(validProxyAddress('teleport.example.com:443')).toBe('teleport.example.com:443');
+    expect(validProxyAddress('https://teleport.example.com:3080/')).toBe('teleport.example.com:3080');
+    expect(validProxyAddress('10.0.0.5:3080')).toBe('10.0.0.5:3080');
+    expect(validProxyAddress('[::1]:3080')).toBe('[::1]:3080');
+    expect(validProxyAddress('[2001:db8::1]')).toBe('[2001:db8::1]');
+    // Spaces around a pasted value go before the scheme and slash do.
+    expect(validProxyAddress('  https://teleport.example.com:3080/  ')).toBe('teleport.example.com:3080');
+    expect(proxyAddress(' https://a.b:443/ ')).toBe('a.b:443');
+    expect(validProxyAddress(`${'a'.repeat(63)}.${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(61)}:65535`)).not.toBeNull();
+  });
+
+  it('refuses flags, whitespace, paths, userinfo, queries, fragments, bad ports and overlong addresses', () => {
+    for (const bad of [
+      '',
+      null,
+      '-oProxyCommand=calc',
+      '--insecure',
+      'teleport.example.com --insecure',
+      'tele port.example.com',
+      'teleport.example.com\tx',
+      'teleport.example.com/path',
+      'https://teleport.example.com/path',
+      'user@teleport.example.com',
+      'teleport.example.com?x=1',
+      'teleport.example.com#x',
+      'teleport.example.com:0',
+      'teleport.example.com:65536',
+      'teleport.example.com:44x',
+      'teleport.example.com:',
+      '-leading.example.com',
+      'a..b',
+      '::1',
+      '[not-ipv6]',
+      'host\\share',
+      `${'a'.repeat(260)}`,
+    ]) {
+      expect(validProxyAddress(bad)).toBeNull();
+    }
   });
 });

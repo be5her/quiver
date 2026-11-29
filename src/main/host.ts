@@ -177,6 +177,8 @@ export class Host {
 
   async start(): Promise<void> {
     const config = await this.config.load();
+    // An endpoint file a crashed run left names a port another process may take: gone before anything else.
+    if (this.opts.serve !== false) await this.cli.cleanStale();
     for (const mod of this.registry.listModules()) {
       try {
         await mod.onStart?.(this.api);
@@ -224,13 +226,12 @@ export class Host {
   private async openWorkspace(folder: string, persist = true): Promise<WorkspaceSession> {
     const session = await this.workspaces.open(folder);
     if (persist) {
-      const config = this.config.get();
-      const recent: RecentWorkspace[] = [
-        { id: session.id, path: session.path, name: session.name, lastOpenedAt: new Date().toISOString() },
-        ...config.recentWorkspaces.filter((r) => r.path !== session.path),
-      ].slice(0, 20);
-      const open = config.openWorkspaces.includes(session.path) ? config.openWorkspaces : [...config.openWorkspaces, session.path];
-      await this.config.update({ recentWorkspaces: recent, openWorkspaces: open });
+      const opened: RecentWorkspace = { id: session.id, path: session.path, name: session.name, lastOpenedAt: new Date().toISOString() };
+      // From the lists as they are on disk at the write: a workspace the other process opened meanwhile stays.
+      await this.config.update((config) => ({
+        recentWorkspaces: [opened, ...config.recentWorkspaces.filter((r) => r.path !== session.path)].slice(0, 20),
+        openWorkspaces: config.openWorkspaces.includes(session.path) ? config.openWorkspaces : [...config.openWorkspaces, session.path],
+      }));
     }
     this.activeWorkspaceId ??= session.id;
     return session;
@@ -240,8 +241,7 @@ export class Host {
     const session = this.workspaces.get(id);
     if (!session) return;
     await this.workspaces.close(id);
-    const config = this.config.get();
-    await this.config.update({ openWorkspaces: config.openWorkspaces.filter((p) => p !== session.path) });
+    await this.config.update((config) => ({ openWorkspaces: config.openWorkspaces.filter((p) => p !== session.path) }));
     if (this.activeWorkspaceId === id) this.activeWorkspaceId = this.workspaces.list()[0]?.id ?? null;
   }
 
@@ -300,6 +300,8 @@ export class Host {
       console.log(`[quiver] MCP server listening on ${this.mcp.url}`);
     } catch (err) {
       this.mcp = null;
+      // Not listening: an endpoint file a run that is gone left must not keep pointing a command line at the port.
+      await this.cli.cleanStale();
       this.emit('mcp.status', { running: false, port, error: (err as Error).message });
       console.error(`[quiver] MCP server failed to start on port ${port}: ${(err as Error).message}`);
     }
@@ -356,9 +358,9 @@ export class Host {
   }
 
   /** A workspace's rules live in the global config, per machine: never in the project, where anyone who can commit could plant an allow. */
-  private async writeWorkspaceRules(workspaceId: string, rules: AgentPermissionRule[]): Promise<{ rules: AgentPermissionRule[] }> {
-    const mcp = this.config.get().mcp;
-    const saved = await this.config.update({ mcp: { ...mcp, workspaceRules: withWorkspaceRules(mcp, workspaceId, rules) } });
+  private async writeWorkspaceRules(workspaceId: string, rules: (current: AgentPermissionRule[]) => AgentPermissionRule[]): Promise<{ rules: AgentPermissionRule[] }> {
+    // Built from the config as it is on disk at the write, so a concurrent change to other rules is kept.
+    const saved = await this.config.update(({ mcp }) => ({ mcp: { ...mcp, workspaceRules: withWorkspaceRules(mcp, workspaceId, rules(workspaceRulesFor(mcp, workspaceId))) } }));
     return { rules: workspaceRulesFor(saved.mcp, workspaceId) };
   }
 
@@ -397,8 +399,7 @@ export class Host {
   }
 
   /** The MCP section with an allow rule for a waiting call's tool, or for its action of the tool, added at that level. */
-  private withAllowRule(pending: PendingApproval, level: 'workspace' | 'global', scope: 'tool' | 'action'): GlobalConfig['mcp'] {
-    const mcp = this.config.get().mcp;
+  private withAllowRule(pending: PendingApproval, level: 'workspace' | 'global', scope: 'tool' | 'action', mcp = this.config.get().mcp): GlobalConfig['mcp'] {
     const rule = { match: ruleMatchFor(pending.commandId, scope === 'action' ? pending.action : undefined), action: 'allow' as const };
     // An ask rule at least as specific for this call (`db.query.run#ddl: ask`, or one for this agent) would still ask
     // after the allow, so it goes: the user just said to allow what it asks about.
@@ -422,7 +423,7 @@ export class Host {
 
   /** Pauses or resumes every agent; pausing also refuses the calls that wait for an answer. */
   private async setPaused(paused: boolean): Promise<{ paused: boolean }> {
-    await this.config.update({ mcp: { ...this.config.get().mcp, paused } });
+    await this.config.update(({ mcp }) => ({ mcp: { ...mcp, paused } }));
     if (paused) this.approvals.refuseAll('paused');
     return { paused };
   }
@@ -531,9 +532,10 @@ export class Host {
         input: z.object({ ids: z.array(z.string()) }),
         handler: async ({ ids }) => {
           const list = this.workspaces.reorder(ids);
-          const open = this.config.get().openWorkspaces;
-          const ordered = list.map((w) => w.path).filter((p) => open.includes(p));
-          await this.config.update({ openWorkspaces: [...ordered, ...open.filter((p) => !ordered.includes(p))] });
+          await this.config.update(({ openWorkspaces: open }) => {
+            const ordered = list.map((w) => w.path).filter((p) => open.includes(p));
+            return { openWorkspaces: [...ordered, ...open.filter((p) => !ordered.includes(p))] };
+          });
           return list;
         },
       }),
@@ -553,7 +555,7 @@ export class Host {
         hidden: true,
         input: z.object({ path: z.string() }),
         handler: async ({ path: folder }) => {
-          await this.config.update({ recentWorkspaces: this.config.get().recentWorkspaces.filter((r) => r.path !== folder) });
+          await this.config.update((config) => ({ recentWorkspaces: config.recentWorkspaces.filter((r) => r.path !== folder) }));
           return { ok: true };
         },
       }),
@@ -676,9 +678,9 @@ export class Host {
         mutating: true,
         input: z.object({ startAtLogin: z.boolean().optional(), keepRunning: z.boolean().optional() }),
         handler: async ({ startAtLogin, keepRunning }) => {
-          const current = this.config.get().background;
           if (startAtLogin !== undefined && this.opts.background?.loginItem === 'supported') await this.opts.background.setStartAtLogin(startAtLogin);
-          await this.config.update({ background: { ...current, ...(startAtLogin !== undefined ? { startAtLogin } : {}), ...(keepRunning !== undefined ? { keepRunning } : {}) } });
+          // From the section as it is on disk at the write, with only the fields given changed.
+          await this.config.update(({ background }) => ({ background: { ...background, ...(startAtLogin !== undefined ? { startAtLogin } : {}), ...(keepRunning !== undefined ? { keepRunning } : {}) } }));
           return this.backgroundStatus();
         },
       }),
@@ -699,7 +701,7 @@ export class Host {
         mutating: true,
         input: z.object({ channel: z.enum(['stable', 'beta']) }),
         handler: async ({ channel }) => {
-          await this.config.update({ updates: { ...this.config.get().updates, channel } });
+          await this.config.update(({ updates }) => ({ updates: { ...updates, channel } }));
           const state = this.updateState();
           return this.opts.updates && state.supported ? this.opts.updates.check('manual') : state;
         },
@@ -779,7 +781,7 @@ export class Host {
           const ruleScope = scope === 'action' && pending.action ? 'action' : 'tool';
           const next = level ? this.withAllowRule(pending, level, ruleScope) : undefined;
           const answered = this.approvals.respond(id, choice, next ? { covers: (other) => this.allowedBy(next, other) } : {});
-          if (next) await this.config.update({ mcp: next });
+          if (level) await this.config.update(({ mcp }) => ({ mcp: this.withAllowRule(pending, level, ruleScope, mcp) }));
           return { answered, choice, level, ...(level ? { match: ruleMatchFor(pending.commandId, ruleScope === 'action' ? pending.action : undefined) } : {}) };
         },
       }),
@@ -817,8 +819,7 @@ export class Host {
         input: z.object({ mode: z.enum(['read-only', 'ask', 'allow']) }),
         handler: async ({ mode }, ctx) => {
           if (ctx.caller === 'mcp') throw new QuiverError('INVALID_INPUT', 'Agents cannot change their own permissions');
-          const mcp = this.config.get().mcp;
-          return (await this.config.update({ mcp: { ...mcp, permissions: { ...mcp.permissions, mode } } })).mcp.permissions;
+          return (await this.config.update(({ mcp }) => ({ mcp: { ...mcp, permissions: { ...mcp.permissions, mode } } }))).mcp.permissions;
         },
       }),
       defineCommand({
@@ -834,11 +835,10 @@ export class Host {
           if (action) this.requireKnownAction(match);
           const apply = (rules: AgentPermissionRule[]) => (action ? upsertRule(rules, { match, action, agent }) : removeRule(rules, { match, agent }));
           if (level === 'global') {
-            const mcp = this.config.get().mcp;
-            return { rules: (await this.config.update({ mcp: { ...mcp, permissions: { ...mcp.permissions, rules: apply(mcp.permissions.rules) } } })).mcp.permissions.rules };
+            return { rules: (await this.config.update(({ mcp }) => ({ mcp: { ...mcp, permissions: { ...mcp.permissions, rules: apply(mcp.permissions.rules) } } }))).mcp.permissions.rules };
           }
           if (!ctx.workspace) throw new QuiverError('NO_WORKSPACE', 'Workspace rules need an open workspace');
-          return this.writeWorkspaceRules(ctx.workspace.id, apply(workspaceRulesFor(this.config.get().mcp, ctx.workspace.id)));
+          return this.writeWorkspaceRules(ctx.workspace.id, apply);
         },
       }),
       defineCommand({
@@ -869,7 +869,7 @@ export class Host {
         handler: async ({ rules }, ctx) => {
           if (ctx.caller === 'mcp') throw new QuiverError('INVALID_INPUT', 'Agents cannot change their own permissions');
           for (const rule of rules) this.requireKnownAction(rule.match);
-          return this.writeWorkspaceRules(ctx.workspace!.id, rules.reduce<AgentPermissionRule[]>((all, rule) => upsertRule(all, rule), []));
+          return this.writeWorkspaceRules(ctx.workspace!.id, () => rules.reduce<AgentPermissionRule[]>((all, rule) => upsertRule(all, rule), []));
         },
       }),
       // The recording is the user's view of what agents do, so none of it is a tool agents can call.

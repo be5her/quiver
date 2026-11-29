@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { QuiverError } from './errors';
 import { authorizeUrl, oauthIdentity, parseTokenResponse, readCallback, tokenIsFresh, tokenRequest } from './oauth';
 
 const auth = { grant: 'authorization_code' as const, tokenUrl: 'https://id.test/token', authUrl: 'https://id.test/authorize?prompt=login', clientId: 'quiver', clientSecret: 's e/cret', scopes: 'read write', audience: 'api', clientAuth: 'basic' as const };
@@ -28,6 +29,19 @@ describe('authorizeUrl', () => {
 
   it('needs an authorize URL', () => {
     expect(() => authorizeUrl({ ...auth, authUrl: '' }, { redirectUri: 'x', state: 's' })).toThrow(/authorize URL/);
+    expect(() => authorizeUrl({ ...auth, authUrl: 'http://id.example.com/authorize' }, { redirectUri: 'x', state: 's' })).toThrow(/must be https/);
+    expect(() => authorizeUrl({ ...auth, authUrl: 'javascript:alert(1)' }, { redirectUri: 'x', state: 's' })).toThrow(/must be https/);
+    // A refusal the command boundary reports as the caller's input, saying what would work.
+    let refused: unknown;
+    try {
+      authorizeUrl({ ...auth, authUrl: 'http://idp.corp.lan/authorize' }, { redirectUri: 'x', state: 's' });
+    } catch (err) {
+      refused = err;
+    }
+    expect(refused).toBeInstanceOf(QuiverError);
+    expect((refused as QuiverError).code).toBe('INVALID_INPUT');
+    expect((refused as QuiverError).message).toContain('http on this machine only');
+    expect(authorizeUrl({ ...auth, authUrl: 'http://127.0.0.1:9000/authorize' }, { redirectUri: 'x', state: 's' })).toMatch(/^http:\/\/127\.0\.0\.1:9000\/authorize\?/);
   });
 });
 

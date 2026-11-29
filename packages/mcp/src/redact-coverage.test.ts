@@ -85,7 +85,6 @@ const reasons: Record<string, string[]> = {
     'api.variables.set',
     'api.variables.define',
   ],
-  'the history and runs are stored with credentials masked (redactHistoryEntry)': ['api.history.list', 'api.history.get', 'api.run.get', 'api.run.list'],
   'certificate views carry no passphrase, and agents get file names only': ['api.certificate.list', 'api.certificate.save'],
   'scrubbed in the handler, before its filters run, with the secrets it was connected or sent with': ['mcp.log.list', 'realtime.message.list', 'realtime.message.wait'],
   'scripts found in the project’s own files, which agents can read anyway': ['runner.task.discover'],

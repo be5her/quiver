@@ -27,7 +27,7 @@ import {
 } from '@quiver/core';
 import { z } from 'zod';
 import { byUser } from '../auto-run';
-import { assertSecretBound, bindSecret, forgetSecret } from '../secret-binding';
+import { assertSecretBound, bindSecret, forgetSecret, isNotEncryptedHere, notEncryptedHereError, storedHere } from '../secret-binding';
 import { QueueConsumers, waitForMessage } from './consumers';
 import { DRIVERS } from './drivers';
 import { kafkaCloseAll } from './drivers/kafka';
@@ -71,17 +71,28 @@ function ws(ctx: CommandContext): WorkspaceApi {
 
 // ---------- secrets (per machine, encrypted, never committed) ----------
 
-async function readSecrets(w: WorkspaceApi, host: HostApi, connectionId: string): Promise<QueueSecrets> {
+/** The stored secrets of a connection; `notHere` names those refused as not encrypted on this machine (see `storedHere`). */
+async function readSecrets(w: WorkspaceApi, host: HostApi, connectionId: string): Promise<{ secrets: QueueSecrets; notHere: string[] }> {
   const doc = await w.store.readLocal<SecretsDoc>(SECRETS_DOC, {});
   const out: QueueSecrets = {};
+  const notHere: string[] = [];
   for (const [name, cipher] of Object.entries(doc[connectionId] ?? {})) {
     try {
       out[name] = host.secrets.decrypt(cipher);
-    } catch {
-      // Encrypted on another machine or by another user: treat as unset.
+    } catch (err) {
+      // Encrypted on another machine or by another user: treat as unset; one not encrypted here is named, so a
+      // connection that needs it says why it is not used.
+      if (isNotEncryptedHere(err)) notHere.push(name);
     }
   }
-  return out;
+  return { secrets: out, notHere };
+}
+
+/** Refuse, saying so once, a connection whose settings need a stored secret that was not encrypted on this machine (unless `given` replaces it). */
+function refuseNotHere(connection: QueueConnection, notHere: string[], given: Record<string, unknown> = {}): void {
+  const used = new Set(queueSecretsUsed(connection));
+  const names = notHere.filter((n) => used.has(n) && !(n in given));
+  if (names.length) throw notEncryptedHereError(names.length === 1 ? `secret ${names[0]}` : `secrets ${names.join(', ')}`, connection.name, connection.id);
 }
 
 /** Set (a string) or remove (null or empty) secrets by name; the others are kept. */
@@ -97,8 +108,11 @@ async function writeSecrets(w: WorkspaceApi, host: HostApi, connectionId: string
   await w.store.writeLocal(SECRETS_DOC, doc);
 }
 
-async function secretNames(w: WorkspaceApi): Promise<SecretsDoc> {
-  return w.store.readLocal<SecretsDoc>(SECRETS_DOC, {});
+/** The stored secrets by connection; with `host`, only those that count as stored here (`storedHere`), as callers are shown. */
+async function secretNames(w: WorkspaceApi, host?: HostApi): Promise<SecretsDoc> {
+  const doc = await w.store.readLocal<SecretsDoc>(SECRETS_DOC, {});
+  if (!host) return doc;
+  return Object.fromEntries(Object.entries(doc).map(([id, secrets]) => [id, Object.fromEntries(Object.entries(secrets ?? {}).filter(([, cipher]) => storedHere(host, cipher)))]));
 }
 
 /**
@@ -117,8 +131,8 @@ async function boundSecrets(ctx: CommandContext, connectionId: string, name: str
 
 // ---------- connections ----------
 
-async function listConnections(w: WorkspaceApi): Promise<QueueConnectionSummary[]> {
-  const [items, secrets] = await Promise.all([w.store.list<QueueConnection>(QUEUES_COLLECTION), secretNames(w)]);
+async function listConnections(w: WorkspaceApi, host: HostApi): Promise<QueueConnectionSummary[]> {
+  const [items, secrets] = await Promise.all([w.store.list<QueueConnection>(QUEUES_COLLECTION), secretNames(w, host)]);
   const out: QueueConnectionSummary[] = [];
   for (const item of items) {
     const parsed = QueueConnectionSchema.safeParse(item);
@@ -127,12 +141,12 @@ async function listConnections(w: WorkspaceApi): Promise<QueueConnectionSummary[
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-async function getConnection(w: WorkspaceApi, id: string): Promise<QueueConnectionSummary> {
+async function getConnection(w: WorkspaceApi, id: string, host?: HostApi): Promise<QueueConnectionSummary> {
   const item = await w.store.get<QueueConnection>(QUEUES_COLLECTION, id);
   if (!item) throw new QuiverError('NOT_FOUND', `Queue connection ${id} not found`);
   const parsed = QueueConnectionSchema.safeParse(item);
   if (!parsed.success) throw new QuiverError('INVALID_INPUT', `Queue connection ${id} is not valid: ${parsed.error.issues[0]?.message ?? 'unreadable'}`);
-  return { ...parsed.data, secrets: Object.keys((await secretNames(w))[id] ?? {}).sort() };
+  return { ...parsed.data, secrets: Object.keys((await secretNames(w, host))[id] ?? {}).sort() };
 }
 
 function driverFor(c: QueueConnection): QueueDriver {
@@ -151,7 +165,9 @@ function driverId(w: WorkspaceApi, connectionId: string): string {
 /** The connection, its driver and its secrets, ready for a driver call; `target` is the connection as the driver gets it (scoped id). */
 async function open(ctx: CommandContext, connectionId: string): Promise<{ connection: QueueConnection; target: QueueConnection; driver: QueueDriver; secrets: QueueSecrets }> {
   const connection = await getConnection(ws(ctx), connectionId);
-  const secrets = await boundSecrets(ctx, connectionId, connection.name, connection, await readSecrets(ws(ctx), ctx.host, connectionId));
+  const stored = await readSecrets(ws(ctx), ctx.host, connectionId);
+  refuseNotHere(connection, stored.notHere);
+  const secrets = await boundSecrets(ctx, connectionId, connection.name, connection, stored.secrets);
   return { connection, target: { ...connection, id: driverId(ws(ctx), connectionId) }, driver: driverFor(connection), secrets };
 }
 
@@ -240,7 +256,7 @@ const connectionList = defineCommand({
   description: 'Lists the queue connections of this workspace (Kafka, SQS, RabbitMQ or the in-memory broker) with the names of the secrets stored for each; secret values are never returned.',
   scope: 'workspace',
   input: z.object({}),
-  handler: async (_input, ctx) => listConnections(ws(ctx)),
+  handler: async (_input, ctx) => listConnections(ws(ctx), ctx.host),
 });
 
 const connectionGet = defineCommand({
@@ -249,7 +265,7 @@ const connectionGet = defineCommand({
   description: 'Returns one queue connection with the names of its stored secrets.',
   scope: 'workspace',
   input: ConnectionIdInput,
-  handler: async ({ id }, ctx) => getConnection(ws(ctx), id),
+  handler: async ({ id }, ctx) => getConnection(ws(ctx), id, ctx.host),
 });
 
 const connectionSave = defineCommand({
@@ -290,7 +306,7 @@ const connectionSave = defineCommand({
     if (existing && (newSecrets || settingsKey(existing) !== settingsKey(merged))) await stopConsumers(w.id, id);
     // The store announces the file; the secrets live outside it.
     if (secrets) changed(ctx, 'connections', id);
-    return { ...(await getConnection(w, id)), ...(dropped.length ? { droppedSecrets: dropped.sort() } : {}) };
+    return { ...(await getConnection(w, id, ctx.host)), ...(dropped.length ? { droppedSecrets: dropped.sort() } : {}) };
   },
 });
 
@@ -331,7 +347,8 @@ const connectionTest = defineCommand({
     if (!base && !connection) throw new QuiverError('INVALID_INPUT', 'Give id or connection');
     // An unsaved connection gets an id of its own so it never shares a pooled client.
     const target = merge(base, connection ?? {}, base?.id ?? `test-${newId()}`);
-    const stored = base ? await readSecrets(w, ctx.host, base.id) : {};
+    const read = base ? await readSecrets(w, ctx.host, base.id) : { secrets: {}, notHere: [] };
+    const stored = read.secrets;
     // The secrets given for this test replace or remove stored ones; the stored ones left go by their binding to where the target points.
     for (const name of Object.keys(secrets ?? {})) delete stored[name];
     // The message is returned inside a normal result: the secrets it was tested with (as they are and as a Basic
@@ -339,6 +356,7 @@ const connectionTest = defineCommand({
     const values = [...Object.values(stored), ...Object.values(secrets ?? {})].filter((v): v is string => typeof v === 'string' && v !== '');
     const scrub = (text: string) => scrubText(text, [...values, ...values.map((v) => Buffer.from(`${target.username ?? ''}:${v}`).toString('base64'))]);
     try {
+      if (base) refuseNotHere({ ...target, name: base.name, id: base.id }, read.notHere, secrets ?? {});
       const merged: QueueSecrets = base ? await boundSecrets(ctx, base.id, base.name, target, stored) : {};
       for (const [name, value] of Object.entries(secrets ?? {})) if (value) merged[name] = value;
       const result = await driverFor(target).test(target, merged);

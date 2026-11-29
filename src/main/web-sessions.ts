@@ -1,5 +1,5 @@
-import { BrowserWindow, app, session, type Cookie, type Session } from 'electron';
-import type { WebResponse, WebSessionsApi, WebSignInOptions } from '@quiver/core';
+import { BrowserWindow, app, session, type BrowserWindowConstructorOptions, type Cookie, type Session } from 'electron';
+import { QuiverError, SIGN_IN_URL_REFUSED, isSignInUrl, type WebResponse, type WebSessionsApi, type WebSignInOptions } from '@quiver/core';
 import { iconPath } from './window';
 
 /** Product tokens Chromium itself sends; the rest (Electron, the app's name) are dropped. */
@@ -11,6 +11,49 @@ const BROWSER_TOKENS = new Set(['Mozilla', 'AppleWebKit', 'Chrome', 'Safari']);
  */
 export function browserUserAgent(ua: string = app.userAgentFallback): string {
   return ua.replace(/\s+([^\s/()]+)\/\S+/g, (token, name: string) => (BROWSER_TOKENS.has(name) ? token : '')).trim();
+}
+
+/** The window title for a page at `url`: what the window is for and the origin it shows, as there is no address bar. */
+function titleFor(title: string, url: string): string {
+  try {
+    const { origin } = new URL(url);
+    return origin && origin !== 'null' ? `${title} — ${origin}` : title;
+  } catch {
+    return title;
+  }
+}
+
+/**
+ * What every sign-in window, and every popup it (or a popup of it) opens, is held to: it shows only https, or http on
+ * this machine (see `isSignInUrl`), whether the page navigates, a server redirects (which `will-navigate` does not see)
+ * or a popup opens; a popup may start at about:blank and nothing else. The title says which origin is shown, set before
+ * the first load and on every navigation, and a page cannot change it, so a look-alike page can be told apart.
+ */
+function guardWindow(win: BrowserWindow, options: { title: string; url: string; popup: (parent: BrowserWindow, url: string) => BrowserWindowConstructorOptions; onPopupClosed: () => void }): void {
+  win.setTitle(titleFor(options.title, options.url));
+  win.on('page-title-updated', (event) => event.preventDefault());
+  const refuse = (event: { preventDefault(): void }, url: string) => {
+    if (!isSignInUrl(url)) event.preventDefault();
+  };
+  win.webContents.on('will-navigate', refuse);
+  win.webContents.on('will-redirect', refuse);
+  // Frames inside the page too (an iframe that navigates itself): the same rule, with the empty documents a page
+  // builds its own frames from.
+  win.webContents.on('will-frame-navigate', (event) => {
+    if (!event.isMainFrame && (event.url === 'about:blank' || event.url === 'about:srcdoc')) return;
+    refuse(event, event.url);
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (url !== 'about:blank' && !isSignInUrl(url)) return { action: 'deny' };
+    return { action: 'allow', overrideBrowserWindowOptions: options.popup(win, url) };
+  });
+  win.webContents.on('did-navigate', (_event, url) => {
+    if (!win.isDestroyed()) win.setTitle(titleFor(options.title, url));
+  });
+  win.webContents.on('did-create-window', (child, details) => {
+    guardWindow(child, { ...options, url: details.url });
+    child.on('closed', options.onPopupClosed);
+  });
 }
 
 /**
@@ -31,6 +74,11 @@ export class ElectronWebSessions implements WebSessionsApi {
       ses.setUserAgent(browserUserAgent());
       ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
       ses.setPermissionCheckHandler(() => false);
+      // A sign-in page has nothing to save on this machine: a download it (or a popup of it) starts is cancelled.
+      ses.on('will-download', (event, item) => {
+        event.preventDefault();
+        item.cancel();
+      });
       this.sessions.set(partition, ses);
     }
     return ses;
@@ -47,20 +95,21 @@ export class ElectronWebSessions implements WebSessionsApi {
       return open.outcome;
     }
 
+    if (!isSignInUrl(options.url)) {
+      return Promise.reject(new QuiverError('INVALID_INPUT', SIGN_IN_URL_REFUSED, { url: options.url, reason: 'sign-in-not-https' }));
+    }
     const parent = BrowserWindow.getFocusedWindow() ?? undefined;
     const webPreferences = { session: this.get(options.partition), sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false };
     const win = new BrowserWindow({
       width: 520,
       height: 720,
-      title: options.title,
+      title: titleFor(options.title, options.url),
       show: false,
       parent,
       autoHideMenuBar: true,
       icon: process.platform === 'darwin' ? undefined : iconPath,
       webPreferences,
     });
-    // The window keeps saying what it is for, whatever page is in it.
-    win.on('page-title-updated', (event) => event.preventDefault());
     // A hidden-first window shows only when the sign-in waits for the user (see `reveal`).
     if (this.options.show && !options.reveal) win.once('ready-to-show', () => win.show());
 
@@ -139,31 +188,17 @@ export class ElectronWebSessions implements WebSessionsApi {
       const loadingMs = (options.reveal?.afterMs ?? 0) * 5;
       armReveal(loadingMs);
       // Identity providers open popups (Google's sign-in button does) and post the outcome back to the
-      // page that opened them, so a popup gets a window of its own, sandboxed the same way and closed with
-      // this one; anything but http(s) is refused.
-      win.webContents.setWindowOpenHandler(({ url }) => {
-        if (!/^https?:/i.test(url)) return { action: 'deny' };
-        return { action: 'allow', overrideBrowserWindowOptions: { parent: win, show: this.options.show && win.isVisible(), autoHideMenuBar: true, icon: process.platform === 'darwin' ? undefined : iconPath, webPreferences } };
-      });
-      win.webContents.on('did-create-window', (child) => {
-        child.on('page-title-updated', (event) => event.preventDefault());
-        child.webContents.on('will-navigate', (event, url) => {
-          if (!/^https?:/i.test(url)) event.preventDefault();
-        });
+      // page that opened them, so a popup gets a window of its own, sandboxed the same way, held to the same
+      // addresses and title (and so are its own popups), and closed with this one.
+      guardWindow(win, {
+        title: options.title,
+        url: options.url,
+        popup: (opener, url) => ({ parent: opener, title: titleFor(options.title, url), show: this.options.show && opener.isVisible(), autoHideMenuBar: true, icon: process.platform === 'darwin' ? undefined : iconPath, webPreferences }),
         // A popup that signs the page in without the page navigating (a posted message) is still noticed.
-        child.on('closed', () => void check(win.isDestroyed() ? '' : win.webContents.getURL()));
-      });
-      win.webContents.on('will-navigate', (event, url) => {
-        if (!/^https?:/i.test(url)) event.preventDefault();
+        onPopupClosed: () => void check(win.isDestroyed() ? '' : win.webContents.getURL()),
       });
       win.webContents.on('did-navigate', (_event, url) => {
         committed = true;
-        // There is no address bar: the title says which site the page is on, so a look-alike page can be told apart.
-        try {
-          if (!win.isDestroyed()) win.setTitle(`${options.title} — ${new URL(url).host}`);
-        } catch {
-          // not a URL with a host; the title stays
-        }
         void check(url);
       });
       if (options.reveal) {

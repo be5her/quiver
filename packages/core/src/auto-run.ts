@@ -18,10 +18,14 @@ import { listDynamicVariables } from './variables';
  * `db-ssl-ca` records the CA file (its path and content) the user gave a database connection here, so a file changed
  * since (by a pull, by an agent writing project files) is not trusted until the user looks at the connection again.
  *
+ * `api-certificate` records a client certificate of the API client as the user saved it here (its host pattern, and
+ * each file's path and content), since `.quiver/local/certificates.json` sits in the project folder where a repository
+ * or an archive can ship one: an entry or file not as the user saved it here is not applied.
+ *
  * `db-sqlite-path` records that the user opened a SQLite connection's file outside the project here (its real path,
  * `{{variables}}` resolved), so a committed connection cannot point Quiver at any other file on the machine.
  */
-export const AUTO_RUN_KINDS = ['mcp-server', 'mock-server', 'realtime-connection', 'db-tunnel', 'db-sqlite-path', 'db-ssl-ca', 'git-config', 'secret-origin', 'db-secret', 'logs-secret', 'metabase-secret', 'queue-secret'] as const;
+export const AUTO_RUN_KINDS = ['mcp-server', 'mock-server', 'realtime-connection', 'db-tunnel', 'db-sqlite-path', 'db-ssl-ca', 'api-certificate', 'git-config', 'secret-origin', 'db-secret', 'logs-secret', 'metabase-secret', 'queue-secret'] as const;
 export type AutoRunKind = (typeof AUTO_RUN_KINDS)[number];
 
 /** The approvals of this machine, kept by the host in its data folder (never in the project). */
@@ -30,6 +34,8 @@ export interface AutoRunApi {
   readonly enabled: boolean;
   /** Whether the user ran this item here with exactly this spec. A null spec (it could not be resolved) is never approved. */
   isApproved(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string, spec: unknown): Promise<boolean>;
+  /** Whether this item has an approval here at all, whatever its spec: a cheap first check before reading what the spec is made of. */
+  has(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string): Promise<boolean>;
   /** Record that the user ran this item here with this spec; replaces the item's earlier approval. A null spec records nothing. */
   approve(ws: Pick<WorkspaceInfo, 'id'>, kind: AutoRunKind, id: string, spec: unknown): Promise<void>;
   /** The ids of the items of this kind approved in this workspace (approvals keep a hash of the spec, so only the ids). */

@@ -33,7 +33,7 @@ import { resolveProjectPath } from '@quiver/core/node';
 import { agentSecretValues, resolveVariableMap } from '../api/env';
 import { agentPath, realPathOf } from '../api/paths';
 import { readEnvFile } from '../env/files';
-import { assertSecretBound } from '../secret-binding';
+import { assertSecretBound, storedHere } from '../secret-binding';
 import { getTeleport } from '../teleport/runtime';
 import type { TunnelSpec } from '../teleport/tunnels';
 import { createDriver, sqliteFilePath, type DialConnection, type Driver } from './drivers';
@@ -57,7 +57,9 @@ export async function readPassword(ws: WorkspaceApi, host: HostApi, connectionId
   try {
     return host.secrets.decrypt(cipher);
   } catch (err) {
-    // A host that cannot read this machine's secrets (the headless CLI) says so, rather than connecting without one.
+    // A host that cannot read this machine's secrets (the headless CLI) says so, rather than connecting without one; so
+    // does a value refused as not encrypted on this machine (reason `not-encrypted-here`), which is not reported as
+    // stored either (`hasPasswordSet`), so the form asks for it again.
     if (err instanceof QuiverError && err.code === 'SECRET_UNAVAILABLE') throw err;
     return '';
   }
@@ -86,13 +88,14 @@ export async function storedPasswordFor(ws: WorkspaceApi, host: HostApi, connect
   return password;
 }
 
-async function hasPasswordSet(ws: WorkspaceApi): Promise<Set<string>> {
+/** The connections with a stored password; with `host`, one refused as not encrypted on this machine does not count (`storedHere`). */
+async function hasPasswordSet(ws: WorkspaceApi, host?: HostApi): Promise<Set<string>> {
   const secrets = await ws.store.readLocal<SecretsDoc>(SECRETS_DOC, {});
-  return new Set(Object.keys(secrets));
+  return new Set(Object.entries(secrets).filter(([, cipher]) => !host || storedHere(host, cipher)).map(([id]) => id));
 }
 
-export async function hasPassword(ws: WorkspaceApi, connectionId: string): Promise<boolean> {
-  return (await hasPasswordSet(ws)).has(connectionId);
+export async function hasPassword(ws: WorkspaceApi, connectionId: string, host?: HostApi): Promise<boolean> {
+  return (await hasPasswordSet(ws, host)).has(connectionId);
 }
 
 // ---------- connections ----------
@@ -103,8 +106,8 @@ export async function connectionOrder(ws: WorkspaceApi): Promise<string[]> {
 }
 
 /** The saved connections in this machine's manual order (see `db.connection.reorder`), the ones never placed by name. */
-export async function listConnections(ws: WorkspaceApi): Promise<DbConnectionSummary[]> {
-  const [items, withPassword, order] = await Promise.all([ws.store.list<DbConnection>(COLLECTIONS.connections), hasPasswordSet(ws), connectionOrder(ws)]);
+export async function listConnections(ws: WorkspaceApi, host?: HostApi): Promise<DbConnectionSummary[]> {
+  const [items, withPassword, order] = await Promise.all([ws.store.list<DbConnection>(COLLECTIONS.connections), hasPasswordSet(ws, host), connectionOrder(ws)]);
   return sortDbConnections(
     items.map((c) => ({ ...DbConnectionSchema.parse(c), hasPassword: withPassword.has(c.id) })),
     'manual',
@@ -112,10 +115,10 @@ export async function listConnections(ws: WorkspaceApi): Promise<DbConnectionSum
   );
 }
 
-export async function getConnection(ws: WorkspaceApi, id: string): Promise<DbConnectionSummary> {
+export async function getConnection(ws: WorkspaceApi, id: string, host?: HostApi): Promise<DbConnectionSummary> {
   const item = await ws.store.get<DbConnection>(COLLECTIONS.connections, id);
   if (!item) throw new QuiverError('NOT_FOUND', `Connection ${id} not found`);
-  return { ...DbConnectionSchema.parse(item), hasPassword: (await hasPasswordSet(ws)).has(id) };
+  return { ...DbConnectionSchema.parse(item), hasPassword: (await hasPasswordSet(ws, host)).has(id) };
 }
 
 // ---------- {{variables}} in connection fields ----------

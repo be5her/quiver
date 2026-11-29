@@ -39,6 +39,18 @@ describe('AutoRunApprovals', () => {
     expect(await store.isApproved(ws, 'mcp-server', 's2', spec)).toBe(false);
   });
 
+  it('tells whether an item has any approval here, whatever its spec, without the spec', async () => {
+    const store = new AutoRunApprovals(await tempFile());
+    expect(await store.has(ws, 'api-certificate', 'c1')).toBe(false);
+    await store.approve(ws, 'api-certificate', 'c1', { hostPattern: 'a.example' });
+    expect(await store.has(ws, 'api-certificate', 'c1')).toBe(true);
+    expect(await store.has(ws, 'api-certificate', 'c2')).toBe(false);
+    expect(await store.has({ id: 'ws2' }, 'api-certificate', 'c1')).toBe(false);
+    expect(await store.has(ws, 'db-ssl-ca', 'c1')).toBe(false);
+    await store.forget(ws, 'api-certificate', 'c1');
+    expect(await store.has(ws, 'api-certificate', 'c1')).toBe(false);
+  });
+
   it('lists the ids approved for one kind in one workspace', async () => {
     const store = new AutoRunApprovals(await tempFile());
     await store.approve(ws, 'secret-origin', 'b', { origin: 'https://b.example' });

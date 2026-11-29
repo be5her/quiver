@@ -110,7 +110,7 @@ export async function metabaseRaw(host: HostApi, ws: WorkspaceApi, conn: Metabas
   let secret = '';
   const scrub = (text: string) => scrubText(text, secret ? [secret] : []);
   if (conn.auth === 'apikey') {
-    const apiKey = await readApiKey(ws, host, conn.id);
+    const apiKey = await readApiKey(ws, host, conn.id, conn.name);
     secret = apiKey ?? '';
     if (!apiKey) throw new QuiverError('AUTH_REQUIRED', `"${conn.name}" has no API key on this machine. Ask the user to add one in the connection's tab in Quiver's Metabase view.`, { connectionId: conn.id });
     // The key only goes to the address the user set it for.

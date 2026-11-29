@@ -20,6 +20,7 @@ import {
   type WorkspaceApi,
   type WorkspaceInfo,
 } from '@quiver/core';
+import { cliHealthProof } from '@quiver/core/node';
 import { z } from 'zod';
 import { SESSION_HEADER, identifyAgent, rpcMessages, toolCallOutcome, type RpcMessage } from './agent';
 import { handleCliRequest, type CliEndpoint } from './cli-endpoint';
@@ -248,7 +249,9 @@ export async function startMcpServer(opts: McpServerOptions): Promise<RunningMcp
     }
     if (url.pathname === '/health') {
       if (req.method !== 'GET' && req.method !== 'HEAD') return replyJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED', message: 'Send GET requests' } }, { allow: 'GET, HEAD' });
-      return replyJson(res, 200, { ok: true, name: 'quiver', version: opts.version });
+      // With a challenge, the CLI's check that this is the Quiver whose token it holds (cliHealthProof); never the token.
+      const proof = opts.cli ? cliHealthProof(opts.cli.token(), url.searchParams.get('challenge')) : null;
+      return replyJson(res, 200, { ok: true, name: 'quiver', version: opts.version, ...(proof ? { proof } : {}) });
     }
     if (url.pathname === CLI_PATH) return handleCliRequest(req, res, opts.cli);
     if (url.pathname !== MCP_PATH) {

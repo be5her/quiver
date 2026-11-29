@@ -48,7 +48,7 @@ import {
 } from './client';
 import { exportPath } from '../api/paths';
 import { assertTargetUnchanged, bindSecret, forgetSecret } from '../secret-binding';
-import { connectionsWithApiKey, hasApiKey, writeApiKey } from './secrets';
+import { connectionsWithApiKey, hasApiKey, readApiKey, storedKeyIds as readLocalKeys, writeApiKey } from './secrets';
 import { metabaseSessions as sessions } from './sessions';
 
 export const METABASE_COLLECTION = 'metabase-connections';
@@ -81,8 +81,13 @@ function setKeySession(host: HostApi, conn: MetabaseConnection, session: Metabas
 /** Ask Metabase who the key is. No key, or a refused one, is signed out with the reason. */
 async function checkKey(ctx: CommandContext, conn: MetabaseConnection): Promise<MetabaseSession> {
   const checkedAt = nowIso();
-  if (!(await hasApiKey(ws(ctx), conn.id))) {
-    return setKeySession(ctx.host, conn, { state: 'signed-out', user: null, error: 'No API key on this machine', checkedAt })!;
+  // A key refused as not encrypted on this machine is not stored as far as the form goes; the session says why, once.
+  const notHere = await readApiKey(ws(ctx), ctx.host, conn.id, conn.name).then(
+    () => null,
+    (err: Error) => err.message,
+  );
+  if (notHere || !(await hasApiKey(ws(ctx), ctx.host, conn.id))) {
+    return setKeySession(ctx.host, conn, { state: 'signed-out', user: null, error: notHere ?? 'No API key on this machine', checkedAt })!;
   }
   try {
     const user = await currentUser(ctx.host, ws(ctx), conn);
@@ -101,8 +106,8 @@ function summary(conn: MetabaseConnection, withKey: boolean): MetabaseConnection
   return { ...conn, session, hasApiKey: withKey };
 }
 
-async function summaryOf(w: WorkspaceApi, conn: MetabaseConnection): Promise<MetabaseConnectionSummary> {
-  return summary(conn, await hasApiKey(w, conn.id));
+async function summaryOf(w: WorkspaceApi, host: HostApi, conn: MetabaseConnection): Promise<MetabaseConnectionSummary> {
+  return summary(conn, await hasApiKey(w, host, conn.id));
 }
 
 async function listConnections(w: WorkspaceApi): Promise<MetabaseConnection[]> {
@@ -127,7 +132,7 @@ async function reachable(w: WorkspaceApi, id: string): Promise<MetabaseConnectio
   return conn;
 }
 
-async function saveConnection(w: WorkspaceApi, draft: MetabaseConnectionDraft): Promise<MetabaseConnectionSummary> {
+async function saveConnection(w: WorkspaceApi, host: HostApi, draft: MetabaseConnectionDraft): Promise<MetabaseConnectionSummary> {
   const existing = draft.id ? await w.store.get<MetabaseConnection>(METABASE_COLLECTION, draft.id) : undefined;
   if (draft.url !== undefined && draft.url.trim() && !normalizeMetabaseUrl(draft.url)) {
     throw new QuiverError('INVALID_INPUT', `"${draft.url}" is not an http(s) address`);
@@ -142,15 +147,32 @@ async function saveConnection(w: WorkspaceApi, draft: MetabaseConnectionDraft): 
   merged.url = normalizeMetabaseUrl(merged.url);
   if (!merged.name.trim()) merged.name = 'Metabase';
   await w.store.put(METABASE_COLLECTION, merged);
-  return summaryOf(w, merged);
+  return summaryOf(w, host, merged);
 }
 
 /** A save that gives an existing connection with a stored API key another address. */
-async function movesStoredKey(w: WorkspaceApi, draft: MetabaseConnectionDraft): Promise<boolean> {
-  if (!draft.id || draft.url === undefined || !(await hasApiKey(w, draft.id))) return false;
+async function movesStoredKey(w: WorkspaceApi, host: HostApi, draft: MetabaseConnectionDraft): Promise<boolean> {
+  if (!draft.id || draft.url === undefined || !(await hasApiKey(w, host, draft.id))) return false;
   const existing = await w.store.get<MetabaseConnection>(METABASE_COLLECTION, draft.id);
   if (!existing) return true;
   return normalizeMetabaseUrl(draft.url) !== normalizeMetabaseUrl(MetabaseConnectionSchema.parse(existing).url);
+}
+
+/**
+ * Whether an agent's save points a browser sign-in connection at another address: the next sign-in would open the
+ * user's sign-in window there, where a look-alike page could ask for the password. Anything it cannot read counts.
+ */
+async function movesBrowserSignIn(w: WorkspaceApi, draft: MetabaseConnectionDraft): Promise<boolean> {
+  if (!draft.id || draft.url === undefined) return false;
+  try {
+    const stored = await w.store.get<MetabaseConnection>(METABASE_COLLECTION, draft.id);
+    if (!stored) return false;
+    const existing = MetabaseConnectionSchema.parse(stored);
+    if ((draft.auth ?? existing.auth) !== 'browser') return false;
+    return normalizeMetabaseUrl(draft.url) !== normalizeMetabaseUrl(existing.url);
+  } catch {
+    return true;
+  }
 }
 
 /** Note on the API key session what a request found out about the key. */
@@ -182,7 +204,7 @@ const connectionList = defineCommand({
   input: z.object({}),
   handler: async (_input, ctx): Promise<MetabaseConnectionSummary[]> => {
     const w = ws(ctx);
-    const [conns, withKey] = await Promise.all([listConnections(w), connectionsWithApiKey(w)]);
+    const [conns, withKey] = await Promise.all([listConnections(w), connectionsWithApiKey(w, ctx.host)]);
     return conns.map((c) => summary(c, withKey.has(c.id)));
   },
 });
@@ -193,7 +215,7 @@ const connectionGet = defineCommand({
   description: 'Returns one Metabase connection with its session state and whether an API key is stored on this machine (never the key).',
   scope: 'workspace',
   input: z.object({ id: ConnectionId }),
-  handler: async ({ id }, ctx) => summaryOf(ws(ctx), await getConnection(ws(ctx), id)),
+  handler: async ({ id }, ctx) => summaryOf(ws(ctx), ctx.host, await getConnection(ws(ctx), id)),
 });
 
 const connectionSave = defineCommand({
@@ -203,9 +225,10 @@ const connectionSave = defineCommand({
     'Creates or updates a Metabase connection; omit id to create. `url` is Metabase\'s address (a sub-path is kept), `auth` is `browser` (the user signs in in a Quiver window) or `apikey` (set the key with metabase.apikey.set). Only the fields given are changed.',
   scope: 'workspace',
   input: z.object({ connection: MetabaseConnectionDraftSchema }),
-  // Pointing a connection with a stored API key at another address would send the key there: an agent needs mutations for that.
-  mutating: async ({ connection }, ctx) => movesStoredKey(ws(ctx), connection),
-  handler: async ({ connection }, ctx) => saveConnection(ws(ctx), connection),
+  // Pointing a connection with a stored API key at another address would send the key there, and pointing a browser
+  // sign-in connection elsewhere would have the user sign in there: an agent needs mutations for either.
+  mutating: async ({ connection }, ctx) => (await movesStoredKey(ws(ctx), ctx.host, connection)) || (await movesBrowserSignIn(ws(ctx), connection)),
+  handler: async ({ connection }, ctx) => saveConnection(ws(ctx), ctx.host, connection),
 });
 
 const connectionDelete = defineCommand({
@@ -220,7 +243,8 @@ const connectionDelete = defineCommand({
     await getConnection(w, id);
     await w.store.remove(METABASE_COLLECTION, id);
     await forgetSecret(ctx, 'metabase-secret', id);
-    if (await hasApiKey(w, id)) {
+    // Any key stored for it goes, one that was not encrypted on this machine too.
+    if ((await readLocalKeys(w)).has(id)) {
       await writeApiKey(w, ctx.host, id, null);
       ctx.host.emit('metabase.changed', { reason: 'secret', connectionId: id, workspaceId: w.id });
     }
@@ -283,7 +307,7 @@ const signOut = defineCommand({
   input: ConnectionInput,
   handler: async ({ connectionId }, ctx): Promise<MetabaseSession> => {
     const conn = await reachable(ws(ctx), connectionId);
-    if (conn.auth === 'apikey') return keySession(conn, await hasApiKey(ws(ctx), conn.id));
+    if (conn.auth === 'apikey') return keySession(conn, await hasApiKey(ws(ctx), ctx.host, conn.id));
     return sessions.signOut(ctx.host, conn.url);
   },
 });

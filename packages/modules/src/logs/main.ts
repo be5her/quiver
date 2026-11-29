@@ -28,12 +28,13 @@ import {
   type LogsHits,
   type LogsQueryResult,
   type LogsSession,
+  type HostApi,
   type WorkspaceApi,
 } from '@quiver/core';
 import { z } from 'zod';
 import { grafanaSessions as sessions } from '../grafana/sessions';
 import { GrafanaLogsBackend, VictoriaLogsBackend, type LogsBackend, type LogsRange } from './backends';
-import { assertSecretBound, assertTargetUnchanged, bindSecret, forgetSecret, isSecretUnbound } from '../secret-binding';
+import { assertSecretBound, assertTargetUnchanged, bindSecret, forgetSecret, isSecretUnbound, notEncryptedHereError } from '../secret-binding';
 import { connectionsWithSecret, readLogsSecret, writeLogsSecret } from './secrets';
 
 export const LOGS_COLLECTION = 'logs-connections';
@@ -68,13 +69,13 @@ function noteDirect(ctx: CommandContext, conn: LogsConnection, outcome: { ok: bo
   return after;
 }
 
-async function summaries(w: WorkspaceApi, conns: LogsConnection[]): Promise<LogsConnectionSummary[]> {
-  const withSecret = await connectionsWithSecret(w);
+async function summaries(w: WorkspaceApi, host: HostApi, conns: LogsConnection[]): Promise<LogsConnectionSummary[]> {
+  const withSecret = await connectionsWithSecret(w, host);
   return conns.map((conn) => ({ ...conn, session: sessionOf(w, conn), hasSecret: withSecret.has(conn.id) }));
 }
 
-async function summary(w: WorkspaceApi, conn: LogsConnection): Promise<LogsConnectionSummary> {
-  return (await summaries(w, [conn]))[0]!;
+async function summary(w: WorkspaceApi, host: HostApi, conn: LogsConnection): Promise<LogsConnectionSummary> {
+  return (await summaries(w, host, [conn]))[0]!;
 }
 
 async function listConnections(w: WorkspaceApi): Promise<LogsConnection[]> {
@@ -133,18 +134,36 @@ async function saveConnection(ctx: CommandContext, draft: LogsConnectionDraft, s
     ctx.host.emit('logs.changed', { reason: 'session', workspaceId: w.id });
   }
   if (secret !== undefined || DIRECT_FIELDS.some((k) => draft[k] !== undefined)) noteDirect(ctx, merged, null);
-  return summary(w, merged);
+  return summary(w, ctx.host, merged);
 }
 
 /**
  * Whether a save points an existing connection that has a stored password or token at another VictoriaLogs
  * address without giving a new secret: the next query would send the stored one there.
  */
-async function movesStoredSecret(w: WorkspaceApi, draft: LogsConnectionDraft, secret: string | undefined): Promise<boolean> {
+async function movesStoredSecret(w: WorkspaceApi, host: HostApi, draft: LogsConnectionDraft, secret: string | undefined): Promise<boolean> {
   if (!draft.id || secret !== undefined || draft.url === undefined) return false;
   const existing = await w.store.get<LogsConnection>(LOGS_COLLECTION, draft.id);
-  if (!existing || !(await connectionsWithSecret(w)).has(draft.id)) return false;
+  if (!existing || !(await connectionsWithSecret(w, host)).has(draft.id)) return false;
   return normalizeVictoriaLogsUrl(draft.url) !== normalizeVictoriaLogsUrl(LogsConnectionSchema.parse(existing).url);
+}
+
+/**
+ * Whether an agent's save points a Grafana connection (signed in to in a Quiver window) at another Grafana: the next
+ * sign-in would open the user's sign-in window there, where a look-alike page could ask for the password. Anything it
+ * cannot read counts.
+ */
+async function movesBrowserSignIn(w: WorkspaceApi, draft: LogsConnectionDraft): Promise<boolean> {
+  if (!draft.id || draft.grafanaUrl === undefined) return false;
+  try {
+    const stored = await w.store.get<LogsConnection>(LOGS_COLLECTION, draft.id);
+    if (!stored) return false;
+    const existing = LogsConnectionSchema.parse(stored);
+    if ((draft.kind ?? existing.kind) !== 'grafana') return false;
+    return normalizeGrafanaUrl(draft.grafanaUrl) !== normalizeGrafanaUrl(existing.grafanaUrl);
+  } catch {
+    return true;
+  }
 }
 
 /** A connection that can be queried: an address and a data source, or a VictoriaLogs address. */
@@ -164,7 +183,8 @@ function queryable(conn: LogsConnection): LogsConnection {
  */
 async function directSecret(ctx: CommandContext, conn: LogsConnection): Promise<string> {
   if (conn.auth === 'none') return '';
-  const { value, handed } = await readLogsSecret(ws(ctx), ctx.host, conn.id);
+  const { value, handed, notHere } = await readLogsSecret(ws(ctx), ctx.host, conn.id);
+  if (notHere) throw notEncryptedHereError('password or token', conn.name, conn.id);
   if (value && !handed) await assertSecretBound(ctx.host, ws(ctx), 'logs-secret', conn.id, logsSecretTarget(conn), conn.name, 'password or token');
   return value;
 }
@@ -227,7 +247,7 @@ const connectionList = defineCommand({
   input: z.object({}),
   handler: async (_input, ctx) => {
     const w = ws(ctx);
-    return summaries(w, await listConnections(w));
+    return summaries(w, ctx.host, await listConnections(w));
   },
 });
 
@@ -237,7 +257,7 @@ const connectionGet = defineCommand({
   description: 'Returns one logs connection with its sign-in state (or, for a direct connection, its last check and `hasSecret`).',
   scope: 'workspace',
   input: ConnectionIdInput,
-  handler: async ({ id }, ctx) => summary(ws(ctx), await getConnection(ws(ctx), id)),
+  handler: async ({ id }, ctx) => summary(ws(ctx), ctx.host, await getConnection(ws(ctx), id)),
 });
 
 const connectionSave = defineCommand({
@@ -260,7 +280,8 @@ const connectionSave = defineCommand({
       .describe('The address and auth kind the user saw while typing `secret`; the save is refused with CONFLICT when the connection now points elsewhere'),
   }),
   // Pointing a connection with a stored password or token at another address would send that secret there: an agent needs mutations for that.
-  mutating: async ({ connection, secret }, ctx) => movesStoredSecret(ws(ctx), connection, secret),
+  // Pointing a Grafana connection at another Grafana would have the user sign in there: that needs mutations too.
+  mutating: async ({ connection, secret }, ctx) => (await movesStoredSecret(ws(ctx), ctx.host, connection, secret)) || (await movesBrowserSignIn(ws(ctx), connection)),
   handler: async ({ connection, secret, secretFor }, ctx) => saveConnection(ctx, connection, secret, secretFor),
 });
 

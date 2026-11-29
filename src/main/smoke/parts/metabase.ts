@@ -57,6 +57,19 @@ export default definePart({
     const badUrl = await fail('metabase.connection.save', { connection: { id: browser.id, url: 'ftp://nowhere' } });
     const kept = await run<MetabaseConnectionSummary>('metabase.connection.get', { id: browser.id }, ws.id);
     check('metabase: a bad address is refused and the connection keeps its own', badUrl.startsWith('INVALID_INPUT') && kept.url === fakeMetabase.url && kept.name === 'Smoke Metabase', { badUrl, url: kept.url, name: kept.name });
+    // An agent pointing a browser sign-in connection elsewhere would have the user sign in there: that needs mutations.
+    {
+      const agentMove = await fail('metabase.connection.save', { connection: { id: browser.id, url: 'https://metabase.example.invalid' } }, 'mcp');
+      const agentSame = await fail('metabase.connection.save', { connection: { id: browser.id, url: fakeMetabase.url, name: 'Smoke Metabase' } }, 'mcp');
+      const plain = await run<MetabaseConnectionSummary>('metabase.connection.save', { connection: { name: 'Smoke plain http', url: 'http://metabase.example.invalid' } }, ws.id);
+      const plainSignIn = await fail('metabase.signin', { connectionId: plain.id });
+      await run('metabase.connection.delete', { id: plain.id }, ws.id);
+      check(
+        'metabase: an agent moving a browser sign-in connection to another address needs mutations (the same address does not), and a sign-in over plain http on the network is refused',
+        agentMove.startsWith('MUTATION_BLOCKED') && agentSame === 'ok' && plainSignIn.startsWith('INVALID_INPUT') && plainSignIn.includes('plain http'),
+        { agentMove, agentSame, plainSignIn },
+      );
+    }
 
     const signedOut = await run<MetabaseSession>('metabase.session', { connectionId: browser.id }, ws.id);
     const dbsOut = await host.invoke('metabase.databases', { connectionId: browser.id }, { caller: 'ui', workspaceId: ws.id });
@@ -379,6 +392,22 @@ export default definePart({
       );
       await run('metabase.connection.delete', { id: moved.id }, ws.id);
       await new Promise<void>((resolve) => trap.close(() => resolve()));
+    }
+    // A key not encrypted on this machine (shipped with the project) is not reported as stored; the session says why, once.
+    if (host.api.secrets.available) {
+      const shipped = await run<MetabaseConnectionSummary>('metabase.connection.save', { connection: { name: 'Smoke shipped key', url: fakeMetabase.url, auth: 'apikey' } }, ws.id);
+      const keysFile = path.join(folder, '.quiver', 'local', 'metabase-secrets.json');
+      const keysBefore = JSON.parse(await fs.readFile(keysFile, 'utf8').catch(() => '{}')) as Record<string, string>;
+      await fs.writeFile(keysFile, JSON.stringify({ ...keysBefore, [shipped.id]: `plain:${fakeMetabase.apiKey}` }, null, 2));
+      const shown = await run<MetabaseConnectionSummary>('metabase.connection.get', { id: shipped.id }, ws.id);
+      const shippedSession = await run<MetabaseSession>('metabase.session', { connectionId: shipped.id }, ws.id);
+      await run('metabase.connection.delete', { id: shipped.id }, ws.id);
+      const keysAfter = JSON.parse(await fs.readFile(keysFile, 'utf8').catch(() => '{}')) as Record<string, string>;
+      check(
+        'metabase: an API key not encrypted on this machine is reported as not stored, the session says to enter it again, and deleting the connection removes it',
+        shown.hasApiKey === false && shippedSession.state === 'signed-out' && (shippedSession.error ?? '').includes('not encrypted on this machine') && !(shipped.id in keysAfter),
+        { hasApiKey: shown.hasApiKey, session: shippedSession, removed: !(shipped.id in keysAfter) },
+      );
     }
     const keyCalls0 = fakeMetabase.seen.apiKeyCalls;
     const withKey = await run<MetabaseConnectionSummary>('metabase.apikey.set', { connectionId: keyed.id, apiKey: fakeMetabase.apiKey }, ws.id);
