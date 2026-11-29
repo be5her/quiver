@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs';
+import { request } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { APPROVAL_TIMEOUT_MS, REDACTED } from '@quiver/core';
@@ -311,6 +312,83 @@ const agents: SmokeSection = async (t) => {
 
     const readOnly = await call(approver, 'todo_remove', { id: sixth.id });
     check('agents: back in read-only mode a mutating call is refused at once with reason read-only', readOnly.isError && readOnly.reason === 'read-only' && (await pending()).length === 0, readOnly);
+
+    // ---------- nothing a web page sends gets in ----------
+    // node:http, since fetch will not send another Host or any Sec-Fetch-Site.
+    const probe = (method: string, pathname: string, headers: Record<string, string>) =>
+      new Promise<{ status: number; cache: string | undefined }>((resolve, reject) => {
+        const req = request({ host: '127.0.0.1', port: mcpPort, method, path: pathname, headers }, (res) => {
+          res.resume();
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, cache: res.headers['cache-control'] }));
+        });
+        req.on('error', reject);
+        req.end(method === 'POST' ? JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) : undefined);
+      });
+    const json = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
+    const web = {
+      rebound: await probe('POST', '/mcp', { ...json, host: `attacker.example:${mcpPort}` }),
+      origin: await probe('POST', '/mcp', { ...json, origin: `http://127.0.0.1:${mcpPort}` }),
+      crossSite: await probe('GET', '/health', { 'sec-fetch-site': 'cross-site' }),
+      cliRebound: await probe('POST', '/cli', { 'content-type': 'application/json', host: 'attacker.example' }),
+      typed: await probe('GET', '/health', { 'sec-fetch-site': 'none' }),
+      local: await probe('POST', '/mcp', { ...json, host: `localhost:${mcpPort}` }),
+    };
+    check(
+      'agents: the server refuses a foreign Host, an Origin and a cross-site fetch on every path, and still answers 127.0.0.1 and localhost',
+      web.rebound.status === 403 && web.origin.status === 403 && web.crossSite.status === 403 && web.cliRebound.status === 403 && web.typed.status === 200 && web.typed.cache === 'no-store' && web.local.status === 200,
+      web,
+    );
+
+    // ---------- agents cannot open folders ----------
+    // Opening a folder would move every "inside the project" check onto it, so neither the URL nor a tool can do it.
+    const stranger = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-stranger-'));
+    try {
+      const post = (query: string) =>
+        fetch(`http://127.0.0.1:${mcpPort}/mcp${query}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'workspace_current', arguments: {} } }),
+        });
+      const strangerRes = await post(`?workspace=${encodeURIComponent(stranger)}`);
+      const strangerBody = (await strangerRes.json()) as { error?: { code?: number; message?: string; data?: { code?: string } } };
+      const strangerQuiver = await fs.stat(path.join(stranger, '.quiver')).then(() => true, () => false);
+      check(
+        'agents: ?workspace= naming a folder that is not open is an error, and opens nothing there',
+        strangerRes.status === 404 && strangerBody.error?.code === -32000 && strangerBody.error.data?.code === 'NOT_FOUND' && (strangerBody.error.message ?? '').includes('agents cannot open folders') && !strangerQuiver && !host.workspaces.list().some((w) => w.path === stranger),
+        { status: strangerRes.status, strangerBody, strangerQuiver },
+      );
+      const emptyRes = await post('?workspace=');
+      const emptyBody = (await emptyRes.json()) as { error?: { code?: number } };
+      check('agents: an empty ?workspace= is an error, not the active workspace', emptyRes.status >= 400 && emptyBody.error?.code === -32000, { status: emptyRes.status, emptyBody });
+      const byPathRes = await post(`?workspace=${encodeURIComponent(folder)}`);
+      const byPath = JSON.parse(((await byPathRes.json()) as { result?: { content?: { text: string }[] } }).result?.content?.[0]?.text ?? 'null') as { workspace?: { id?: string } } | null;
+      check('agents: ?workspace= naming an open folder still binds to it', byPathRes.status === 200 && byPath?.workspace?.id === ws.id, byPath);
+
+      const openReadOnly = await call(approver, 'workspace_open', { path: stranger });
+      const closeReadOnly = await call(approver, 'workspace_close', { id: ws.id });
+      check(
+        'agents: workspace_open and workspace_close are refused to a read-only agent',
+        openReadOnly.isError && (openReadOnly.value as { code?: string }).code === 'MUTATION_BLOCKED' && closeReadOnly.isError && (closeReadOnly.value as { code?: string }).code === 'MUTATION_BLOCKED' && host.workspaces.get(ws.id) !== undefined,
+        { openReadOnly, closeReadOnly },
+      );
+      await setMcp({ permissions: { mode: 'allow', rules: [] } });
+      const recentBefore = JSON.stringify(host.config.get().recentWorkspaces);
+      const openAllowed = await call(approver, 'workspace_open', { path: stranger });
+      const reopened = await call(approver, 'workspace_open', { path: folder });
+      check(
+        'agents: with mutations allowed, workspace_open of a folder never opened is still refused, while an open one is found',
+        openAllowed.isError &&
+          (openAllowed.value as { code?: string }).code === 'INVALID_INPUT' &&
+          !(await fs.stat(path.join(stranger, '.quiver')).then(() => true, () => false)) &&
+          !reopened.isError &&
+          (reopened.value as { id?: string }).id === ws.id &&
+          JSON.stringify(host.config.get().recentWorkspaces) === recentBefore,
+        { openAllowed, reopened },
+      );
+      await setMcp({ permissions: { mode: 'read-only', rules: [] } });
+    } finally {
+      await fs.rm(stranger, { recursive: true, force: true }).catch(() => {});
+    }
 
     // ---------- the activity feed ----------
     const activity = await run<{ calls: AgentActivityEntry[]; pending: PendingApproval[] }>('mcp.activity.list', {}, null);

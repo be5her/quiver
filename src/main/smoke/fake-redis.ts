@@ -1,4 +1,5 @@
 import { createServer, type Server, type Socket } from 'node:net';
+import { createServer as createTlsServer } from 'node:tls';
 
 type Value = { type: 'string'; value: string } | { type: 'hash'; value: Map<string, string> } | { type: 'list'; value: string[] } | { type: 'set'; value: Set<string> } | { type: 'zset'; value: Map<string, number> };
 
@@ -37,7 +38,8 @@ function globRegExp(pattern: string): RegExp {
   return new RegExp(`^${out}$`);
 }
 
-export function startFakeRedis(): Promise<{ port: number; close(): Promise<void> }> {
+/** With `tls` (a key and certificate) it speaks RESP over TLS only, as `rediss://` does. */
+export function startFakeRedis(options: { tls?: { key: Buffer; cert: Buffer } } = {}): Promise<{ port: number; close(): Promise<void> }> {
   const data = new Map<string, Value>();
   const expires = new Map<string, number>();
 
@@ -291,7 +293,7 @@ export function startFakeRedis(): Promise<{ port: number; close(): Promise<void>
     socket.on('error', () => {});
   };
 
-  const server: Server = createServer(onSocket);
+  const server: Server = options.tls ? createTlsServer({ key: options.tls.key, cert: options.tls.cert }, onSocket) : createServer(onSocket);
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const port = (server.address() as { port: number }).port;

@@ -31,6 +31,8 @@ interface NetworkView {
   noProxy: string[];
   username: string;
   hasPassword: boolean;
+  /** A password is stored but cannot be read on this machine: requests through the proxy fail until it is entered again or cleared. */
+  passwordUnreadable?: boolean;
 }
 
 /** The page's sections, in order; the navigation on the left lists them. */
@@ -103,7 +105,9 @@ export class SettingsTab implements TabComponent {
   });
   /** Typed only to change it; the stored one is never shown. */
   protected readonly proxyPassword = signal('');
-  protected readonly networkChanged = computed(() => Boolean(this.proxyPassword()) || JSON.stringify(this.network()) !== JSON.stringify(this.storedNetwork.value()));
+  /** The user cleared the stored password: saved as an empty one (a blank field otherwise keeps it). */
+  protected readonly clearProxyPassword = signal(false);
+  protected readonly networkChanged = computed(() => Boolean(this.proxyPassword()) || this.clearProxyPassword() || JSON.stringify(this.network()) !== JSON.stringify(this.storedNetwork.value()));
   protected readonly globalsChanged = computed(() => JSON.stringify(this.globals()) !== JSON.stringify(this.config()?.globalVariables));
   protected readonly selectedPalette = computed(() => resolvePalette(this.config()?.palette).key);
   protected readonly httpUrl = computed(() => `http://127.0.0.1:${this.config()?.mcp.port}/mcp`);
@@ -191,11 +195,11 @@ export class SettingsTab implements TabComponent {
 
   protected saveTshPath(config: GlobalConfig): void {
     const tshPath = this.fields().tshPath.trim();
-    if (tshPath !== config.teleport.tshPath) void this.update({ teleport: { ...config.teleport, tshPath } });
+    if (tshPath !== config.teleport.tshPath) void this.update({ teleport: { tshPath } } as Partial<GlobalConfig>);
   }
 
   protected toggleLoginOnLaunch(config: GlobalConfig, event: Event): void {
-    void this.update({ teleport: { ...config.teleport, loginOnLaunch: (event.target as HTMLInputElement).checked } });
+    void this.update({ teleport: { loginOnLaunch: (event.target as HTMLInputElement).checked } } as Partial<GlobalConfig>);
   }
 
   protected isAutoRenew(config: GlobalConfig, proxy: string): boolean {
@@ -217,7 +221,7 @@ export class SettingsTab implements TabComponent {
   }
 
   protected toggleAgentsOnProtected(config: GlobalConfig, event: Event): void {
-    void this.update({ teleport: { ...config.teleport, agentActionsOnProtected: (event.target as HTMLInputElement).checked } });
+    void this.update({ teleport: { agentActionsOnProtected: (event.target as HTMLInputElement).checked } } as Partial<GlobalConfig>);
   }
 
   protected async addCluster(): Promise<void> {
@@ -254,8 +258,9 @@ export class SettingsTab implements TabComponent {
   protected async saveNetwork(): Promise<void> {
     const n = this.network();
     try {
-      await this.host.invoke('api.network.save', { proxy: n.proxy, url: n.url, noProxy: n.noProxy.map((h) => h.trim()).filter(Boolean), username: n.username, ...(this.proxyPassword() ? { password: this.proxyPassword() } : {}) }, null);
+      await this.host.invoke('api.network.save', { proxy: n.proxy, url: n.url, noProxy: n.noProxy.map((h) => h.trim()).filter(Boolean), username: n.username, ...(this.proxyPassword() ? { password: this.proxyPassword() } : this.clearProxyPassword() ? { password: '' } : {}) }, null);
       this.proxyPassword.set('');
+      this.clearProxyPassword.set(false);
       this.storedNetwork.reload();
       this.toasts.notify('Network settings saved', 'success');
     } catch (err) {

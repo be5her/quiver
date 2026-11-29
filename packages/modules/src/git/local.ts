@@ -1,6 +1,8 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, readFileSync, realpathSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import {
+  GIT_BASE_ARGS,
   GIT_BRANCH_FORMAT,
   GIT_LOG_FORMAT,
   GIT_STASH_FORMAT,
@@ -8,6 +10,16 @@ import {
   GIT_TRACKING_FORMAT,
   QuiverError,
   attachPatches,
+  commandConfigEntries,
+  configOrigins,
+  gitConfigTrustSpec,
+  isNotARepositoryFailure,
+  isUncPath,
+  isUnknownOptionFailure,
+  parseGitConfigList,
+  parseGitConfigListAs,
+  parseGitlinks,
+  untrustedGitConfigMessage,
   conflictedPaths,
   detectOperation,
   parseBranchTracking,
@@ -23,6 +35,8 @@ import {
   worktreeRefusal,
   type BranchTracking,
   type GitBranch,
+  type GitConfigCommandEntry,
+  type GitConfigRecord,
   type GitCommit,
   type GitDiffFile,
   type GitFileContent,
@@ -35,7 +49,7 @@ import {
   type HostApi,
   type WorkspaceApi,
 } from '@quiver/core';
-import { runToEnd, whichSync, type RunToEndResult } from '@quiver/core/node';
+import { assertLocalGitDir, findGit, forgetGit, localFileStamp, localPathKind, runToEnd, type GitDirCheck, type RunToEndResult } from '@quiver/core/node';
 import { accountGitEnv, accountNetworkEnv } from './account';
 
 // The git CLI, run in the workspace folder. Every call is a separate process with stdin closed and prompts turned
@@ -52,13 +66,15 @@ const MAX_PATCH_BYTES = 512 * 1024;
 export const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const WATCH_DEBOUNCE_MS = 250;
 
-/** Settings for every call: no colour, paths unquoted, no optional locks so a status never fights the user's own git. */
-const BASE_ARGS = ['-c', 'color.ui=false', '-c', 'core.quotepath=false'];
 /**
  * `LANGUAGE` keeps git's messages in English whatever the user's locale (gettext reads it before LC_ALL and LANG), so
  * the few that are matched as text ("not fully merged", "[rejected]") are found, and errors read like the rest of the app.
+ * `GIT_EDITOR` and `GIT_SEQUENCE_EDITOR` are `:`, git's own "no editor", on every call: no command of Quiver's asks git
+ * for an editor (messages are given as arguments or on stdin, a merge, rebase, cherry-pick or revert takes the message
+ * git prepared), and it overrides `core.editor` and `sequence.editor`, which a repository's own config could set to a
+ * command.
  */
-const ENV: Record<string, string> = { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_MERGE_AUTOEDIT: 'no', LANGUAGE: 'en' };
+const ENV: Record<string, string> = { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_MERGE_AUTOEDIT: 'no', GIT_EDITOR: ':', GIT_SEQUENCE_EDITOR: ':', LANGUAGE: 'en' };
 /**
  * For a network call an agent made: `GIT_TERMINAL_PROMPT=0` only stops terminal prompts, while Git Credential Manager
  * opens a window when it has nothing stored, which would leave the call hanging behind a dialog nobody asked for. A
@@ -66,35 +82,17 @@ const ENV: Record<string, string> = { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOC
  */
 const NON_INTERACTIVE_ENV: Record<string, string> = { GCM_INTERACTIVE: 'never' };
 /**
- * For a merge, rebase, cherry-pick, revert and their continue: `:` is git's own "no editor", so a commit message is
- * taken as git prepared it and nothing waits on an editor nobody sees. The sequence editor only matters to an
- * interactive rebase, which no command starts; it is set all the same.
- */
-export const NO_EDITOR_ENV: Record<string, string> = { GIT_EDITOR: ':', GIT_SEQUENCE_EDITOR: ':' };
-/**
  * For a restore or clean whose paths name files rather than patterns (discard): git also reads a path as a glob, so
  * `git clean -- 'n[x].txt'` would delete an untracked `nx.txt` too, and `[id].tsx` is an everyday file name. Not for
  * a command that runs others with pathspec magic of its own (stash push uses `:/`); those take `:(literal)` per path.
  */
 export const LITERAL_PATHS_ENV: Record<string, string> = { GIT_LITERAL_PATHSPECS: '1' };
 
-let gitPath: string | null = null;
-/** When git was last looked for and not found. */
-let gitMissedAt = 0;
-/** How long a miss is remembered: the lookup walks PATH synchronously, and the status bar asks on every workspace switch. */
-const GIT_MISS_MS = 10_000;
-
-/**
- * The git program, or a clear error when it is not installed. Looked up again a few seconds after a miss, so
- * installing git needs no restart.
- */
+/** The git program (absolute, see `findGit`), or a clear error when it is not installed. */
 function gitProgram(): string {
-  if (!gitPath && Date.now() - gitMissedAt >= GIT_MISS_MS) {
-    gitPath = whichSync('git');
-    if (!gitPath) gitMissedAt = Date.now();
-  }
-  if (!gitPath) throw new QuiverError('NOT_FOUND', 'git was not found on PATH. Install git (https://git-scm.com) and try again.', { reason: 'no-git' });
-  return gitPath;
+  const found = findGit();
+  if (!found) throw new QuiverError('NOT_FOUND', 'git was not found on PATH. Install git (https://git-scm.com) and try again.', { reason: 'no-git' });
+  return found;
 }
 
 interface GitRunOptions {
@@ -104,6 +102,26 @@ interface GitRunOptions {
   allowFailure?: boolean;
   /** Added to the environment of this call. */
   env?: Record<string, string>;
+  /** Stop git once its output exceeds this many bytes (default `MAX_OUTPUT_BYTES`); the result then has `truncated`. */
+  maxBytes?: number;
+  /** The workspace folder, for the file-system pre-check of a folder below it (a submodule's); default the folder itself. */
+  trustRoot?: string;
+}
+
+/**
+ * Run git with nothing in the way: the hardening settings (`GIT_BASE_ARGS`, from `@quiver/core`'s git-config) and no
+ * optional locks, but neither the trust gate nor the account. For the scan the gate itself runs.
+ */
+async function rawGit(cwd: string, args: string[], options: GitRunOptions = {}): Promise<RunToEndResult> {
+  assertLocalGitDir(cwd, options.trustRoot);
+  const result = await runToEnd(gitProgram(), [...GIT_BASE_ARGS, ...args], { cwd, env: { ...ENV, ...options.env }, input: options.input, timeoutMs: options.timeoutMs ?? READ_TIMEOUT_MS, maxBytes: options.maxBytes ?? MAX_OUTPUT_BYTES });
+  if (result.error) {
+    forgetGit();
+    throw new QuiverError('NOT_FOUND', `git could not be started: ${result.error}`, { reason: 'no-git' });
+  }
+  if (result.timedOut) throw new QuiverError('REQUEST_FAILED', `git ${args[0]} took longer than ${Math.round((options.timeoutMs ?? READ_TIMEOUT_MS) / 1000)}s and was stopped`);
+  if (result.code !== 0 && !options.allowFailure) throw gitFailure(args, result);
+  return result;
 }
 
 /**
@@ -111,15 +129,9 @@ interface GitRunOptions {
  * repository's root (`repoDirs().root`), so the paths git prints and the paths it is given mean the same thing.
  */
 export async function git(cwd: string, args: string[], options: GitRunOptions = {}): Promise<RunToEndResult> {
+  await requireTrusted(cwd);
   // accountGitEnv: the GitHub account the workspace chose, for the credential helper of a fetch, pull or push.
-  const result = await runToEnd(gitProgram(), [...BASE_ARGS, ...args], { cwd, env: { ...ENV, ...accountGitEnv(), ...options.env }, input: options.input, timeoutMs: options.timeoutMs ?? READ_TIMEOUT_MS, maxBytes: MAX_OUTPUT_BYTES });
-  if (result.error) {
-    gitPath = null;
-    throw new QuiverError('NOT_FOUND', `git could not be started: ${result.error}`, { reason: 'no-git' });
-  }
-  if (result.timedOut) throw new QuiverError('REQUEST_FAILED', `git ${args[0]} took longer than ${Math.round((options.timeoutMs ?? READ_TIMEOUT_MS) / 1000)}s and was stopped`);
-  if (result.code !== 0 && !options.allowFailure) throw gitFailure(args, result);
-  return result;
+  return rawGit(cwd, args, { ...options, env: { ...accountGitEnv(), ...options.env } });
 }
 
 /** The error for a git run that failed, with git's own message. */
@@ -131,6 +143,286 @@ export function gitFailure(args: string[], result: RunToEndResult): QuiverError 
 /** What git printed on both streams; it writes its progress and most of its notes to stderr. */
 export function output(result: RunToEndResult): string {
   return [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join('\n');
+}
+
+// ---------- the trust gate ----------
+
+// A repository's own config (`.git/config`, a file it includes, a submodule's) can name commands git runs by itself:
+// a filter during `git status`, an ssh command on a fetch, a credential helper, hooks. Such a repository, as a zip or a
+// clone delivers it, would run them as soon as Quiver reads its status. So before any git command runs in a folder,
+// the folder's local and worktree settings are scanned for those (`isCommandConfigKey` in @quiver/core); when there
+// are any, git runs only once the user trusted exactly these settings for this workspace on this machine (an
+// approval of kind `git-config`, outside the repository). A change to any of them asks again. Most repositories
+// define none, and nothing is asked.
+
+interface GitTrustContext {
+  ws: WorkspaceApi;
+  host: HostApi;
+}
+
+/** The workspace of the git command under way, for the approval lookup. */
+const trustContext = new AsyncLocalStorage<GitTrustContext>();
+
+/** Run `fn`, and every git it starts, as a command of this workspace. Without one, a repository with such settings is refused. */
+export function withGitWorkspace<T>(ws: WorkspaceApi, host: HostApi, fn: () => T): T {
+  return trustContext.run({ ws, host }, fn);
+}
+
+interface ConfigScan {
+  entries: GitConfigCommandEntry[];
+  /** Every file the scan depends on, with its stamp then; a change to any of them scans again. Null: not cached. */
+  files: { file: string; stamp: string }[] | null;
+  /** The workspaces this scan was found approved for, so a status poll reads no approvals file. */
+  trusted: Set<string>;
+}
+
+const scans = new Map<string, ConfigScan>();
+const scanning = new Map<string, Promise<ConfigScan>>();
+
+/** Past this many initialised submodules (at any depth), or nested deeper, the scan refuses rather than stop short. */
+const MAX_SUBMODULES = 256;
+const MAX_SUBMODULE_DEPTH = 8;
+
+/** Limits of the scan's own git runs; tests lower the output cap to see a listing cut short refused. */
+const scanLimits = { maxBytes: MAX_OUTPUT_BYTES, legacyConfigList: false };
+
+/** For tests: the scan's output cap, and whether it lists config the way it does for git before 2.26. Forgets every scan. */
+export function setConfigScanLimits(limits: Partial<typeof scanLimits>): void {
+  Object.assign(scanLimits, limits);
+  scans.clear();
+}
+
+/** Whether this git knows `git config --show-scope` (2.26); found out on the first scan. */
+let showScope: boolean | null = null;
+
+/**
+ * Where one repository of the scan is, as git resolved it for the folder being scanned: every scan step addresses
+ * this git dir explicitly (GIT_DIR), so none of them finds a repository of its own from another folder.
+ */
+interface ScanAt {
+  /** The absolute git dir `git rev-parse --absolute-git-dir` gave in the folder. */
+  gitDir: string;
+  /** The top of its working tree (`--show-toplevel`), where the gitlinks of its index are. */
+  top: string;
+  /** The workspace folder, which the file-system checks take as it is (see `checkGitDir`). */
+  trustRoot: string;
+}
+
+/** The refusal of a scan that could not read all it had to (details.reason "git-config-unreadable"). */
+function unreadable(why: string): QuiverError {
+  return new QuiverError('REQUEST_FAILED', `The repository's git configuration could not be checked (${why}), so Quiver runs no git command here.`, { reason: 'git-config-unreadable' });
+}
+
+/**
+ * One git run of the scan, given back only when it ran to the end with all its output: a timeout or output over the
+ * cap refuses (a `.git/config` padded past the cap must not be read as its harmless beginning). The exit code is for
+ * the caller; `scanGit` refuses on any but 0.
+ */
+async function scanRun(cwd: string, args: string[], options: { trustRoot: string; env?: Record<string, string> }): Promise<RunToEndResult> {
+  let result: RunToEndResult;
+  try {
+    result = await rawGit(cwd, args, { allowFailure: true, maxBytes: scanLimits.maxBytes, env: options.env, trustRoot: options.trustRoot });
+  } catch (err) {
+    // No git, or a network share: refusals of their own, already closed.
+    if (err instanceof QuiverError && err.code !== 'REQUEST_FAILED') throw err;
+    throw unreadable(`git ${args[0]}: ${(err as Error).message}`);
+  }
+  if (result.truncated) throw unreadable(`git ${args[0]} printed more than ${scanLimits.maxBytes} bytes`);
+  if (result.signal) throw unreadable(`git ${args[0]} was stopped (${result.signal})`);
+  return result;
+}
+
+function failed(args: string[], result: RunToEndResult): QuiverError {
+  return unreadable(`git ${args.slice(0, 2).join(' ')} failed: ${(result.stderr.trim().split('\n')[0] || `exit code ${result.code}`).replace(/^(fatal|error): /, '')}`);
+}
+
+/** A scan step in `cwd` against the git dir of `at`, named explicitly (and its working tree, for `ls-files`). */
+async function scanGit(cwd: string, args: string[], at: ScanAt, workTree = false): Promise<RunToEndResult> {
+  return scanRun(cwd, args, { trustRoot: at.trustRoot, env: { GIT_DIR: at.gitDir, ...(workTree ? { GIT_WORK_TREE: at.top } : {}) } });
+}
+
+async function scanGitOk(cwd: string, args: string[], at: ScanAt, workTree = false): Promise<string> {
+  const result = await scanGit(cwd, args, at, workTree);
+  if (result.code !== 0) throw failed(args, result);
+  return result.stdout;
+}
+
+/** Parse the output of a scan step; anything unexpected in it refuses. */
+function parsed<T>(what: string, parse: () => T): T {
+  try {
+    return parse();
+  } catch (err) {
+    throw unreadable(`${what}: ${(err as Error).message}`);
+  }
+}
+
+/**
+ * The repository's own settings (local and worktree scope, with every file they include) of the git dir `at`. Whether
+ * this git knows `--show-scope` (2.26) is found out once, on the first listing, and never changes after. Before it,
+ * the local listing is asked for, and the worktree config file (`<git dir>/config.worktree`) read as a file of its own
+ * whenever it exists, whatever `extensions.worktreeConfig` says: git's booleans are not parsed here, and listing a
+ * file git might ignore only asks for trust where none was needed.
+ */
+async function listConfig(cwd: string, at: ScanAt): Promise<GitConfigRecord[]> {
+  if (showScope !== false && !scanLimits.legacyConfigList) {
+    const args = ['config', '--list', '--show-scope', '--show-origin', '--includes', '-z'];
+    const result = await scanGit(cwd, args, at);
+    if (result.code === 0) {
+      showScope = true;
+      return parsed('git config', () => parseGitConfigList(result.stdout)).filter((r) => r.scope === 'local' || r.scope === 'worktree');
+    }
+    if (showScope !== null || !isUnknownOptionFailure(result.stderr, 'show-scope')) throw failed(args, result);
+    showScope = false;
+  }
+  const local = await listConfigAs(cwd, ['--local'], 'local', at);
+  const worktreeConfig = path.join(at.gitDir, 'config.worktree');
+  if (localPathKind(worktreeConfig, at.trustRoot) === 'missing') return local;
+  return [...local, ...(await listConfigAs(cwd, ['--file', worktreeConfig], 'worktree', at))];
+}
+
+async function listConfigAs(cwd: string, which: string[], scope: 'local' | 'worktree', at: ScanAt): Promise<GitConfigRecord[]> {
+  const stdout = await scanGitOk(cwd, ['config', ...which, '--list', '--show-origin', '--includes', '-z'], at);
+  return parsed(`git config --${scope}`, () => parseGitConfigListAs(stdout, scope));
+}
+
+interface Scanned {
+  entries: GitConfigCommandEntry[];
+  watched: Set<string>;
+  submodules: number;
+}
+
+/**
+ * One repository of the scan (the workspace's, or an initialised submodule at `submodule` in it) and, in turn, its
+ * own initialised submodules: `git status` goes into each, and each one's config runs there. The gitlinks come from
+ * the index (no filter runs for that), and only a submodule folder whose own `.git` git would take is a repository.
+ * `check` is the file-system pre-check of the folder, which passed, and `at` the git dir git resolved for it: the
+ * listing runs in the folder itself against that git dir, never from the top of a working tree, which
+ * `core.worktree` can move into another repository.
+ */
+async function scanOne(folder: string, check: GitDirCheck, at: ScanAt, into: Scanned, submodule: string | undefined, depth: number): Promise<void> {
+  for (const file of check.files) into.watched.add(file);
+  // HEAD for `includeIf "onbranch:…"`, the index for the gitlinks; the config files are among check.files.
+  for (const dir of [check.gitDir, check.commonDir, at.gitDir]) if (dir) for (const name of ['HEAD', 'index', 'config', 'config.worktree']) into.watched.add(path.join(dir, name));
+  const records = await listConfig(folder, at);
+  into.entries.push(...commandConfigEntries(records, submodule).filter((e) => !isOwnWorktree(e, at.gitDir, folder)));
+  for (const origin of configOrigins(records)) into.watched.add(path.resolve(folder, origin));
+  // From the top of the working tree, so the index lists every path and not only those under a subfolder.
+  const listed = await scanGitOk(folder, ['-C', at.top, 'ls-files', '--stage', '-z'], at, true);
+  const links = parsed('git ls-files', () => parseGitlinks(listed));
+  for (const link of links) {
+    const sub = path.join(at.top, link);
+    const name = submodule ? `${submodule}/${link}` : link;
+    into.watched.add(path.join(sub, '.git'));
+    if (localPathKind(path.join(sub, '.git'), at.trustRoot) === 'missing') continue;
+    // Before any git runs in it: its own .git, config and includes, checked from the file system.
+    const subCheck = assertLocalGitDir(sub, at.trustRoot);
+    for (const file of subCheck.files) into.watched.add(file);
+    // A `.git` git does not take for a repository (it then looks further up): git status does not go in there.
+    if (!subCheck.workTree || !sameWorktreePath(path.resolve(subCheck.workTree), path.resolve(sub))) continue;
+    if (++into.submodules > MAX_SUBMODULES) throw unreadable(`more than ${MAX_SUBMODULES} initialised submodules`);
+    if (depth + 1 > MAX_SUBMODULE_DEPTH) throw unreadable(`submodules nested more than ${MAX_SUBMODULE_DEPTH} deep (${name})`);
+    const subAt = await locateRepository(sub, subCheck, at.trustRoot);
+    if (!subAt) throw unreadable(`git took ${name} for no repository, though it holds one`);
+    await scanOne(sub, subCheck, subAt, into, name, depth + 1);
+  }
+}
+
+/**
+ * A `core.worktree` naming the folder git runs in anyway: git writes one into every submodule's config
+ * (`.git/modules/<name>/config`, relative to that git dir). Only a submodule's is ever let through, and only when it
+ * names that submodule's own folder; the workspace repository's own `core.worktree` is always an entry to trust.
+ */
+function isOwnWorktree(entry: GitConfigCommandEntry, gitDir: string, folder: string): boolean {
+  if (!entry.submodule || entry.key.toLowerCase() !== 'core.worktree' || isUncPath(entry.value)) return false;
+  return sameWorktreePath(realFolder(path.resolve(gitDir, entry.value)), realFolder(folder));
+}
+
+/**
+ * The git dir and working tree git resolves for `folder`, checked against the pre-check: git must have found the git
+ * dir `check` read (a different one was never checked, so the scan refuses), and "not a git repository" counts only
+ * as git's own message and only when the pre-check found no `.git` either. Null outside a repository.
+ */
+async function locateRepository(folder: string, check: GitDirCheck, trustRoot: string): Promise<ScanAt | null> {
+  const rev = await scanRun(folder, ['rev-parse', '--absolute-git-dir', '--show-toplevel'], { trustRoot });
+  if (rev.code !== 0) {
+    // Not a repository (yet): nothing to gate, and nothing kept, so a `git init` is seen at once. Any other failure
+    // (a broken config, a git dir without a working tree) refuses: git would read that config for other commands.
+    if (isNotARepositoryFailure(rev.stderr) && !check.gitDir) return null;
+    throw unreadable(`git rev-parse failed: ${rev.stderr.trim().split('\n')[0].replace(/^fatal: /, '') || `exit code ${rev.code}`}`);
+  }
+  const [gitDir, top] = rev.stdout.split(/\r?\n/);
+  if (!gitDir || !top) throw unreadable('git rev-parse named no git dir or working tree');
+  if (isUncPath(gitDir) || isUncPath(top)) throw unreadable(`git named a repository on a network share (${gitDir})`);
+  const resolved = realFolder(path.resolve(gitDir));
+  if (!check.gitDir || !sameWorktreePath(resolved, realFolder(check.gitDir))) throw unreadable(`git found the git dir ${gitDir}, not the one checked (${check.gitDir ?? 'none'})`);
+  return { gitDir: resolved, top: path.resolve(top), trustRoot };
+}
+
+async function scanRepository(cwd: string, check: GitDirCheck): Promise<ConfigScan & { gitDir: string | null }> {
+  const at = await locateRepository(cwd, check, cwd);
+  if (!at) return { entries: [], files: null, trusted: new Set(), gitDir: null };
+  const into: Scanned = { entries: [], watched: new Set(), submodules: 0 };
+  await scanOne(path.resolve(cwd), check, at, into, undefined, 0);
+  return { entries: into.entries, files: [...into.watched].map((file) => ({ file, stamp: localFileStamp(file, cwd) })), trusted: new Set(), gitDir: at.gitDir };
+}
+
+/**
+ * The scan of a folder's repository, from the cache while none of the files it depends on changed; `fresh` scans
+ * again regardless. Kept per git dir, so the workspace folder and its repository root (a subfolder workspace) share
+ * one. The file-system pre-check runs first, every time, and refuses a network share before any git starts.
+ */
+async function configScan(cwd: string, fresh = false): Promise<ConfigScan> {
+  const check = assertLocalGitDir(cwd);
+  const key = check.gitDir ? realFolder(check.gitDir) : path.resolve(cwd);
+  const kept = scans.get(key);
+  if (!fresh && kept?.files?.every((f) => localFileStamp(f.file, cwd) === f.stamp)) return kept;
+  const pending = scanning.get(key);
+  if (pending && !fresh) return pending;
+  const next = scanRepository(cwd, check).finally(() => scanning.delete(key));
+  scanning.set(key, next);
+  const { gitDir, ...scan } = await next;
+  // Kept only when git found the repository the pre-check did; otherwise every call scans again.
+  if (scan.files && gitDir && sameWorktreePath(gitDir, key)) scans.set(key, scan);
+  else scans.delete(key);
+  return scan;
+}
+
+/** Refuse (details.reason "untrusted-git-config", details.entries) while the folder's command settings are not trusted for the workspace under way. */
+async function requireTrusted(cwd: string): Promise<void> {
+  const scan = await configScan(cwd);
+  if (!scan.entries.length) return;
+  const ctx = trustContext.getStore();
+  if (ctx) {
+    if (scan.trusted.has(ctx.ws.id)) return;
+    if (await ctx.host.autoRun?.isApproved(ctx.ws, 'git-config', 'repo', gitConfigTrustSpec(scan.entries))) {
+      scan.trusted.add(ctx.ws.id);
+      return;
+    }
+  }
+  throw new QuiverError('AUTH_REQUIRED', untrustedGitConfigMessage(scan.entries), { reason: 'untrusted-git-config', entries: scan.entries });
+}
+
+export interface GitConfigTrustStatus {
+  /** The repository's own settings that make git run a command; empty in most repositories. */
+  entries: GitConfigCommandEntry[];
+  /** True when there are none, or the user trusted exactly these for this workspace on this machine. */
+  trusted: boolean;
+}
+
+/** What the gate sees in the workspace folder, without tripping it. */
+export async function configTrustStatus(ws: WorkspaceApi, host: HostApi): Promise<GitConfigTrustStatus> {
+  const scan = await configScan(ws.path);
+  if (!scan.entries.length) return { entries: [], trusted: true };
+  const trusted = scan.trusted.has(ws.id) || Boolean(await host.autoRun?.isApproved(ws, 'git-config', 'repo', gitConfigTrustSpec(scan.entries)));
+  return { entries: scan.entries, trusted };
+}
+
+/** Trust the workspace repository's command settings as they are now, on this machine. */
+export async function trustConfig(ws: WorkspaceApi, host: HostApi): Promise<GitConfigCommandEntry[]> {
+  if (!host.autoRun) throw new QuiverError('NOT_SUPPORTED', 'This host keeps no approvals, so a repository cannot be trusted here');
+  const scan = await configScan(ws.path, true);
+  if (scan.entries.length) await host.autoRun.approve(ws, 'git-config', 'repo', gitConfigTrustSpec(scan.entries));
+  return scan.entries;
 }
 
 interface RepoDirs {
@@ -151,10 +443,29 @@ export async function repoDirs(cwd: string): Promise<RepoDirs> {
   const result = await git(cwd, ['rev-parse', '--absolute-git-dir', '--git-common-dir', '--show-toplevel'], { allowFailure: true });
   if (result.code !== 0) {
     const stderr = result.stderr.trim().replace(/^fatal: /, '');
-    if (/not a git repository/i.test(stderr)) throw new QuiverError('NOT_FOUND', `${cwd} is not a git repository. Run git init there, or open the repository's folder.`, { reason: 'not-a-repo' });
+    if (isNotARepositoryFailure(result.stderr)) throw new QuiverError('NOT_FOUND', `${cwd} is not a git repository. Run git init there, or open the repository's folder.`, { reason: 'not-a-repo' });
     throw new QuiverError('REQUEST_FAILED', stderr || 'git rev-parse failed', { exitCode: result.code });
   }
   const [gitDir, common, top] = result.stdout.split(/\r?\n/);
+  if (top) {
+    // The working tree as git has it without `core.worktree` is the folder holding the `.git` it found. One that
+    // `core.worktree` (or GIT_WORK_TREE) moved, to a parent folder say, would widen what commands, and agents, read and
+    // change; it is taken only when the repository's own `core.worktree` is what moved it, which the trust gate
+    // (`git` above) let through, so the user trusted it. Anything else moving it refuses.
+    const own = assertLocalGitDir(cwd).workTree;
+    if (!own || !sameWorktreePath(realFolder(path.resolve(top)), realFolder(path.resolve(own)))) {
+      const scan = await configScan(cwd);
+      if (!scan.entries.some((e) => !e.submodule && e.key.toLowerCase() === 'core.worktree')) {
+        throw new QuiverError('INVALID_INPUT', `The repository's working tree was moved to ${path.resolve(top)}, away from ${own ?? cwd}; Quiver runs git there only once the repository's core.worktree is trusted.`, { reason: 'worktree-moved' });
+      }
+    }
+    // A working tree that does not hold the folder (`core.worktree` pointing elsewhere) would have commands change
+    // files outside the workspace.
+    const inside = path.relative(realFolder(path.resolve(top)), realFolder(path.resolve(cwd)));
+    if (inside.startsWith('..') || path.isAbsolute(inside)) {
+      throw new QuiverError('INVALID_INPUT', `The repository's working tree is ${path.resolve(top)}, which does not hold ${cwd}; Quiver runs git only in a working tree that holds the workspace folder.`, { reason: 'worktree-outside' });
+    }
+  }
   // Resolved through the file system, so the two compare as folders: git prints the git dir as its real path
   // (`C:/x/.git`, junctions and `subst` drives resolved, the drive letter upper case) but the common dir of the main
   // worktree as `.git`, relative to `cwd`, which is the workspace folder as it was opened (`c:\x`, or a junction).
@@ -307,7 +618,7 @@ export async function requireNoOperation(root: string): Promise<void> {
  * error says so and carries the operation and the new status (details.reason "operation-in-progress").
  */
 export async function operation(root: string, args: string[], options: { input?: string; env?: Record<string, string> } = {}): Promise<GitOperationResult> {
-  const result = await git(root, args, { allowFailure: true, input: options.input, timeoutMs: OPERATION_TIMEOUT_MS, env: { ...NO_EDITOR_ENV, ...options.env } });
+  const result = await git(root, args, { allowFailure: true, input: options.input, timeoutMs: OPERATION_TIMEOUT_MS, env: options.env });
   const after = await status(root);
   const conflicts = conflictedPaths(after.files);
   if (result.code !== 0 && !conflicts.length) {
@@ -500,7 +811,8 @@ export async function ensureWatcher(ws: WorkspaceApi, host: HostApi): Promise<vo
   if (watchers.has(ws.id)) return;
   let dirs: RepoDirs;
   try {
-    dirs = await repoDirs(ws.path);
+    // Gated like any git command: an untrusted repository gets no watcher until it is trusted (git.config.trust starts it).
+    dirs = await withGitWorkspace(ws, host, () => repoDirs(ws.path));
   } catch {
     return;
   }

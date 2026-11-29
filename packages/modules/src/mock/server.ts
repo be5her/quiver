@@ -14,9 +14,12 @@ import {
   nowIso,
   parseQuery,
   randomPortCandidates,
+  redactUrl,
   renderResponse,
   replayableHeaders,
   requestVariables,
+  scrubText,
+  urlScrubValues,
   type HostApi,
   type MockCapturedRequest,
   type MockServer,
@@ -290,10 +293,15 @@ export class MockRuntime {
     this.byWorkspace.get(ws.id)?.delete(serverId);
   }
 
-  async requests(ws: WorkspaceApi, definition: MockServer, opts: { limit: number; since?: string; method?: string; path?: string }): Promise<MockCapturedRequest[]> {
+  async requests(
+    ws: WorkspaceApi,
+    definition: MockServer,
+    opts: { limit: number; since?: string; method?: string; path?: string; scrub?: (request: MockCapturedRequest) => MockCapturedRequest },
+  ): Promise<MockCapturedRequest[]> {
     const s = this.state(ws, definition);
     await this.ensureLog(s);
-    let list = s.log;
+    // Scrubbed (for an agent) before any filter: a path pattern that names a secret must not tell it is there.
+    let list = opts.scrub ? s.log.map(opts.scrub) : s.log;
     if (opts.since) list = list.filter((r) => r.at > opts.since!);
     if (opts.method) list = list.filter((r) => r.method === opts.method!.toUpperCase());
     if (opts.path) list = list.filter((r) => matchPath(opts.path!, r.path) !== null);
@@ -425,7 +433,8 @@ export class MockRuntime {
           captured.outcome = 'forwarded';
         } catch (err) {
           captured.outcome = 'error';
-          out = json(502, { error: 'Forward failed', target: forwardUrl(target, url), message: errorMessage(err) });
+          // Captured, and answered to whoever called: the forward URL's credentials never go into it.
+          out = json(502, { error: 'Forward failed', target: redactUrl(forwardUrl(target, url)), message: scrubText(errorMessage(err), urlScrubValues(target)) });
         }
       }
     } else {

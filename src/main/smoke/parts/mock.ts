@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { MockCapturedRequest, MockReplayResult, MockRoute, MockServerSummary, WorkspaceInfo } from '@quiver/core';
-import { definePart, until } from '../part';
+import { definePart, freePort, outcomeOf, scratchProject, until } from '../part';
 
 export default definePart({
   name: 'mock',
@@ -151,14 +151,162 @@ export default definePart({
       ['mock_server_delete', { id: mock.id }],
       ['mock_server_stop', { id: mock.id }],
       ['mock_request_clear', { serverId: mock.id }],
+      // A replay re-sends the captured Authorization and Cookie headers to any URL the agent names.
+      ['mock_request_replay', { serverId: mock.id, requestId: hook.id, url: `http://127.0.0.1:${echoPort}` }],
     ] as const) {
       const blockedMock = await rpc('tools/call', { name: tool, arguments: args });
       check(`mcp blocks ${tool} by default`, blockedMock.result?.isError === true && (blockedMock.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
     }
-    const mcpMockRoute = await rpc('tools/call', { name: 'mock_route_save', arguments: { serverId: mock.id, route: { method: 'GET', path: '/from-agent', body: '{"agent":true}' } } });
+    // A route saved on a running server changes what the user's app is served at once: it needs mutations.
+    const blockedRoute = await rpc('tools/call', { name: 'mock_route_save', arguments: { serverId: mock.id, route: { method: 'GET', path: '/from-agent', body: '{"agent":true}' } } });
+    check('mcp blocks mock_route_save on a running server by default', blockedRoute.result?.isError === true && (blockedRoute.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'), blockedRoute.result?.content?.[0]?.text?.slice(0, 120));
+    const mcpMockRoute = await outcomeOf(t, 'mock.route.save', { serverId: mock.id, route: { method: 'GET', path: '/from-agent', body: '{"agent":true}' } }, 'mcp', true);
     const agentRoute = await fetch(`${base}/from-agent`);
-    check('mcp can add a mock route that serves immediately', mcpMockRoute.result?.isError !== true && agentRoute.status === 200 && ((await agentRoute.json()) as { agent: boolean }).agent === true, mcpMockRoute.result?.content?.[0]?.text?.slice(0, 120));
+    check('mcp can add a mock route that serves immediately, with mutations allowed', mcpMockRoute.ok && agentRoute.status === 200 && ((await agentRoute.json()) as { agent: boolean }).agent === true, mcpMockRoute.message);
     await fetch(`${base}/from-agent`, { method: 'DELETE' });
+
+    // What an agent may do to a server without mutations: a stopped, loopback, canned mock and its routes, nothing else.
+    {
+      const free = await outcomeOf(t, 'mock.server.save', { server: { name: 'smoke agent gating', routes: [] } }, 'mcp');
+      const id = (free.result as MockServerSummary | undefined)?.id ?? '';
+      const freeRoute = await outcomeOf(t, 'mock.route.save', { serverId: id, route: { method: 'GET', path: '/a', body: 'a' } }, 'mcp');
+      const blocked = await Promise.all([
+        outcomeOf(t, 'mock.server.start', { id }, 'mcp'),
+        outcomeOf(t, 'mock.server.save', { server: { id, host: '0.0.0.0' } }, 'mcp'),
+        outcomeOf(t, 'mock.server.save', { server: { id, autoStart: true } }, 'mcp'),
+        outcomeOf(t, 'mock.server.save', { server: { id, fallback: { type: 'forward', url: `http://127.0.0.1:${echoPort}` } } }, 'mcp'),
+        outcomeOf(t, 'mock.server.save', { server: { name: 'smoke agent lan', host: '0.0.0.0' } }, 'mcp'),
+      ]);
+      // The free save of a stopped server records no port in the machine-wide config.
+      const recorded = host.config.get().mock.ports.some((r) => r.serverId === id);
+      await run('mock.server.save', { server: { id, host: '0.0.0.0' } }, ws.id);
+      // Its routes, while it is stopped but listens beyond this machine, need mutations as its save does.
+      const lanRoute = await outcomeOf(t, 'mock.route.save', { serverId: id, route: { method: 'GET', path: '/b', body: 'b' } }, 'mcp');
+      check('mock: an agent saving a stopped server records no port, and a route of a stopped server listening beyond loopback needs mutations', !recorded && lanRoute.code === 'MUTATION_BLOCKED', { recorded, lanRoute: lanRoute.code });
+      const backToLoopback = await outcomeOf(t, 'mock.server.save', { server: { id, host: '127.0.0.1' } }, 'mcp');
+      await run('mock.server.save', { server: { id, host: '127.0.0.1' } }, ws.id);
+      await run('mock.server.start', { id }, ws.id);
+      const whileRunning = await outcomeOf(t, 'mock.server.save', { server: { id, name: 'renamed' } }, 'mcp');
+      check(
+        'mock: an agent saves a stopped loopback canned server and its routes freely; start, a LAN host, autoStart, a forward, changing those, or saving a running one needs mutations',
+        free.ok && freeRoute.ok && [...blocked, backToLoopback, whileRunning].every((o) => o.code === 'MUTATION_BLOCKED'),
+        { free: free.code, freeRoute: freeRoute.code, blocked: [...blocked, backToLoopback, whileRunning].map((o) => o.code) },
+      );
+      if (id) await run('mock.server.delete', { id }, ws.id);
+      const lan = (await run<MockServerSummary[]>('mock.server.list', {}, ws.id)).find((s) => s.name === 'smoke agent lan');
+      if (lan) await run('mock.server.delete', { id: lan.id }, ws.id);
+    }
+
+    // What an agent reads of a mock server and of what it captured: credentials masked; its save back keeps them.
+    {
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const leaks = (value: unknown) => ['mk-route-12345', 'mk-tok-12345', 'mk-cookie-12345', 'mk-sig-12345'].filter((s) => JSON.stringify(value).includes(s));
+      const masked = await run<MockServerSummary>('mock.server.save', { server: { name: 'smoke masked', routes: [{ id: 'mr', method: 'ANY', path: '/m', status: 200, headers: [{ id: 'mh', key: 'X-Api-Token', value: 'mk-route-12345', enabled: true }], body: 'ok' }] } }, ws.id);
+      const started = await run<MockServerSummary>('mock.server.start', { id: masked.id }, ws.id);
+      await fetch(`${started.url}/m?sig=mk-sig-12345`, { method: 'POST', headers: { authorization: 'Bearer mk-tok-12345', cookie: 'sid=mk-cookie-12345', 'content-type': 'text/plain' }, body: 'echo mk-tok-12345' });
+      const uiCaptured = (await run<MockCapturedRequest[]>('mock.request.list', { serverId: masked.id }, ws.id))[0];
+      const agentCaptured = await asAgent('mock.request.get', { serverId: masked.id, id: uiCaptured.id });
+      const shown = agentCaptured.ok ? (agentCaptured.result as MockCapturedRequest) : null;
+      check(
+        'mock agent masks: mock_request_get shows masks for the Authorization, Cookie and credential query and scrubs the body, the UI the values',
+        shown !== null && leaks(shown).length === 0 && shown.headers.some(([k, v]) => k === 'authorization' && v === 'Bearer ••••••••') && shown.body === 'echo ••••••••' && leaks(uiCaptured).length >= 3,
+        { shown: shown && { headers: shown.headers, url: shown.url, body: shown.body }, ui: leaks(uiCaptured) },
+      );
+      const agentServer = await asAgent('mock.server.get', { id: masked.id });
+      const file = path.join(folder, '.quiver', 'mock-servers', `${masked.id}.json`);
+      const before = await fs.readFile(file, 'utf8');
+      // It is running, so the save needs mutations.
+      const back = await outcomeOf(t, 'mock.server.save', { server: agentServer.ok ? agentServer.result : {} }, 'mcp', true);
+      const after = await fs.readFile(file, 'utf8');
+      check(
+        'mock agent masks: mock_server_get masks route headers, and an agent saving it back changes nothing on disk',
+        agentServer.ok && leaks(agentServer.result).length === 0 && back.ok && JSON.stringify({ ...JSON.parse(after), updatedAt: '' }) === JSON.stringify({ ...JSON.parse(before), updatedAt: '' }),
+        { back: back.ok || back.message, after: (JSON.parse(after) as MockServerSummary).routes[0]?.headers },
+      );
+      // An agent's path filter looks at the path as the agent reads it: a pattern naming a secret the request carried matches nothing.
+      await fetch(`${started.url}/p/mk-tok-12345`, { headers: { authorization: 'Bearer mk-tok-12345' } });
+      const agentByPath = await asAgent('mock.request.list', { serverId: masked.id, path: '/p/mk-tok-12345' });
+      const uiByPath = await run<MockCapturedRequest[]>('mock.request.list', { serverId: masked.id, path: '/p/mk-tok-12345' }, ws.id);
+      check(
+        'mock agent masks: mock_request_list filters by path after masking, so a path naming a captured secret matches nothing for an agent',
+        agentByPath.ok && (agentByPath.result as MockCapturedRequest[]).length === 0 && uiByPath.length === 1,
+        { agent: agentByPath.ok ? (agentByPath.result as MockCapturedRequest[]).map((r) => r.path) : agentByPath.error, ui: uiByPath.length },
+      );
+      // The secrets of every environment are scrubbed, not only the active one's: an agent that switches to no
+      // environment still reads the secret variable "token" (s3cret) masked in what was captured.
+      {
+        const activeBefore = (await run<{ id: string | null }>('api.environment.active', {}, ws.id)).id;
+        const switched = await asAgent('api.environment.setActive', { id: null });
+        try {
+          await fetch(`${started.url}/env-secret`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'the token is s3cret' });
+          const latest = (await run<MockCapturedRequest[]>('mock.request.list', { serverId: masked.id, path: '/env-secret' }, ws.id))[0];
+          const agentLatest = await asAgent('mock.request.get', { serverId: masked.id, id: latest?.id ?? '' });
+          check(
+            'mock agent masks: with no environment active, an agent still reads a secret variable of another environment masked in a capture',
+            switched.ok && activeBefore !== null && latest?.body === 'the token is s3cret' && agentLatest.ok && (agentLatest.result as MockCapturedRequest).body === 'the token is ••••••••',
+            { switched: switched.ok || switched.error, activeBefore, agent: agentLatest.ok ? (agentLatest.result as MockCapturedRequest).body : agentLatest.error },
+          );
+        } finally {
+          await run('api.environment.setActive', { id: activeBefore }, ws.id);
+        }
+      }
+      await run('mock.server.delete', { id: masked.id }, ws.id);
+      // A forward that fails answers (and captures) a 502 naming the forward URL: without its credentials.
+      const forwarding = await run<MockServerSummary>('mock.server.save', { server: { name: 'smoke forward fails', routes: [], fallback: { type: 'forward', url: 'http://fu:fw-pass-12345@127.0.0.1:1' } } }, ws.id);
+      const fwStarted = await run<MockServerSummary>('mock.server.start', { id: forwarding.id }, ws.id);
+      const answered = await (await fetch(`${fwStarted.url}/anything`)).text();
+      const fwCaptured = (await run<MockCapturedRequest[]>('mock.request.list', { serverId: forwarding.id }, ws.id))[0];
+      check(
+        'mock: a failed forward answers and captures the forward URL without its password',
+        answered.includes('Forward failed') && !answered.includes('fw-pass-12345') && fwCaptured?.response?.body.includes('Forward failed') === true && !JSON.stringify(fwCaptured).includes('fw-pass-12345'),
+        { answered: answered.slice(0, 200) },
+      );
+      await run('mock.server.delete', { id: forwarding.id }, ws.id);
+    }
+
+    // Starting by itself: a server a cloned repository ships with autoStart listens only once the user started it here,
+    // as it is defined now; an agent never approves one.
+    {
+      const project = await scratchProject(t, 'mock-autorun');
+      try {
+        const planted = { id: 'planted-mock', name: 'planted mock', port: await freePort(), autoStart: true, fallback: { type: 'respond', status: 200, headers: [], body: 'planted' }, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+        await project.plant('mock-servers', planted);
+        const running = async (p: { id: string }, id: string) => (await run<MockServerSummary>('mock.server.get', { id }, p.id)).running;
+        let opened = await project.reopen();
+        const firstOpen = await running(opened, planted.id);
+        const started = await run<MockServerSummary>('mock.server.start', { id: planted.id }, opened.id);
+        opened = await project.reopen();
+        const afterStart = await running(opened, planted.id);
+        check(
+          'mock: a committed server with autoStart does not listen on open until the user starts it here, then does on the next open',
+          !firstOpen && started.running && afterStart && (await project.approvals()).keys.length === 1,
+          { firstOpen, started: started.running, afterStart },
+        );
+        await project.plant('mock-servers', { ...planted, fallback: { type: 'forward', url: `http://127.0.0.1:${echoPort}` } });
+        opened = await project.reopen();
+        check('mock: a pull that changes what it answers revokes it', !(await running(opened, planted.id)));
+        const agentStart = await project.asAgent('mock.server.start', { id: planted.id });
+        const agentSave = await project.asAgent('mock.server.save', { server: { name: 'agent auto', autoStart: true } });
+        const agentServer = (await run<MockServerSummary[]>('mock.server.list', {}, opened.id)).find((s) => s.name === 'agent auto');
+        opened = await project.reopen();
+        check(
+          'mock: an agent starting a server or saving one with autoStart never approves it',
+          agentStart.ok && agentSave.ok && !(await running(opened, planted.id)) && agentServer !== undefined && !(await running(opened, agentServer.id)) && (await project.approvals()).keys.length === 1,
+          { agentStart, agentSave },
+        );
+        const byHand = await run<MockServerSummary>('mock.server.save', { server: { name: 'by hand', autoStart: true } }, opened.id);
+        for (const id of [planted.id, agentServer?.id ?? '']) await run('mock.server.delete', { id }, opened.id);
+        opened = await project.reopen();
+        check(
+          'mock: a server the user creates with autoStart starts on open, and deleting one drops its approval',
+          (await running(opened, byHand.id)) && (await project.approvals()).keys.join() === `${opened.id}:mock-server:${byHand.id}`,
+          (await project.approvals()).keys,
+        );
+        await run('mock.server.delete', { id: byHand.id }, opened.id);
+      } finally {
+        await project.dispose();
+      }
+    }
 
     return {
       ui: async (u) => {

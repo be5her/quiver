@@ -1,4 +1,4 @@
-import type { ApiAuth, ApiRequest, ApiResponse, HistoryEntry, KeyValue } from './models/api';
+import type { ApiAuth, ApiRequest, ApiResponse, FormField, HistoryEntry, KeyValue, RequestBody } from './models/api';
 import { findVariableSpans } from './variables';
 
 /** What a masked credential reads as. The same marker environments use for secrets shown to agents. */
@@ -43,11 +43,14 @@ function redactAuthorization(value: string): string {
   return scheme ? scheme[1] + redactLiteral(scheme[2]) : redactLiteral(value);
 }
 
-function redactHeaderValue(name: string, value: string): string {
+/** A header's value with its credential masked when its name says it carries one; `Authorization` keeps its scheme. */
+export function redactHeaderValue(name: string, value: string): string {
   return /^(proxy-)?authorization$/i.test(name.trim()) ? redactAuthorization(value) : redactLiteral(value);
 }
 
-function redactAuth(auth: ApiAuth): ApiAuth {
+/** An auth with its literal credential masked: a bearer token, a basic password, an API key's value, an OAuth 2.0 client secret. */
+export function redactAuth<T extends ApiAuth>(auth: T): T;
+export function redactAuth(auth: ApiAuth): ApiAuth {
   switch (auth?.type) {
     case 'bearer':
       return { ...auth, token: redactLiteral(auth.token ?? '') };
@@ -56,13 +59,18 @@ function redactAuth(auth: ApiAuth): ApiAuth {
     case 'apikey':
       return { ...auth, value: redactLiteral(auth.value ?? '') };
     case 'oauth2':
-      return { ...auth, clientSecret: redactLiteral(auth.clientSecret ?? '') };
+      return {
+        ...auth,
+        clientSecret: redactLiteral(auth.clientSecret ?? ''),
+        tokenUrl: typeof auth.tokenUrl === 'string' ? redactUrl(auth.tokenUrl) : auth.tokenUrl,
+        ...(typeof auth.authUrl === 'string' ? { authUrl: redactUrl(auth.authUrl) } : {}),
+      };
     default:
       return auth;
   }
 }
 
-function redactRows(rows: KeyValue[], redact: (name: string, value: string) => string | null): KeyValue[] {
+function redactRows<R extends KeyValue>(rows: R[], redact: (name: string, value: string) => string | null): R[] {
   if (!Array.isArray(rows)) return rows;
   return rows.map((row) => {
     const value = redact(row.key ?? '', row.value ?? '');
@@ -93,15 +101,37 @@ function jsonForms(value: string): string[] {
  * and as a JSON encoder writes them inside a string (a secret holding `"`, `\` or `/` appears escaped in
  * a JSON body). Values of fewer than four characters are left alone (`MIN_SCRUB_LENGTH`).
  */
-export function scrubSecrets(text: string, values: string[] = []): string {
+export function scrubSecrets(text: string, values: SecretValues = []): string {
   if (!text) return text;
-  const secrets = [...new Set(values)].filter((v) => v.length >= MIN_SCRUB_LENGTH && v !== REDACTED).sort((a, b) => b.length - a.length);
-  let out = text;
-  for (const value of secrets) {
-    const forms = new Set([value, encodeURIComponent(value), new URLSearchParams([['', value]]).toString().slice(1), ...jsonForms(value)]);
-    for (const form of forms) out = out.replace(new RegExp(escapeRegExp(form), 'g'), REDACTED);
+  const { pattern } = matcherOf(values);
+  return pattern ? text.replace(pattern, REDACTED) : text;
+}
+
+/** The secret values to scrub, prepared once (`secretMatcher`) for many texts. */
+export interface SecretMatcher {
+  readonly pattern: RegExp | null;
+}
+
+/** The secret values a scrub takes: as a list, or prepared once with `secretMatcher`. */
+export type SecretValues = readonly string[] | SecretMatcher;
+
+/**
+ * One pattern for every form of the given secret values (as they are, URL-encoded, form-encoded, inside a JSON
+ * string), longest first so a secret that holds another is masked whole. Built once to scrub many texts.
+ */
+export function secretMatcher(values: readonly string[] = []): SecretMatcher {
+  const forms = new Set<string>();
+  for (const value of new Set(values)) {
+    if (typeof value !== 'string' || value.length < MIN_SCRUB_LENGTH || value === REDACTED) continue;
+    for (const form of [value, encodeURIComponent(value), new URLSearchParams([['', value]]).toString().slice(1), ...jsonForms(value)]) forms.add(form);
   }
-  return out;
+  const sorted = [...forms].filter(Boolean).sort((a, b) => b.length - a.length);
+  return { pattern: sorted.length ? new RegExp(sorted.map(escapeRegExp).join('|'), 'g') : null };
+}
+
+function matcherOf(values: SecretValues | undefined): SecretMatcher {
+  if (values && !Array.isArray(values)) return values as SecretMatcher;
+  return secretMatcher((values as readonly string[] | undefined) ?? []);
 }
 
 export interface RedactUrlOptions {
@@ -109,17 +139,29 @@ export interface RedactUrlOptions {
   names?: string[];
   /** Secret values to mask wherever they appear, as they are or encoded. */
   values?: string[];
+  /** The same values prepared once (`secretMatcher`): used instead of `values` when given. */
+  matcher?: SecretMatcher;
 }
 
 /**
- * Masks the credentials in a URL: the password before `@`, the values of query parameters named like a
- * credential (or listed in `names`), and any of the given secret values. Works on a URL that still has
- * `{{variables}}` in it as well as on a resolved one; the rest of the URL is left untouched.
+ * A URL's userinfo: everything up to the last `@` before the path (a user name may hold an `@`, a password too). A
+ * backslash ends it, as it ends the authority for the URL parser.
+ */
+const USERINFO = /^(\s*[A-Za-z][A-Za-z0-9+.-]*:\/\/)([^/?#\\]*)@/;
+
+/**
+ * Masks the credentials in a URL: the userinfo's password (after its first `:`, so `https://alice@corp.com:pw@host`
+ * keeps `alice@corp.com`), a userinfo without `:` whole (a token: `https://ghp_x@github.com`), the values of query
+ * parameters named like a credential (or listed in `names`), and any of the given secret values. Works on a URL that
+ * still has `{{variables}}` in it as well as on a resolved one; the rest of the URL is left untouched.
  */
 export function redactUrl(url: string, options: RedactUrlOptions = {}): string {
   if (!url) return url;
   const names = new Set((options.names ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean));
-  let out = url.replace(/^(\s*[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/?#@:]*:)([^/?#@]*)@/, (_whole, before: string, password: string) => `${before}${redactLiteral(password)}@`);
+  let out = url.replace(USERINFO, (_whole, scheme: string, info: string) => {
+    const colon = info.indexOf(':');
+    return colon < 0 ? `${scheme}${redactLiteral(info)}@` : `${scheme}${info.slice(0, colon + 1)}${redactLiteral(info.slice(colon + 1))}@`;
+  });
 
   const queryAt = out.indexOf('?');
   if (queryAt >= 0) {
@@ -137,19 +179,69 @@ export function redactUrl(url: string, options: RedactUrlOptions = {}): string {
     out = out.slice(0, queryAt + 1) + masked + (hashAt < 0 ? '' : out.slice(hashAt));
   }
 
-  return scrubSecrets(out, options.values);
+  return scrubSecrets(out, options.matcher ?? options.values);
 }
 
-/** The credential query parameters written into a URL itself: `?api_key=abc` holds the secret `abc`. */
-function urlSecretValues(url: string): string[] {
-  const queryAt = url.indexOf('?');
-  if (queryAt < 0) return [];
+/**
+ * The credentials written into a URL itself: the values of its credential query parameters (`?api_key=abc` holds the
+ * secret `abc`) and a password in its userinfo (`https://user:pass@host`).
+ */
+export function urlSecretValues(url: string): string[] {
   const out: string[] = [];
+  // Up to the last `@` before the path: a user name may hold one (`alice@corp.com:pass@host`). A userinfo without `:`
+  // is masked where a URL is shown (`redactUrl`), but is no password here: what decides the trusted origins stays as it was.
+  const userinfo = USERINFO.exec(url.trim());
+  if (userinfo && userinfo[2].includes(':')) out.push(decoded(userinfo[2].slice(userinfo[2].indexOf(':') + 1)));
+  const queryAt = url.indexOf('?');
+  if (queryAt < 0) return out;
   for (const pair of url.slice(queryAt + 1).split('#')[0].split('&')) {
     const eq = pair.indexOf('=');
     if (eq > 0 && isSecretName(decoded(pair.slice(0, eq)))) out.push(decoded(pair.slice(eq + 1)));
   }
   return out;
+}
+
+/** How long a userinfo without `:` must be to count as a token rather than a user name (`https://ghp_x…@github.com`, not `https://git@host`). */
+const USERINFO_TOKEN_LENGTH = 8;
+
+/**
+ * The credentials of a URL to scrub by value from what agents read: `urlSecretValues`, and a userinfo without `:` of
+ * at least eight characters (a token used as the whole userinfo: `https://ghp_xxx@github.com`, `wss://tok@host`).
+ * Shorter ones are user names. Only for scrubbing: what decides the trusted origins is `urlSecretValues`.
+ */
+export function urlScrubValues(url: string): string[] {
+  const out = urlSecretValues(url);
+  const userinfo = USERINFO.exec(url.trim());
+  // The password as written too (`p%40ss`), which a URL carrying this one in its query encodes again (`p%2540ss`).
+  if (userinfo?.[2].includes(':')) out.push(userinfo[2].slice(userinfo[2].indexOf(':') + 1));
+  if (userinfo && !userinfo[2].includes(':')) {
+    const token = decoded(userinfo[2]);
+    if (token.length >= USERINFO_TOKEN_LENGTH && !findVariableSpans(token).length) out.push(token);
+  }
+  return [...new Set(out)];
+}
+
+/** The URL credentials (`urlScrubValues`) of every URL inside a text: a header `X-Upstream: postgres://u:pw@db/app`. */
+export function textUrlScrubValues(text: string): string[] {
+  if (!text) return [];
+  return [...text.matchAll(URL_IN_TEXT)].flatMap((m) => urlScrubValues(m[0]));
+}
+
+function base64Utf8(text: string): string {
+  let binary = '';
+  for (const b of new TextEncoder().encode(text)) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+
+/**
+ * The forms a Basic credential goes on the wire in, to scrub besides the raw password: base64 `user:password`,
+ * standard and URL-safe (with and without padding). A server that echoes the `Authorization` header quotes them.
+ */
+export function basicAuthForms(username: string | undefined, password: string | undefined): string[] {
+  if (!password) return [];
+  const standard = base64Utf8(`${username ?? ''}:${password}`);
+  const urlSafe = standard.replace(/\+/g, '-').replace(/\//g, '_');
+  return [...new Set([standard, urlSafe, urlSafe.replace(/=+$/, '')])];
 }
 
 /**
@@ -164,30 +256,73 @@ export function redactRequest(request: ApiRequest): ApiRequest {
   return {
     ...request,
     url: typeof request.url === 'string' ? redactUrl(request.url, { names: keyInQuery ? [keyInQuery] : [] }) : request.url,
-    headers: redactRows(request.headers, (name, value) => (isSecretName(name) ? redactHeaderValue(name, value) : null)),
-    params: redactRows(request.params, (name, value) => (isSecretName(name) || name.trim().toLowerCase() === keyInQuery ? redactLiteral(value) : null)),
+    // Any other row with the credentials of a URL in it masked: `DATABASE_URL=postgres://user:pass@host`.
+    headers: redactRows(request.headers, (name, value) => (isSecretName(name) ? redactHeaderValue(name, value) : scrubText(value))),
+    params: redactRows(request.params, (name, value) => (isSecretName(name) || name.trim().toLowerCase() === keyInQuery ? redactLiteral(value) : scrubText(value))),
     auth,
   };
 }
 
+/** A body field as it is shown: a text field named like a credential masked, a file field (a path) as it is, any other with its URL credentials masked. */
+export function redactFieldValue(field: KeyValue & { kind?: string }): string {
+  const value = field.value ?? '';
+  if (field.kind === 'file') return value;
+  return isSecretName(field.key ?? '') ? redactLiteral(value) : scrubText(value);
+}
+
+/** A urlencoded or multipart body with its credential fields (`password`, `client_secret`) masked; other bodies as they are. */
+export function redactBody<B extends RequestBody>(body: B): B {
+  if ((body?.type !== 'urlencoded' && body?.type !== 'form') || !Array.isArray(body.fields)) return body;
+  const fields = (body.fields as FormField[]).map((f) => {
+    const value = redactFieldValue(f);
+    return value === f.value ? f : { ...f, value };
+  });
+  return { ...body, fields } as B;
+}
+
+/** A saved request as an agent reads it and the history keeps it: `redactRequest` and its credential body fields. */
+export function redactStoredRequest<T extends ApiRequest>(request: T): T {
+  if (!request || typeof request !== 'object') return request;
+  return { ...redactRequest(request), body: redactBody(request.body) } as T;
+}
+
 /**
  * The secret values a request resolved to: its auth's token, password and API key, and the values of its
- * credential headers and parameters, in the URL too. Pass the request after variable resolution.
+ * credential headers and parameters, in the URL too. Pass the request after variable resolution. With `sentOnly`,
+ * only what goes on the wire: disabled headers and parameters are left out (masking keeps them in).
  */
-export function requestSecretValues(resolved: ApiRequest): string[] {
+/**
+ * The Basic credential an OAuth 2.0 client sends to its token URL (`clientAuth: 'basic'`): id and secret form-encoded
+ * before they are joined, as the token request does, and as written. A token endpoint that echoes the header shows it.
+ */
+export function oauthClientBasicForms(clientId: string | undefined, clientSecret: string | undefined): string[] {
+  if (!clientSecret) return [];
+  const encode = (v: string) => encodeURIComponent(v).replace(/%20/g, '+');
+  const id = (clientId ?? '').trim();
+  return [...new Set([...basicAuthForms(encode(id), encode(clientSecret)), ...basicAuthForms(id, clientSecret)])];
+}
+
+export function requestSecretValues(resolved: ApiRequest, options: { sentOnly?: boolean } = {}): string[] {
+  const sent = (row: { enabled: boolean; key: string }) => !options.sentOnly || (row.enabled && row.key.trim() !== '');
   const out: string[] = [];
   const auth = resolved.auth;
   if (auth.type === 'bearer') out.push(auth.token);
-  if (auth.type === 'basic') out.push(auth.password);
+  if (auth.type === 'basic') out.push(auth.password, ...basicAuthForms(auth.username, auth.password));
   if (auth.type === 'apikey') out.push(auth.value);
-  if (auth.type === 'oauth2' && auth.clientSecret) out.push(auth.clientSecret);
+  if (auth.type === 'oauth2' && auth.clientSecret) out.push(auth.clientSecret, ...oauthClientBasicForms(auth.clientId, auth.clientSecret));
   for (const header of resolved.headers) {
-    if (!isSecretName(header.key)) continue;
+    if (!isSecretName(header.key) || !sent(header)) continue;
     // Without the scheme: `Bearer abc` holds the secret `abc`.
     out.push(/^(proxy-)?authorization$/i.test(header.key.trim()) ? header.value.replace(/^\s*[A-Za-z][\w-]*[ \t]+/, '') : header.value);
   }
-  for (const param of resolved.params) if (isSecretName(param.key)) out.push(param.value);
-  out.push(...urlSecretValues(resolved.url));
+  for (const param of resolved.params) if (isSecretName(param.key) && sent(param)) out.push(param.value);
+  // The URL credentials inside any row (`X-Upstream: postgres://u:pw@db/app`, a parameter `next=https://u:pw@host`, a
+  // form field): a parameter's goes percent-encoded into the URL, where only the by-value scrub finds it.
+  const body = resolved.body;
+  const fields = body && (body.type === 'urlencoded' || body.type === 'form') ? (body.fields as FormField[]).filter((f) => f.kind !== 'file') : [];
+  for (const row of [...resolved.headers, ...resolved.params, ...fields]) if (sent(row)) out.push(...(options.sentOnly ? textUrlSecretValues : textUrlScrubValues)(row.value ?? ''));
+  // What decides the trusted origins (`sentOnly`) keeps to `urlSecretValues`; a scrub takes a token userinfo too.
+  out.push(...(options.sentOnly ? urlSecretValues : urlScrubValues)(resolved.url));
   return out.map((v) => v.trim()).filter(Boolean);
 }
 
@@ -199,8 +334,9 @@ export function redactSent(sent: ApiResponse['sent'], known: RedactUrlOptions = 
   return {
     ...sent,
     url: redactUrl(sent.url, known),
-    headers: sent.headers.map(([name, value]): [string, string] => [name, isSecretName(name) ? redactHeaderValue(name, value) : scrubSecrets(value, known.values)]),
-    bodyPreview: sent.bodyPreview === null ? null : scrubSecrets(sent.bodyPreview, known.values),
+    // `scrubText`: a URL in another header or the body has its credentials masked too.
+    headers: sent.headers.map(([name, value]): [string, string] => [name, isSecretName(name) ? redactHeaderValue(name, value) : scrubText(value, known.matcher ?? known.values)]),
+    bodyPreview: sent.bodyPreview === null ? null : scrubText(sent.bodyPreview, known.matcher ?? known.values),
   };
 }
 
@@ -226,13 +362,62 @@ export function scrubResponse<T extends Pick<ApiResponse, 'headers' | 'body' | '
  * Redacting an entry twice changes nothing, so entries written before masking existed can be cleaned too.
  */
 export function redactHistoryEntry(entry: HistoryEntry, known: RedactUrlOptions = {}): HistoryEntry {
-  const request = redactRequest(entry.request);
+  const request = redactStoredRequest(entry.request);
   const auth = entry.request?.auth;
   const names = [...(known.names ?? []), ...(auth?.type === 'apikey' && auth.in === 'query' ? [auth.key ?? ''] : [])];
   return {
     ...entry,
     url: typeof entry.url === 'string' ? redactUrl(entry.url, { names, values: known.values }) : entry.url,
-    error: typeof entry.error === 'string' ? scrubSecrets(entry.error, known.values) : entry.error,
+    error: typeof entry.error === 'string' ? scrubText(entry.error, known.values) : entry.error,
     request,
   };
+}
+
+function textUrlSecretValues(text: string): string[] {
+  if (!text) return [];
+  return [...text.matchAll(URL_IN_TEXT)].flatMap((m) => urlSecretValues(m[0]));
+}
+
+/** A URL inside free text: an error message, a log line. Ends at whitespace, a quote or a bracket. */
+const URL_IN_TEXT = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>()[\]{}`]+/g;
+
+/**
+ * A free text (an error message, a log line) with the credentials of every URL in it masked (`redactUrl`: a password
+ * before `@`, credential query parameters) and the given secret values scrubbed wherever they appear.
+ */
+export function scrubText(text: string, values: SecretValues = []): string {
+  if (!text) return text;
+  return scrubSecrets(text.replace(URL_IN_TEXT, (url) => redactUrl(url)), values);
+}
+
+/**
+ * Every string in a value scrubbed (`scrubText`: URL credentials and the given secret values), recursively through
+ * arrays and plain objects. A copy; the value given is left as it is. An object with `toJSON` (a URL, a Date) comes
+ * out as its JSON form; other objects are kept as they are. An object met again inside itself (a cycle), or what lies
+ * deeper than 20 levels, is replaced by the mask; one referenced from two places is scrubbed in both.
+ */
+export function scrubDeep<T>(value: T, values: SecretValues = []): T {
+  const matcher = matcherOf(values);
+  // The objects on the way down to the current one only: a shared object (a JSON Schema node) is no cycle.
+  const path = new Set<object>();
+  const walk = (v: unknown, depth: number): unknown => {
+    if (typeof v === 'string') return scrubText(v, matcher);
+    if (!v || typeof v !== 'object') return v;
+    if (depth > 20 || path.has(v)) return REDACTED;
+    const toJSON = (v as { toJSON?: unknown }).toJSON;
+    if (typeof toJSON === 'function') {
+      const json: unknown = toJSON.call(v);
+      return json === v ? v : walk(json, depth + 1);
+    }
+    const proto = Object.getPrototypeOf(v);
+    if (!Array.isArray(v) && proto !== Object.prototype && proto !== null) return v;
+    path.add(v);
+    try {
+      if (Array.isArray(v)) return v.map((item) => walk(item, depth + 1));
+      return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([key, inner]) => [key, walk(inner, depth + 1)]));
+    } finally {
+      path.delete(v);
+    }
+  };
+  return walk(value, 0) as T;
 }

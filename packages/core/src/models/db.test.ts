@@ -9,6 +9,12 @@ import {
   reorderDbConnections,
   resolveConnectionTemplate,
   sortDbConnections,
+  DbConnectionDraftSchema,
+  dbAcceptsAnyCertificate,
+  dbExtraCaPath,
+  dbTlsApplies,
+  withDbTlsCleared,
+  type DbConnection,
   type DbKind,
 } from './db';
 
@@ -73,5 +79,38 @@ describe('connection order', () => {
     expect(isDbConnectionSort('kind')).toBe(true);
     expect(isDbConnectionSort('size')).toBe(false);
     expect(isDbConnectionSort(null)).toBe(false);
+  });
+});
+
+describe('TLS options', () => {
+  const pg = (patch: Partial<DbConnection> = {}) => newDbConnection('postgres', { ssl: true, ...patch });
+  it('apply to MySQL, PostgreSQL and Redis dialled directly or through a command tunnel only', () => {
+    expect(dbTlsApplies(pg())).toBe(true);
+    expect(dbTlsApplies(pg({ access: { type: 'command', command: 'ssh -L {port}:db:5432 b' } }))).toBe(true);
+    expect(dbTlsApplies(pg({ access: { type: 'teleport', proxy: '', database: 'd', dbUser: 'u' } }))).toBe(false);
+    expect(dbTlsApplies(newDbConnection('sqlite'))).toBe(false);
+    expect(dbTlsApplies(newDbConnection('redis', { access: { type: 'grafana', grafanaUrl: '', datasourceUid: '', datasourceName: '' } }))).toBe(false);
+  });
+  it('accept any certificate only with TLS on where it applies, and the CA file only while the certificate is verified', () => {
+    expect(dbAcceptsAnyCertificate(pg({ sslInsecure: true }))).toBe(true);
+    expect(dbAcceptsAnyCertificate(pg({ ssl: false, sslInsecure: true }))).toBe(false);
+    expect(dbAcceptsAnyCertificate(newDbConnection('sqlite', { ssl: true, sslInsecure: true }))).toBe(false);
+    expect(dbExtraCaPath(pg({ sslCa: ' certs/ca.pem ' }))).toBe('certs/ca.pem');
+    expect(dbExtraCaPath(pg({ sslCa: 'certs/ca.pem', sslInsecure: true }))).toBe('');
+    expect(dbExtraCaPath(pg({ sslCa: 'certs/ca.pem', ssl: false }))).toBe('');
+  });
+  it('are cleared where TLS does not apply; Teleport keeps ssl, which its password binding holds', () => {
+    const set = { ssl: true, sslInsecure: true, sslCa: 'ca.pem' };
+    expect(withDbTlsCleared(newDbConnection('sqlite', set))).toMatchObject({ ssl: false, sslInsecure: false, sslCa: '' });
+    expect(withDbTlsCleared(newDbConnection('redis', { ...set, access: { type: 'grafana', grafanaUrl: '', datasourceUid: '', datasourceName: '' } }))).toMatchObject({ ssl: false, sslInsecure: false, sslCa: '' });
+    expect(withDbTlsCleared(pg({ ...set, access: { type: 'teleport', proxy: '', database: 'd', dbUser: 'u' } }))).toMatchObject({ ssl: true, sslInsecure: false, sslCa: '' });
+    expect(withDbTlsCleared(pg(set))).toMatchObject(set);
+  });
+  it('have no default in a draft, so a draft that leaves them out is told apart from one that turns them off', () => {
+    const draft = DbConnectionDraftSchema.parse({ name: 'x', kind: 'postgres' });
+    expect('sslInsecure' in draft).toBe(false);
+    expect('sslCa' in draft).toBe(false);
+    expect(DbConnectionDraftSchema.parse({ name: 'x', kind: 'postgres', sslInsecure: false, sslCa: '' })).toMatchObject({ sslInsecure: false, sslCa: '' });
+    expect(DbConnectionSchema.parse({ ...newDbConnection('postgres'), sslInsecure: undefined, sslCa: undefined })).toMatchObject({ sslInsecure: false, sslCa: '' });
   });
 });

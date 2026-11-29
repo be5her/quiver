@@ -1,7 +1,10 @@
 import { promises as fs } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
+import { rootCertificates } from 'node:tls';
 import type { RealtimeConnectionSummary, RealtimeMessage } from '@quiver/core';
-import { definePart } from '../part';
+import { definePart, scratchProject, until } from '../part';
 
 export default definePart({
   name: 'realtime',
@@ -126,6 +129,65 @@ export default definePart({
     await new Promise((r) => setTimeout(r, 1200));
     check('realtime: message log persisted under .quiver/local', (await fs.readdir(path.join(folder, '.quiver', 'local'))).includes(`realtime-messages-${wsConn.id}.json`));
 
+    // Connecting by itself: a connection a cloned repository ships with autoConnect opens only once the user connected
+    // it here, as it is defined now; an agent never approves one.
+    {
+      const project = await scratchProject(t, 'realtime-autorun');
+      try {
+        const planted = { id: 'planted-ws', name: 'planted ws', kind: 'websocket', url: `ws://127.0.0.1:${wsPort}/chat`, reconnect: false, autoConnect: true, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+        await project.plant('realtime-connections', planted);
+        const status = async (p: { id: string }, id: string) => (await run<RealtimeConnectionSummary>('realtime.connection.get', { id }, p.id)).status;
+        let opened = await project.reopen();
+        const firstOpen = await status(opened, planted.id);
+        const connected = await run<RealtimeConnectionSummary>('realtime.connect', { id: planted.id }, opened.id);
+        opened = await project.reopen();
+        const afterConnect = await status(opened, planted.id);
+        check(
+          'realtime: a committed connection with autoConnect does not open on open until the user connects it here, then does on the next open',
+          firstOpen === 'disconnected' && connected.status === 'open' && afterConnect === 'open' && (await project.approvals()).keys.length === 1,
+          { firstOpen, connected: connected.status, afterConnect },
+        );
+        // TLS trust from .quiver/local/certificates.json (a folder a repository can ship) is part of what was approved:
+        // a CA added for the host, or a change to the contents of its file, needs the user to connect it here again.
+        const local = path.join(project.folder, '.quiver', 'local');
+        const caFile = path.join(project.folder, 'smoke-ca.pem');
+        await fs.writeFile(caFile, rootCertificates[0]);
+        await fs.writeFile(
+          path.join(local, 'certificates.json'),
+          JSON.stringify([{ id: 'smoke-ca', hostPattern: '127.0.0.1', certPath: '', keyPath: '', pfxPath: '', passphraseCipher: '', caPath: 'smoke-ca.pem' }]),
+        );
+        opened = await project.reopen();
+        const withCa = await status(opened, planted.id);
+        // An entry the user never saved here is not applied at all (api-certificate): a hand connect fails naming it.
+        const byHand = await host.invoke('realtime.connect', { id: planted.id }, { caller: 'ui', workspaceId: opened.id });
+        const byHandError = byHand.ok ? ((byHand.result as RealtimeConnectionSummary).error ?? '') : byHand.error.message;
+        await fs.rm(path.join(local, 'certificates.json'), { force: true });
+        opened = await project.reopen();
+        const caGone = await status(opened, planted.id);
+        check(
+          'realtime: a CA entry planted for the host stops it connecting by itself and is not applied to a hand connect (which fails naming it), and with it gone the earlier approval holds again',
+          withCa === 'disconnected' && (!byHand.ok || (byHand.result as RealtimeConnectionSummary).status !== 'open') && byHandError.includes('not the one confirmed') && caGone === 'open',
+          { withCa, byHand: byHandError, caGone },
+        );
+        await project.plant('realtime-connections', { ...planted, url: `ws://127.0.0.1:${wsPort}/chat?room=changed` });
+        opened = await project.reopen();
+        check('realtime: a pull that changes the url revokes it', (await status(opened, planted.id)) === 'disconnected');
+        const agentConnect = await project.asAgent('realtime.connect', { id: planted.id });
+        const agentSave = await project.asAgent('realtime.connection.save', { connection: { name: 'agent auto', kind: 'websocket', url: `ws://127.0.0.1:${wsPort}/chat`, autoConnect: true } });
+        const agentConn = (await run<RealtimeConnectionSummary[]>('realtime.connection.list', {}, opened.id)).find((c) => c.name === 'agent auto');
+        opened = await project.reopen();
+        check(
+          'realtime: an agent connecting or saving a connection with autoConnect never approves it',
+          agentConnect.ok && agentSave.ok && (await status(opened, planted.id)) === 'disconnected' && agentConn !== undefined && (await status(opened, agentConn.id)) === 'disconnected' && (await project.approvals()).keys.length === 1,
+          { agentConnect, agentSave },
+        );
+        await run('realtime.connection.delete', { id: planted.id }, opened.id);
+        check('realtime: deleting a connection drops its approval', (await project.approvals()).keys.length === 0);
+      } finally {
+        await project.dispose();
+      }
+    }
+
     check(
       'mcp lists realtime tools',
       ['realtime_connection_list', 'realtime_connect', 'realtime_send', 'realtime_message_wait'].every((n) => names.includes(n)),
@@ -142,6 +204,196 @@ export default definePart({
     ] as const) {
       const blockedRt = await rpc('tools/call', { name: tool, arguments: args });
       check(`mcp blocks ${tool} by default`, blockedRt.result?.isError === true && (blockedRt.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
+    }
+
+    // Agents never accept invalid certificates: not by saving a connection with insecure, nor by opening a saved one that has it, even with mutations allowed.
+    {
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const insecureConn = await run<RealtimeConnectionSummary>('realtime.connection.save', { connection: { name: 'smoke insecure', kind: 'sse', url: `http://127.0.0.1:${ssePort}/events`, insecure: true } }, ws.id);
+      const tries = async () => {
+        const save = await asAgent('realtime.connection.save', { connection: { name: 'agent insecure', kind: 'sse', url: `http://127.0.0.1:${ssePort}/events`, insecure: true } });
+        const connect = await asAgent('realtime.connect', { id: insecureConn.id });
+        const refused = (r: typeof save) => (r.ok ? 'ok?' : r.error.code === 'INVALID_INPUT' && r.error.message.includes('insecure') ? 'refused' : r.error.message);
+        return { save: refused(save), connect: refused(connect) };
+      };
+      const seenBefore = sseSeenNow().length;
+      const readOnly = await tries();
+      const mcpBefore = host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...mcpBefore, allowMutating: true } } }, null);
+      const allowed = await tries();
+      await run('config.update', { patch: { mcp: mcpBefore } }, null);
+      const listed = await run<RealtimeConnectionSummary[]>('realtime.connection.list', {}, ws.id);
+      const uiOpen = await run<RealtimeConnectionSummary>('realtime.connect', { id: insecureConn.id }, ws.id);
+      check(
+        'realtime: agents cannot save a connection with insecure or open a saved one that has it, read-only or with mutations allowed; the UI can',
+        Object.values({ ...readOnly, ...allowed }).every((v) => v === 'refused') && !listed.some((c) => c.name === 'agent insecure') && seenBefore === sseSeenNow().length - 1 && uiOpen.status === 'open',
+        { readOnly, allowed, seen: sseSeenNow().length - seenBefore, uiOpen: uiOpen.status, error: uiOpen.error },
+      );
+      await run('realtime.connection.delete', { id: insecureConn.id }, ws.id);
+    }
+
+    // An event stream that redirects to another origin is not followed: its headers (the auth) go to its own origin only.
+    {
+      const hits: string[] = [];
+      const trap = createServer((req, res) => {
+        hits.push(`${req.headers.host}${req.url}`);
+        res.writeHead(307, { location: `http://localhost:${(trap.address() as AddressInfo).port}/events` }).end();
+      });
+      await new Promise<void>((resolve) => trap.listen(0, '127.0.0.1', resolve));
+      const port = (trap.address() as AddressInfo).port;
+      const moved = await run<RealtimeConnectionSummary>('realtime.connection.save', { connection: { name: 'smoke moved', kind: 'sse', url: `http://127.0.0.1:${port}/moved`, auth: { type: 'bearer', token: '{{token}}' }, reconnect: false } }, ws.id);
+      const opened = await run<RealtimeConnectionSummary>('realtime.connect', { id: moved.id }, ws.id);
+      check(
+        'realtime: an event stream answering 307 to another origin is not followed, and the error names that origin',
+        opened.status === 'disconnected' && (opened.error ?? '').includes(`http://localhost:${port}`) && hits.length === 1,
+        { status: opened.status, error: opened.error, hits },
+      );
+      await run('realtime.connection.delete', { id: moved.id }, ws.id);
+      await new Promise<void>((resolve) => trap.close(() => resolve()));
+    }
+
+    // Secret origins: a read-only agent opens a connection that carries a secret (in its URL or auth) only to an origin
+    // the user sent one to from Quiver, and sends a message with a secret variable only over such a connection.
+    {
+      const { WebSocketServer } = await import('ws');
+      const handshakes: { server: string; url: string; auth: string | null }[] = [];
+      const received: { server: string; data: string }[] = [];
+      const serve = async (name: string) => {
+        const http = createServer();
+        const wss = new WebSocketServer({ server: http });
+        wss.on('connection', (socket, req) => {
+          handshakes.push({ server: name, url: req.url ?? '', auth: req.headers.authorization ?? null });
+          socket.on('message', (data) => received.push({ server: name, data: String(data) }));
+        });
+        await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve));
+        return { http, wss, url: `ws://127.0.0.1:${(http.address() as AddressInfo).port}` };
+      };
+      const p = await serve('p');
+      const q = await serve('q');
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const code = (r: Awaited<ReturnType<typeof asAgent>>) => (r.ok ? `ok:${(r.result as RealtimeConnectionSummary | undefined)?.status ?? ''}` : `${r.error.code}:${(r.error.details as { reason?: string } | undefined)?.reason ?? ''}`);
+      const save = (connection: Record<string, unknown>) => run<RealtimeConnectionSummary>('realtime.connection.save', { connection: { kind: 'websocket', reconnect: false, ...connection } }, ws.id);
+      const inUrl = await save({ name: 'origin url secret', url: `${p.url}/s?t={{token}}` });
+      const inAuth = await save({ name: 'origin auth secret', url: `${p.url}/a`, auth: { type: 'bearer', token: '{{token}}' } });
+      const urlBefore = await asAgent('realtime.connect', { id: inUrl.id });
+      const authBefore = await asAgent('realtime.connect', { id: inAuth.id });
+      const handshakesBefore = handshakes.length;
+      const uiOpen = await run<RealtimeConnectionSummary>('realtime.connect', { id: inUrl.id }, ws.id);
+      await run('realtime.disconnect', { id: inUrl.id }, ws.id);
+      const urlAfter = await asAgent('realtime.connect', { id: inUrl.id });
+      const authAfter = await asAgent('realtime.connect', { id: inAuth.id });
+      check(
+        'realtime: a read-only agent may not connect with a secret in the URL or auth to an origin the user never sent one to, and no handshake arrives; after a UI connect it may',
+        code(urlBefore) === 'MUTATION_BLOCKED:read-only' && code(authBefore) === 'MUTATION_BLOCKED:read-only' && handshakesBefore === 0 &&
+          uiOpen.status === 'open' && code(urlAfter) === 'ok:open' && code(authAfter) === 'ok:open' &&
+          handshakes.length === 3 && handshakes[1].url === '/s?t=s3cret' && handshakes[2].auth === 'Bearer s3cret',
+        { urlBefore: code(urlBefore), authBefore: code(authBefore), handshakesBefore, uiOpen: uiOpen.status, urlAfter: code(urlAfter), authAfter: code(authAfter), handshakes },
+      );
+
+      // A message with a secret variable goes over a connection open to a trusted origin, not over one to another.
+      const plainConn = await save({ name: 'origin plain', url: `${q.url}/plain` });
+      const plainOpen = await asAgent('realtime.connect', { id: plainConn.id });
+      const toTrusted = await asAgent('realtime.send', { id: inUrl.id, data: 'k={{token}}' });
+      const toOther = await asAgent('realtime.send', { id: plainConn.id, data: 'k={{token}}' });
+      const plainSend = await asAgent('realtime.send', { id: plainConn.id, data: 'hello' });
+      await until(() => received.length >= 2, 2000);
+      check(
+        'realtime: an agent may send a secret variable over a connection to a trusted origin, not over one to an untrusted origin (nothing arrives), and a plain message goes',
+        code(plainOpen) === 'ok:open' && toTrusted.ok && code(toOther) === 'MUTATION_BLOCKED:read-only' && plainSend.ok &&
+          received.some((m) => m.server === 'p' && m.data === 'k=s3cret') && !received.some((m) => m.server === 'q' && m.data.includes('s3cret')) && received.some((m) => m.server === 'q' && m.data === 'hello'),
+        { plainOpen: code(plainOpen), toTrusted: toTrusted.ok || toTrusted.error.message, toOther: code(toOther), plainSend: plainSend.ok || plainSend.error.message, received },
+      );
+      // The user's connect of a connection already open, whose saved URL moved to another origin, connects nothing:
+      // that origin is not trusted by it, and an agent still may not connect there.
+      const qOrigin = q.url.replace(/^ws:/, 'http:');
+      const handshakesMoved = handshakes.length;
+      await run('realtime.connection.save', { connection: { id: inUrl.id, url: `${q.url}/s?t={{token}}` } }, ws.id);
+      const uiAgain = await run<RealtimeConnectionSummary>('realtime.connect', { id: inUrl.id }, ws.id);
+      const listedMoved = ((await asAgent('api.origins.list', {})) as { ok: true; result: { origins: string[] } }).result.origins;
+      await run('realtime.disconnect', { id: inUrl.id }, ws.id);
+      const agentMoved = await asAgent('realtime.connect', { id: inUrl.id });
+      check(
+        'realtime: the UI connecting a connection already open after its URL moved to another origin does not trust that origin, and an agent is then refused there',
+        uiAgain.status === 'open' && handshakes.length === handshakesMoved && !listedMoved.includes(qOrigin) && code(agentMoved) === 'MUTATION_BLOCKED:read-only',
+        { uiAgain: uiAgain.status, handshakes: handshakes.length - handshakesMoved, listedMoved, agentMoved: code(agentMoved) },
+      );
+      // A password in a URL written without a scheme, also after a user name that holds an @, is a secret too.
+      const qHost = q.url.replace(/^ws:\/\//, '');
+      const bare = await save({ name: 'origin bare password', url: `u:pw-bare@${qHost}/bare` });
+      const atUser = await save({ name: 'origin at user', url: `alice@corp.com:pw-at@${qHost}/at` });
+      const handshakesBare = handshakes.length;
+      const bareTry = await asAgent('realtime.connect', { id: bare.id });
+      const atTry = await asAgent('realtime.connect', { id: atUser.id });
+      check(
+        'realtime: an agent may not connect to an untrusted origin with a password in a scheme-less URL, or after a user name holding an @, and no handshake arrives',
+        code(bareTry) === 'MUTATION_BLOCKED:read-only' && code(atTry) === 'MUTATION_BLOCKED:read-only' && handshakes.length === handshakesBare,
+        { bareTry: code(bareTry), atTry: code(atTry), handshakes: handshakes.slice(handshakesBare) },
+      );
+      for (const c of [inUrl, inAuth, plainConn, bare, atUser]) await run('realtime.connection.delete', { id: c.id }, ws.id);
+      for (const s of [p, q]) {
+        for (const client of s.wss.clients) client.terminate();
+        await new Promise<void>((resolve) => s.wss.close(() => resolve()));
+        await new Promise<void>((resolve) => s.http.close(() => resolve()));
+      }
+    }
+
+    // What an agent reads of a connection and its frames: credentials masked, and a secret sent never shown back.
+    {
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const leaks = (value: unknown) => ['rt-key-12345', 'rt-url-12345', 's3cret'].filter((s) => JSON.stringify(value).includes(s));
+      const conn = await run<RealtimeConnectionSummary>(
+        'realtime.connection.save',
+        { connection: { name: 'smoke masked', kind: 'websocket', url: `ws://127.0.0.1:${wsPort}/rt?token=rt-url-12345`, headers: [{ id: 'rh', key: 'X-Api-Key', value: 'rt-key-12345', enabled: true }], reconnect: false } },
+        ws.id,
+      );
+      const agentGet = await asAgent('realtime.connection.get', { id: conn.id });
+      const uiGet = await run<RealtimeConnectionSummary>('realtime.connection.get', { id: conn.id }, ws.id);
+      check(
+        'realtime agent masks: realtime_connection_get shows masks for the URL and headers, the UI the values',
+        agentGet.ok && leaks(agentGet.result).length === 0 && (agentGet.result as RealtimeConnectionSummary).headers[0].value === '••••••••' && uiGet.headers[0].value === 'rt-key-12345' && uiGet.url.includes('rt-url-12345'),
+        agentGet.ok ? { url: (agentGet.result as RealtimeConnectionSummary).url, headers: (agentGet.result as RealtimeConnectionSummary).headers } : agentGet.error,
+      );
+      const file = path.join(folder, '.quiver', 'realtime-connections', `${conn.id}.json`);
+      const before = JSON.parse(await fs.readFile(file, 'utf8')) as RealtimeConnectionSummary;
+      const back = await asAgent('realtime.connection.save', { connection: agentGet.ok ? agentGet.result : {} });
+      const after = JSON.parse(await fs.readFile(file, 'utf8')) as RealtimeConnectionSummary;
+      check(
+        'realtime agent masks: an agent saving back the connection it read changes nothing on disk',
+        back.ok && JSON.stringify({ ...after, updatedAt: '' }) === JSON.stringify({ ...before, updatedAt: '' }),
+        { back: back.ok || back.error, url: after.url, headers: after.headers },
+      );
+      const opened = await run<RealtimeConnectionSummary>('realtime.connect', { id: conn.id }, ws.id);
+      // Sending a secret variable is a change of data for an agent here: let it, then put the permissions back.
+      const permsBefore = host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...permsBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+      try {
+        const sent = await asAgent('realtime.send', { id: conn.id, data: 'secret={{token}}' });
+        const uiList = await untilMessages(conn.id, (list) => list.some((m) => m.data === 'echo:secret=s3cret'));
+        const agentList = await asAgent('realtime.message.list', { id: conn.id, limit: 50 });
+        const agentSearch = await asAgent('realtime.message.list', { id: conn.id, contains: 's3cret' });
+        // A wait for the secret does not match the echo that holds it: the filter reads the frame as the agent would.
+        const waiting = asAgent('realtime.message.wait', { id: conn.id, direction: 'in', contains: 's3cret', timeoutMs: 1500 });
+        setTimeout(() => void run('realtime.send', { id: conn.id, data: 'again {{token}}' }, ws.id).catch(() => undefined), 150);
+        const agentWait = await waiting;
+        check(
+          'realtime agent masks: realtime_send of {{secret}} and realtime_message_list show the mask, and a search for the secret finds nothing',
+          opened.status === 'open' &&
+            sent.ok &&
+            (sent.result as RealtimeMessage).data === 'secret=••••••••' &&
+            uiList.some((m) => m.direction === 'out' && m.data === 'secret=s3cret') &&
+            agentList.ok &&
+            leaks(agentList.result).length === 0 &&
+            (agentList.result as RealtimeMessage[]).some((m) => m.data === 'echo:secret=••••••••') &&
+            agentSearch.ok &&
+            (agentSearch.result as RealtimeMessage[]).length === 0 &&
+            agentWait.ok &&
+            (agentWait.result as RtWait).timedOut,
+          { opened: opened.error, sent: sent.ok ? (sent.result as RealtimeMessage).data : sent.error, list: agentList.ok ? (agentList.result as RealtimeMessage[]).map((m) => m.data) : agentList.error, search: agentSearch.ok ? agentSearch.result : agentSearch.error },
+        );
+      } finally {
+        await run('config.update', { patch: { mcp: { ...host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
+      }
+      await run('realtime.connection.delete', { id: conn.id }, ws.id);
     }
 
     return {

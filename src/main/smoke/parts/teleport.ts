@@ -22,7 +22,7 @@ import type {
   TeleportTunnel,
 } from '@quiver/core';
 import { teleportSignInPartition } from '@quiver/core';
-import { definePart, until, processAlive } from '../part';
+import { askedOutcome, definePart, outcomeOf, until, processAlive } from '../part';
 
 /** The operation or action of a history entry. */
 const opOf = (e: KubeHistoryEntry) => (e.kind === 'action' ? e.action.action : e.query.operation);
@@ -84,6 +84,63 @@ export default definePart({
     check('teleport: certificate expiry parsed', typeof c1?.validUntil === 'string' && new Date(c1.validUntil).getTime() > Date.now(), c1?.validUntil);
     const added = await run<TeleportStatus>('teleport.cluster.add', { proxy: second }, null);
     check('teleport: cluster add lists it as logged out', added.clusters.length === 2 && clusterOf(added, second)?.state === 'logged-out' && clusterOf(added, second)?.configured === true, added.clusters.map((c) => [c.proxy, c.state]));
+    // A proxy is strictly host[:port] wherever it is stored or handed to tsh, and the lists are capped.
+    {
+      const badProxies = ['-oProxyCommand=calc', 'teleport.example.com --insecure', 'user@teleport.example.com', 'teleport.example.com/x', 'teleport.example.com:0', 'teleport.example.com?x'];
+      const refused = await Promise.all(
+        [
+          ...badProxies.map((proxy) => ['teleport.cluster.add', { proxy }] as const),
+          ['teleport.cluster.autoRenew', { proxy: badProxies[0], enabled: true }] as const,
+          ['teleport.cluster.inAppSignIn', { proxy: badProxies[0], enabled: true }] as const,
+          ['teleport.pin', { proxy: badProxies[0], kind: 'db', name: 'x' }] as const,
+          ['teleport.login', { proxy: badProxies[0] }] as const,
+        ].map(([id, input]) => host.invoke(id, input, { caller: 'ui', workspaceId: null })),
+      );
+      const configured = host.config.get().teleport;
+      const full = Array.from({ length: 200 }, (_, i) => `full-${i}.example.com`);
+      await run('config.update', { patch: { teleport: { ...configured, proxies: full, pins: full.map((proxy) => ({ proxy, kind: 'db', name: 'x' })) } } }, null);
+      const overCluster = await host.invoke('teleport.cluster.add', { proxy: 'one-more.example.com' }, { caller: 'ui', workspaceId: null });
+      const overPin = await host.invoke('teleport.pin', { proxy: first, kind: 'db', name: 'one-more' }, { caller: 'ui', workspaceId: null });
+      await run('config.update', { patch: { teleport: { ...host.config.get().teleport, proxies: configured.proxies, pins: configured.pins } } }, null);
+      check(
+        'teleport: a proxy that is not host[:port] is refused by cluster add, keep me logged in, sign in inside Quiver, pin and login; clusters and pins stop at 200',
+        refused.every((o) => !o.ok && o.error.code === 'INVALID_INPUT') &&
+          !host.config.get().teleport.proxies.some((p) => badProxies.includes(p)) &&
+          !overCluster.ok && overCluster.error.message.includes('200') &&
+          !overPin.ok && overPin.error.message.includes('200') &&
+          host.config.get().teleport.proxies.length === configured.proxies.length,
+        { refused: refused.map((o) => (o.ok ? 'ok' : o.error.code)), overCluster: overCluster.ok || overCluster.error.message, overPin: overPin.ok || overPin.error.message },
+      );
+      // An entry stored before addresses were checked (or hand-edited) can still be taken away: unpinned, its keep me
+      // logged in and sign in inside Quiver turned off, the cluster removed. A spaced, pasted address is added trimmed.
+      const legacy = 'old proxy.example.com';
+      const before = host.config.get().teleport;
+      await run('config.update', { patch: { teleport: { proxies: [...before.proxies, legacy], pins: [...before.pins, { proxy: legacy, kind: 'db', name: 'x' }], autoRenew: [...before.autoRenew, legacy], inAppSignIn: [...before.inAppSignIn, legacy] } } }, null);
+      const removals = await Promise.all(
+        [
+          ['teleport.pin', { proxy: legacy, kind: 'db', name: 'x', pinned: false }],
+          ['teleport.cluster.autoRenew', { proxy: legacy, enabled: false }],
+          ['teleport.cluster.inAppSignIn', { proxy: legacy, enabled: false }],
+        ].map(([id, input]) => host.invoke(id as string, input, { caller: 'ui', workspaceId: null })),
+      );
+      const removed = await host.invoke('teleport.cluster.remove', { proxy: legacy }, { caller: 'ui', workspaceId: null });
+      const after = host.config.get().teleport;
+      const spaced = await host.invoke('teleport.cluster.add', { proxy: '  https://spaced.example.com:3080/  ' }, { caller: 'ui', workspaceId: null });
+      const spacedStored = host.config.get().teleport.proxies.includes('spaced.example.com:3080');
+      await run('teleport.cluster.remove', { proxy: 'spaced.example.com:3080' }, null);
+      check(
+        'teleport: an invalid stored entry can be unpinned, have keep me logged in and sign in inside Quiver turned off, and be removed; a spaced address is added trimmed',
+        [...removals, removed].every((o) => o.ok) &&
+          !after.proxies.includes(legacy) && !after.pins.some((p) => p.proxy === legacy) && !after.autoRenew.includes(legacy) && !after.inAppSignIn.includes(legacy) &&
+          spaced.ok && spacedStored,
+        { removals: [...removals, removed].map((o) => (o.ok ? 'ok' : o.error.message)), spaced: spaced.ok || spaced.error.message, after: { proxies: after.proxies, autoRenew: after.autoRenew, inAppSignIn: after.inAppSignIn } },
+      );
+    }
+    // An agent's login names its cluster, refused before the user is asked when it does not.
+    {
+      const unnamed = await askedOutcome(t, 'teleport.login', {});
+      check('teleport: an agent login without a proxy is refused before the user is asked', !unnamed.ok && unnamed.code === 'INVALID_INPUT' && !unnamed.asked && (unnamed.message ?? '').includes('proxy'), unnamed);
+    }
     const ambiguousLogin = await host.invoke('teleport.login', {}, { caller: 'ui', workspaceId: null });
     check('teleport: login needs a proxy with several clusters', !ambiguousLogin.ok && ambiguousLogin.error.code === 'INVALID_INPUT' && ambiguousLogin.error.message.includes(second), ambiguousLogin.ok ? 'ok?' : ambiguousLogin.error.message);
     const login2 = await run<TeleportLoginResult>('teleport.login', { proxy: second }, null);
@@ -585,7 +642,7 @@ export default definePart({
     const redisTunnel = status1.tunnels.find((t) => t.target === 'smoke-redis');
     check(
       'teleport: status lists tunnels per cluster with their users',
-      status1.tunnels.length === 3 && Boolean(redisTunnel?.users.includes('pinned')) && Boolean(redisTunnel?.users.some((u) => u.endsWith(`/${teleportConn.id}`))) && status1.tunnels.some((t) => t.proxy === second),
+      status1.tunnels.filter((t) => t.kind === 'teleport').length === 3 && Boolean(redisTunnel?.users.includes('pinned')) && Boolean(redisTunnel?.users.some((u) => u.endsWith(`/${teleportConn.id}`))) && status1.tunnels.some((t) => t.proxy === second),
       status1.tunnels.map((t) => [t.proxy, t.target, t.users]),
     );
     const dbsWithTunnel = await run<TeleportDatabase[]>('teleport.db.list', {}, null);
@@ -610,6 +667,50 @@ export default definePart({
     check('teleport: command tunnel with {port} placeholder', cmdTest.serverVersion === 'Redis 7.2.0-fake', cmdTest.serverVersion);
     const status3 = await run<TeleportStatus>('teleport.status', {}, null);
     check('teleport: command tunnel listed', status3.tunnels.some((t) => t.kind === 'command' && t.target.includes('__forward')), status3.tunnels.map((t) => t.kind));
+    // A tunnel command with a secret variable in it is shown, and named in errors, as saved: never with the secret resolved.
+    const secretCmd = await run<DbConnectionSummary>(
+      'db.connection.save',
+      { connection: { kind: 'redis', name: 'via secret command', access: { type: 'command', command: `${fakeTsh.command} __forward {port} ${fakeRedis.port} --key={{token}}` } } },
+      ws.id,
+    );
+    const secretTest = await run<DbConnectionTest>('db.connection.test', { id: secretCmd.id }, ws.id);
+    const secretStatus = await run<TeleportStatus>('teleport.status', {}, null);
+    const secretTunnel = secretStatus.tunnels.find((t) => t.kind === 'command' && t.target.includes('--key='));
+    check(
+      'teleport: a command tunnel shows its command as saved, {{variables}} unresolved, so teleport_status holds no secret',
+      secretTest.serverVersion === 'Redis 7.2.0-fake' && secretTunnel?.target.endsWith('--key={{token}}') === true && !JSON.stringify(secretStatus).includes('s3cret'),
+      secretStatus.tunnels.map((t) => t.target),
+    );
+    // For an agent the tunnel's target and output are scrubbed of URL credentials and of what its variables resolved to.
+    const agentStatus = await host.invoke('teleport.status', {}, { caller: 'mcp' });
+    const agentTunnel = agentStatus.ok ? (agentStatus.result as TeleportStatus).tunnels.find((t) => t.kind === 'command' && t.target.includes('--key=')) : undefined;
+    check(
+      'teleport: teleport_status gives an agent the command tunnel without the values its variables resolved to',
+      agentStatus.ok && agentTunnel?.target.endsWith('--key={{token}}') === true && !JSON.stringify(agentStatus.result).includes('s3cret'),
+      agentStatus.ok ? (agentStatus.result as TeleportStatus).tunnels.map((t) => ({ target: t.target, output: t.output })) : agentStatus.error,
+    );
+    await run('db.connection.delete', { id: secretCmd.id }, ws.id);
+    // A program that prints the value of `--key={{token}}` alone: what the variable resolved to is scrubbed for an
+    // agent, not only the whole word `--key=<value>`.
+    {
+      const echoing = await run<DbConnectionSummary>(
+        'db.connection.save',
+        { connection: { kind: 'redis', name: 'via echoing command', access: { type: 'command', command: `${fakeTsh.command} __forward {port} ${fakeRedis.port} --key={{token}} --echo-values` } } },
+        ws.id,
+      );
+      await run<DbConnectionTest>('db.connection.test', { id: echoing.id }, ws.id);
+      const target = (t: TeleportTunnel) => t.kind === 'command' && t.target.includes('--echo-values');
+      await until(async () => (await run<TeleportStatus>('teleport.status', {}, null)).tunnels.some((t) => target(t) && t.output.some((l) => l.startsWith('values '))), 5000);
+      const uiStatus = await run<TeleportStatus>('teleport.status', {}, null);
+      const agentEcho = await host.invoke('teleport.status', {}, { caller: 'mcp' });
+      const agentOutput = agentEcho.ok ? ((agentEcho.result as TeleportStatus).tunnels.find(target)?.output ?? []) : [];
+      check(
+        'teleport: a command tunnel printing a resolved variable value alone gives an agent the output with that value masked',
+        uiStatus.tunnels.find(target)?.output.includes('values s3cret') === true && agentOutput.includes('values ••••••••') && !JSON.stringify(agentEcho.ok ? agentEcho.result : null).includes('s3cret'),
+        { ui: uiStatus.tunnels.find(target)?.output, agent: agentOutput },
+      );
+      await run('db.connection.delete', { id: echoing.id }, ws.id);
+    }
     const badCmd = await host.invoke('db.connection.test', { connection: { kind: 'redis', name: 'x', access: { type: 'command', command: 'definitely-not-a-program-xyz {port}' } } }, { caller: 'ui', workspaceId: ws.id });
     check('teleport: missing tunnel program is reported', !badCmd.ok && /definitely-not-a-program-xyz/.test(badCmd.error.message), badCmd.ok ? 'ok?' : badCmd.error.message);
     // Expired certificate on one cluster only: its tunnel is down, so the next query must ask for a login while the other cluster keeps working.
@@ -1123,8 +1224,16 @@ export default definePart({
     }
     const mcpConnect = await rpc('tools/call', { name: 'teleport_db_connect', arguments: { database: 'smoke-redis' } });
     check('mcp can open a teleport tunnel for reads', mcpConnect.result?.isError !== true && (JSON.parse(mcpConnect.result?.content?.[0]?.text ?? '{}') as ConnectOut).tunnel?.port > 0, mcpConnect.result?.content?.[0]?.text?.slice(0, 200));
-    const mcpPin = await rpc('tools/call', { name: 'teleport_pin', arguments: { proxy: second, kind: 'db', name: 'second-mysql', pinned: true } });
-    check('mcp can pin a resource', mcpPin.result?.isError !== true && (JSON.parse(mcpPin.result?.content?.[0]?.text ?? '[]') as TeleportPin[]).length === 3, mcpPin.result?.content?.[0]?.text?.slice(0, 200));
+    // Pins and clusters live in the global config every workspace shares: agents need mutations for them.
+    for (const [tool, args] of [
+      ['teleport_pin', { proxy: second, kind: 'db', name: 'second-mysql', pinned: true }],
+      ['teleport_cluster_add', { proxy: 'third.teleport.example.com' }],
+    ] as const) {
+      const blockedTool = await rpc('tools/call', { name: tool, arguments: args });
+      check(`mcp blocks ${tool} by default`, blockedTool.result?.isError === true && (blockedTool.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
+    }
+    const mcpPin = await outcomeOf(t, 'teleport.pin', { proxy: second, kind: 'db', name: 'second-mysql', pinned: true }, 'mcp', true);
+    check('mcp can pin a resource with mutations allowed', mcpPin.ok && (mcpPin.result as TeleportPin[]).length === 3, mcpPin.message ?? mcpPin.result);
 
     return {
       ui: async (u) => {

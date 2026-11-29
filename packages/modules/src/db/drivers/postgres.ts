@@ -1,5 +1,6 @@
-import { DB_QUERY_CANCELLED, QuiverError, qualifiedName, quoteIdentifier, splitStatements, type DbColumn, type DbConnection, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
+import { DB_QUERY_CANCELLED, QuiverError, assertOneStatement, qualifiedName, quoteIdentifier, splitStatements, tableFilterClause, type DbColumn, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
 import { Client, types, type ClientConfig, type FieldDef, type QueryResult } from 'pg';
+import { explainTlsFailure, postgresSsl, type DialConnection } from './tls';
 import { columnsEntry, emptyResult, normalizeValue, type Driver, type RunOptions, type TableRowsOptions } from './types';
 
 /** Types whose values stay as the server wrote them, so nothing is rounded (int8, numeric) or shifted into the local zone (dates and times). */
@@ -22,7 +23,7 @@ export class PostgresDriver implements Driver {
   private typeNames: Map<number, string> | null = null;
 
   constructor(
-    private readonly config: DbConnection,
+    private readonly config: DialConnection,
     private readonly password: string,
   ) {}
 
@@ -33,7 +34,7 @@ export class PostgresDriver implements Driver {
       user: this.config.user || 'postgres',
       password: this.password,
       database: this.config.database || undefined,
-      ssl: this.config.ssl ? { rejectUnauthorized: false } : undefined,
+      ssl: postgresSsl(this.config),
       connectionTimeoutMillis: 10_000,
       types: customTypes,
       application_name: 'quiver',
@@ -48,7 +49,7 @@ export class PostgresDriver implements Driver {
     try {
       await client.connect();
     } catch (err) {
-      throw wrapError(err);
+      throw explainTlsFailure(err, this.config) ?? wrapError(err);
     }
     this.client = client;
     this.dead = false;
@@ -71,9 +72,13 @@ export class PostgresDriver implements Driver {
     return this.client;
   }
 
-  private async query(text: string, values?: unknown[]): Promise<QueryResult<unknown[]>> {
+  /**
+   * `extended` sends the text as one prepared statement (Parse, Bind, Execute), which PostgreSQL refuses to hold more
+   * than one statement in. pg only does so with values, or with queryMode 'extended' (an empty values array is not enough).
+   */
+  private async query(text: string, values?: unknown[], extended = false): Promise<QueryResult<unknown[]>> {
     try {
-      return await this.c().query<unknown[]>({ text, values, rowMode: 'array' });
+      return await this.c().query<unknown[]>({ text, values, rowMode: 'array', ...(extended ? { queryMode: 'extended' } : {}) } as { text: string; values?: unknown[]; rowMode: 'array' });
     } catch (err) {
       throw wrapError(err);
     }
@@ -272,16 +277,19 @@ export class PostgresDriver implements Driver {
   async tableRows(name: string, options: TableRowsOptions): Promise<DbTableRows> {
     const schema = this.schemaFor(options.database);
     const target = qualifiedName('postgres', name, schema);
-    const where = options.where?.trim() ? ` WHERE ${options.where.trim()}` : '';
+    const where = tableFilterClause('postgres', options.where);
     const order = options.orderBy ? ` ORDER BY ${quoteIdentifier('postgres', options.orderBy)} ${options.direction === 'desc' ? 'DESC' : 'ASC'}` : '';
+    const select = `SELECT * FROM ${target}${where}${order} LIMIT ${options.limit} OFFSET ${options.offset}`;
+    assertOneStatement('postgres', select);
     const started = performance.now();
-    const res = await this.query(`SELECT * FROM ${target}${where}${order} LIMIT ${options.limit} OFFSET ${options.offset}`);
+    // Extended: the filter is the user's text, and one prepared statement can never run a second one.
+    const res = await this.query(select, undefined, true);
     const durationMs = performance.now() - started;
 
     let total: number | null = null;
     let approximate = false;
     if (where) {
-      const count = await this.query(`SELECT COUNT(*) FROM ${target}${where}`);
+      const count = await this.query(`SELECT COUNT(*) FROM ${target}${where}`, undefined, true);
       total = Number(count.rows[0]?.[0] ?? 0);
     } else {
       const est = await this.query('SELECT reltuples FROM pg_class WHERE oid = $1::regclass', [target]);

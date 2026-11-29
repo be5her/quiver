@@ -3,6 +3,8 @@ import { FormField, disabled, form } from '@angular/forms/signals';
 import {
   DB_KIND_LABELS,
   DbKindSchema,
+  dbAcceptsAnyCertificate,
+  dbExtraCaPath,
   defaultPort,
   newDbConnection,
   parseConnectionUrl,
@@ -45,6 +47,15 @@ function relativeToWorkspace(file: string, workspacePath: string): string {
   const w = norm(workspacePath);
   const same = navigator.platform.startsWith('Win') ? f.toLowerCase().startsWith(`${w.toLowerCase()}/`) : f.startsWith(`${w}/`);
   return same ? f.slice(w.length + 1) : file;
+}
+
+/** Shown under the password field, and instead of the generic refusal, when TLS settings a stored password is bound to changed. */
+const PASSWORD_AGAIN = 'These TLS settings changed: enter the password again';
+
+/** Whether an error is the refusal of a stored password bound to another address (`secret-unbound`). */
+function secretUnbound(err: unknown): boolean {
+  const { code, details } = toErrorPayload(err);
+  return code === 'AUTH_REQUIRED' && (details as { reason?: unknown } | undefined)?.reason === 'secret-unbound';
 }
 
 /**
@@ -95,7 +106,8 @@ export class ConnectionTab implements TabComponent {
     computation: (saved, previous) =>
       saved ?? previous?.value ?? newDbConnection(untracked(() => DbKindSchema.safeParse(this.tab().data?.['kind']).data ?? 'mysql'), { name: '' }),
   });
-  protected readonly connectionForm = form(this.connection);
+  /** The CA file is not used while any certificate is accepted, which wins over it. */
+  protected readonly connectionForm = form(this.connection, (c) => disabled(c.sslCa, ({ valueOf }) => valueOf(c.sslInsecure)));
   protected readonly hasPassword = linkedSignal(() => (this.stored.hasValue() ? this.stored.value().hasPassword : false));
   /** The password typed here; it is sent when saving and never shown again. */
   protected readonly secret = signal({ password: '', clearPassword: false });
@@ -133,6 +145,30 @@ export class ConnectionTab implements TabComponent {
     if (access.type === 'grafana') return grafanaAccessTitle(access);
     return 'Direct';
   });
+  /**
+   * The TLS settings a stored password is bound to changed since the save (accepting any certificate, the CA file, the
+   * server name of a command tunnel), with a password stored and none typed: the stored one would not be sent, so the
+   * form says to enter it again before Test or Save runs into it.
+   */
+  protected readonly passwordAgain = computed(() => {
+    const saved = this.saved();
+    const conn = this.connection();
+    const { password, clearPassword } = this.secret();
+    if (this.isNew() || !saved || !this.hasPassword() || clearPassword || password) return false;
+    // Only where the form shows a password to enter: SQLite and Grafana use none, and Teleport's is not asked for here.
+    const asksPassword = (c: DbConnection) => c.kind !== 'sqlite' && (c.access.type === 'direct' || c.access.type === 'command');
+    if (!asksPassword(conn) || !asksPassword(saved)) return false;
+    // A tunnel's server name only compares between two tunnels: a change of access says so by itself.
+    const bothTunnels = saved.access.type === 'command' && conn.access.type === 'command';
+    const serverName = (c: DbConnection) => (c.ssl ? c.host.trim().toLowerCase() : '');
+    return (
+      saved.ssl !== conn.ssl ||
+      dbAcceptsAnyCertificate(saved) !== dbAcceptsAnyCertificate(conn) ||
+      dbExtraCaPath(saved) !== dbExtraCaPath(conn) ||
+      (bothTunnels && serverName(saved) !== serverName(conn))
+    );
+  });
+  protected readonly passwordAgainText = PASSWORD_AGAIN;
   protected readonly portPlaceholder = computed(() => String(defaultPort(this.connection().kind)));
   protected readonly passwordPlaceholder = computed(() => (this.hasPassword() && !this.secret().clearPassword ? '•••••••• (stored, leave blank to keep)' : 'optional'));
   protected readonly portSyntax = '{port}';
@@ -182,7 +218,8 @@ export class ConnectionTab implements TabComponent {
   protected switchKind(event: Event): void {
     const kind = (event.target as HTMLSelectElement).value as DbKind;
     if (kind === this.connection().kind) return;
-    this.patch({ kind, port: 0, ...(kind !== 'redis' && this.connection().access.type === 'grafana' ? { access: { type: 'direct' as const } } : {}) });
+    // SQLite has no TLS: its options are hidden there, so none stays set unseen.
+    this.patch({ kind, port: 0, ...(kind !== 'redis' && this.connection().access.type === 'grafana' ? { access: { type: 'direct' as const } } : {}), ...(kind === 'sqlite' ? { ssl: false, sslInsecure: false, sslCa: '' } : {}) });
     // A draft keeps its kind when the workspace is restored.
     if (this.isNew()) this.tabs.updateTab(this.scope(), this.tab().id, { data: { ...this.tab().data, kind } });
   }
@@ -192,9 +229,11 @@ export class ConnectionTab implements TabComponent {
     const conn = this.connection();
     if (type === conn.access.type) return;
     if (type === 'direct') this.patch({ access: { type: 'direct' } });
-    else if (type === 'teleport') this.patch({ access: { type: 'teleport', proxy: '', database: '', dbUser: conn.user }, host: '127.0.0.1', port: 0, user: conn.kind === 'redis' ? '' : conn.user });
-    else if (type === 'grafana') this.patch({ access: { type: 'grafana', grafanaUrl: '', datasourceUid: '', datasourceName: '' }, dbIndex: 0, ssl: false });
-    else this.patch({ access: { type: 'command', command: '' }, host: '127.0.0.1', port: 0 });
+    // Teleport's local leg is plain and Grafana dials nothing: the TLS options are hidden there, so none stays ticked unseen.
+    else if (type === 'teleport') this.patch({ access: { type: 'teleport', proxy: '', database: '', dbUser: conn.user }, host: '127.0.0.1', port: 0, user: conn.kind === 'redis' ? '' : conn.user, sslInsecure: false, sslCa: '' });
+    else if (type === 'grafana') this.patch({ access: { type: 'grafana', grafanaUrl: '', datasourceUid: '', datasourceName: '' }, dbIndex: 0, ssl: false, sslInsecure: false, sslCa: '' });
+    // The host is kept: with TLS it is the server's name the certificate is checked against (the tunnel is dialled on 127.0.0.1).
+    else this.patch({ access: { type: 'command', command: '' }, port: 0 });
   }
 
   protected setGrafanaAccess(access: GrafanaAccess): void {
@@ -211,6 +250,12 @@ export class ConnectionTab implements TabComponent {
 
   protected setCommand(event: Event): void {
     this.patch({ access: { type: 'command', command: (event.target as HTMLInputElement).value } });
+  }
+
+  /** Turning TLS off also clears "Accept any certificate", which only means something with TLS and is hidden without it. */
+  protected setSsl(event: Event): void {
+    const ssl = (event.target as HTMLInputElement).checked;
+    this.patch({ ssl, ...(ssl ? {} : { sslInsecure: false }) });
   }
 
   protected setPort(event: Event): void {
@@ -247,6 +292,24 @@ export class ConnectionTab implements TabComponent {
     return true;
   }
 
+  /** Pick the CA file: relative to the project when it is inside it, so the committed connection works for everyone. */
+  protected async browseCa(): Promise<void> {
+    const workspacePath = untracked(this.app.activeWorkspace)?.path ?? '';
+    const { path } = await this.host.invoke<{ path: string | null }>(
+      'app.pickFile',
+      {
+        title: 'Choose the CA certificates (PEM)',
+        defaultPath: workspacePath || undefined,
+        filters: [
+          { name: 'PEM certificates', extensions: ['pem', 'crt', 'cer', 'ca-bundle'] },
+          { name: 'All files', extensions: ['*'] },
+        ],
+      },
+      null,
+    );
+    if (path) this.patch({ sslCa: relativeToWorkspace(path, workspacePath) });
+  }
+
   protected async browseFile(): Promise<void> {
     const workspacePath = untracked(this.app.activeWorkspace)?.path ?? '';
     const { path } = await this.host.invoke<{ path: string | null }>(
@@ -267,6 +330,11 @@ export class ConnectionTab implements TabComponent {
   protected async save(): Promise<void> {
     const conn = this.connection();
     const { password, clearPassword } = this.secret();
+    // The stored password would stay bound to the old settings and never be sent: say so now, not on the next connect.
+    if (this.passwordAgain()) {
+      this.toasts.notify(`${PASSWORD_AGAIN} to save them (or tick Remove stored password).`, 'error');
+      return;
+    }
     try {
       const name = conn.name.trim() || defaultName(conn);
       const stored = await this.host.invoke<DbConnectionSummary>('db.connection.save', {
@@ -313,7 +381,7 @@ export class ConnectionTab implements TabComponent {
       const current = this.connection().database;
       this.contextMenu.open(at, names.map((name) => ({ label: name, checked: name === current, testId: 'db-database-option', select: () => this.patch({ database: name }) })));
     } catch (err) {
-      this.databasesError.set(toErrorPayload(err).message);
+      this.databasesError.set(this.passwordAgain() && secretUnbound(err) ? `${PASSWORD_AGAIN} to list the databases.` : toErrorPayload(err).message);
     } finally {
       this.listingDatabases.set(false);
     }
@@ -332,7 +400,7 @@ export class ConnectionTab implements TabComponent {
       });
       this.testResult.set({ ok: true, message: `Connected to ${result.serverVersion} in ${result.latencyMs} ms` });
     } catch (err) {
-      this.testResult.set({ ok: false, message: toErrorPayload(err).message });
+      this.testResult.set({ ok: false, message: this.passwordAgain() && secretUnbound(err) ? `${PASSWORD_AGAIN} to test them.` : toErrorPayload(err).message });
     } finally {
       this.testing.set(false);
     }

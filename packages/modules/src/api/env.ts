@@ -1,4 +1,4 @@
-import { DYNAMIC_VARIABLE_HELP, QuiverError, buildVariableMap, defineVariableIn, newId, secretEnvName, setVariableValue, type Environment, type HostApi, type Variable, type WorkspaceApi } from '@quiver/core';
+import { DYNAMIC_VARIABLE_HELP, QuiverError, buildVariableMap, defineVariableIn, newId, secretEnvName, secretNamesIn, setVariableValue, variableSaveTouchesSecrets, type Environment, type HostApi, type Variable, type WorkspaceApi } from '@quiver/core';
 
 export const COLLECTIONS = {
   requests: 'requests',
@@ -19,8 +19,12 @@ function secretKey(envId: string, variableId: string): string {
 /**
  * Persist an environment. Secret values are encrypted with the OS keychain and kept in
  * `.quiver/local/secrets.json`; the committed environment file only carries an empty value.
+ * Returns the saved environment with its secrets masked when `mask` (what an agent gets back) or in plain text.
  */
-export async function saveEnvironment(ws: WorkspaceApi, host: HostApi, env: Environment): Promise<Environment> {
+export async function saveEnvironment(ws: WorkspaceApi, host: HostApi, env: Environment, mask: boolean): Promise<Environment> {
+  // On a case-insensitive disk (Windows, macOS) the file of `ABC` is that of `abc`: refused before anything is written.
+  const clash = await caseClash(ws, env.id);
+  if (clash) throw new QuiverError('INVALID_INPUT', `Environment id ${env.id} differs only in case from the existing environment ${clash}`);
   const secrets = await ws.store.readLocal<SecretsDoc>(SECRETS_DOC, {});
   const stripped: Environment = {
     ...env,
@@ -40,9 +44,44 @@ export async function saveEnvironment(ws: WorkspaceApi, host: HostApi, env: Envi
   for (const key of Object.keys(secrets)) {
     if (key.startsWith(`${env.id}/`) && !liveIds.has(key)) delete secrets[key];
   }
-  await ws.store.writeLocal(SECRETS_DOC, secrets);
+  // The environment first, so one the store refuses (a bad id) leaves the secrets file alone.
   await ws.store.put(COLLECTIONS.environments, stripped);
-  return hydrateEnvironment(stripped, secrets, host, false);
+  await ws.store.writeLocal(SECRETS_DOC, secrets);
+  return hydrateEnvironment(stripped, secrets, host, mask);
+}
+
+/** The id of an existing environment that equals `id` but for case, if any. */
+async function caseClash(ws: WorkspaceApi, id: string): Promise<string | undefined> {
+  const lower = id.toLowerCase();
+  return (await ws.store.list<Environment>(COLLECTIONS.environments)).find((e) => e.id !== id && e.id.toLowerCase() === lower)?.id;
+}
+
+/** The ids of the variables of an environment that have a secret stored on this machine. */
+function storedSecretIds(secrets: SecretsDoc, envId: string): Set<string> {
+  const prefix = `${envId}/`;
+  return new Set(Object.keys(secrets).filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length)));
+}
+
+/**
+ * Whether saving `env` would change a secret stored on this machine (drop, overwrite, un-secret,
+ * rebind or enable it): what an agent needs mutations for. Carrying the masked value back is not.
+ */
+export async function environmentSaveTouchesSecrets(ws: WorkspaceApi, env: Environment): Promise<boolean> {
+  // Another environment's file on a case-insensitive disk: its ciphers are not under this id's prefix.
+  if (await caseClash(ws, env.id)) return true;
+  const withCipher = storedSecretIds(await ws.store.readLocal<SecretsDoc>(SECRETS_DOC, {}), env.id);
+  if (!withCipher.size) return false;
+  const stored = await ws.store.get<Environment>(COLLECTIONS.environments, env.id);
+  return variableSaveTouchesSecrets(stored?.variables ?? [], withCipher, env.variables, MASK);
+}
+
+/** Whether giving `{{name}}` a value in an environment (the active one by default) overwrites a secret stored on this machine. */
+export async function variableOverwritesSecret(ws: WorkspaceApi, name: string, environmentId?: string): Promise<boolean> {
+  const envId = environmentId ?? (await getActiveEnvironmentId(ws));
+  const env = envId ? await ws.store.get<Environment>(COLLECTIONS.environments, envId) : undefined;
+  // The row setVariableValue and defineVariableIn change: the last enabled one with that key.
+  const row = env?.variables.filter((v) => v.enabled && v.key.trim() === name).pop();
+  return Boolean(env && row && storedSecretIds(await ws.store.readLocal<SecretsDoc>(SECRETS_DOC, {}), env.id).has(row.id));
 }
 
 function hydrateEnvironment(env: Environment, secrets: SecretsDoc, host: HostApi, mask: boolean): Environment {
@@ -63,6 +102,9 @@ function safeDecrypt(host: HostApi, cipher: string, env: Environment, v: Variabl
   try {
     return host.secrets.decrypt(cipher);
   } catch (err) {
+    // A value not encrypted on this machine (it came with the project) is no secret of the user's: treated as unset,
+    // so the editor shows it empty for the user to enter again.
+    if (err instanceof QuiverError && (err.details as { reason?: unknown } | undefined)?.reason === 'not-encrypted-here') return '';
     // A host that cannot read this machine's secrets says so, rather than sending an empty value.
     if (err instanceof QuiverError && err.code === 'SECRET_UNAVAILABLE') {
       throw new QuiverError('SECRET_UNAVAILABLE', `The secret variable "${v.key}" of environment "${env.name}" is encrypted for the Quiver app on this machine. ${err.message} Pass it as ${secretEnvName(v.key)}.`);
@@ -71,14 +113,14 @@ function safeDecrypt(host: HostApi, cipher: string, env: Environment, v: Variabl
   }
 }
 
-export async function getEnvironment(ws: WorkspaceApi, host: HostApi, id: string, mask = false): Promise<Environment | undefined> {
+export async function getEnvironment(ws: WorkspaceApi, host: HostApi, id: string, mask: boolean): Promise<Environment | undefined> {
   const env = await ws.store.get<Environment>(COLLECTIONS.environments, id);
   if (!env) return undefined;
   const secrets = await ws.store.readLocal<SecretsDoc>(SECRETS_DOC, {});
   return hydrateEnvironment(env, secrets, host, mask);
 }
 
-export async function listEnvironments(ws: WorkspaceApi, host: HostApi, mask = false): Promise<Environment[]> {
+export async function listEnvironments(ws: WorkspaceApi, host: HostApi, mask: boolean): Promise<Environment[]> {
   const envs = await ws.store.list<Environment>(COLLECTIONS.environments);
   const secrets = await ws.store.readLocal<SecretsDoc>(SECRETS_DOC, {});
   return envs.map((e) => hydrateEnvironment(e, secrets, host, mask)).sort((a, b) => a.name.localeCompare(b.name));
@@ -105,7 +147,7 @@ export async function resolveVariableMap(ws: WorkspaceApi, host: HostApi, enviro
   const envId = environmentId === undefined ? await getActiveEnvironmentId(ws) : environmentId;
   const layers: Variable[][] = [host.config.get().globalVariables];
   if (envId) {
-    const env = await getEnvironment(ws, host, envId);
+    const env = await getEnvironment(ws, host, envId, false);
     if (env) layers.push(env.variables);
   }
   return buildVariableMap(layers);
@@ -114,8 +156,42 @@ export async function resolveVariableMap(ws: WorkspaceApi, host: HostApi, enviro
 /** The values of the secret variables a request sent with this environment can resolve: what must never be written down in plain text. */
 export async function secretVariableValues(ws: WorkspaceApi, host: HostApi, environmentId?: string | null): Promise<string[]> {
   const envId = environmentId === undefined ? await getActiveEnvironmentId(ws) : environmentId;
-  const env = envId ? await getEnvironment(ws, host, envId) : undefined;
+  const env = envId ? await getEnvironment(ws, host, envId, false) : undefined;
   return [...host.config.get().globalVariables, ...(env?.variables ?? [])].filter((v) => v.enabled && v.secret && v.value).map((v) => v.value);
+}
+
+/**
+ * The values of every secret variable of the workspace, in all its environments, and the global secret variables: what
+ * is scrubbed from what agents read. Not only the active environment's: an agent can switch environments (or to none)
+ * and must not read another environment's secrets unmasked. One that cannot be decrypted here is left out.
+ */
+export async function agentSecretValues(ws: WorkspaceApi, host: HostApi): Promise<string[]> {
+  const out = host.config.get().globalVariables.filter((v) => v.enabled && v.secret && v.value).map((v) => v.value);
+  const secrets = await ws.store.readLocal<SecretsDoc>(SECRETS_DOC, {}).catch(() => ({}) as SecretsDoc);
+  for (const env of await ws.store.list<Environment>(COLLECTIONS.environments).catch(() => [] as Environment[])) {
+    for (const v of env.variables ?? []) {
+      if (!v.secret) continue;
+      try {
+        const value = hydrateEnvironment({ ...env, variables: [v] }, secrets, host, false).variables[0]?.value;
+        if (value) out.push(value);
+      } catch {
+        // Encrypted for another machine: not readable here, so not sent from here either.
+      }
+    }
+  }
+  return [...new Set(out)];
+}
+
+/**
+ * The names `{{name}}` resolves to a secret for, with this environment (the active one when undefined, none with
+ * null): those whose winning enabled row, global variables then the environment as resolveVariableMap layers them,
+ * is secret and not empty. A secret the environment shadows with a plain row is not one.
+ */
+export async function secretVariableNames(ws: WorkspaceApi, host: HostApi, environmentId?: string | null): Promise<Set<string>> {
+  const envId = environmentId === undefined ? await getActiveEnvironmentId(ws) : environmentId;
+  // Masked: a stored secret reads as the mask, not empty, and nothing is decrypted to learn that.
+  const env = envId ? await getEnvironment(ws, host, envId, true) : undefined;
+  return secretNamesIn([host.config.get().globalVariables, env?.variables ?? []]);
 }
 
 export const ACTIVE_ENVIRONMENT_STATE_KEY = ACTIVE_ENV_KEY;
@@ -172,17 +248,21 @@ export async function variableSource(ws: WorkspaceApi, host: HostApi, name: stri
  */
 export async function setResolvedVariable(ws: WorkspaceApi, host: HostApi, name: string, value: string): Promise<{ name: string; source: 'environment' | 'global' }> {
   const envId = await getActiveEnvironmentId(ws);
-  const env = envId ? await getEnvironment(ws, host, envId) : undefined;
+  // Masked: the save keeps the secrets this does not change.
+  const env = envId ? await getEnvironment(ws, host, envId, true) : undefined;
   const envRows = env && setVariableValue(env.variables, name, value);
   if (env && envRows) {
-    await saveEnvironment(ws, host, { ...env, variables: envRows });
+    await saveEnvironment(ws, host, { ...env, variables: envRows }, true);
     return { name, source: 'environment' };
   }
-  const globalRows = setVariableValue(host.config.get().globalVariables, name, value);
-  if (globalRows) {
-    await host.config.update({ globalVariables: globalRows });
-    return { name, source: 'global' };
-  }
+  // Decided on the global variables as they are on disk at the write, so one changed meanwhile is kept.
+  let found = false;
+  await host.config.update(({ globalVariables }) => {
+    const rows = setVariableValue(globalVariables, name, value);
+    found = Boolean(rows);
+    return rows ? { globalVariables: rows } : {};
+  });
+  if (found) return { name, source: 'global' };
   throw new QuiverError('NOT_FOUND', `No variable named ${name} in the active environment or the global variables`);
 }
 
@@ -203,11 +283,11 @@ export async function defineVariable(
 ): Promise<{ name: string; target: VariableTarget; environmentName?: string }> {
   if (target.kind === 'global') {
     if (secret) throw new QuiverError('INVALID_INPUT', 'Global variables are stored in plain config; keep secrets in an environment');
-    await host.config.update({ globalVariables: defineVariableIn(host.config.get().globalVariables, name, value, newId()) });
+    await host.config.update(({ globalVariables }) => ({ globalVariables: defineVariableIn(globalVariables, name, value, newId()) }));
     return { name, target };
   }
-  const env = await getEnvironment(ws, host, target.id);
+  const env = await getEnvironment(ws, host, target.id, true);
   if (!env) throw new QuiverError('NOT_FOUND', `Environment ${target.id} not found`);
-  await saveEnvironment(ws, host, { ...env, variables: defineVariableIn(env.variables, name, value, newId(), secret) });
+  await saveEnvironment(ws, host, { ...env, variables: defineVariableIn(env.variables, name, value, newId(), secret) }, true);
   return { name, target, environmentName: env.name };
 }

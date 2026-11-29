@@ -1,10 +1,13 @@
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { app } from 'electron';
 import { CLI_EXIT, CLI_TOKEN_HEADER, keyValue, newApiRequest, newCollection, newEnvironment, type ApiRun, type Check, type Environment, type GitStatus, type RealtimeConnectionSummary, type TodoItem, type WorkspaceInfo } from '@quiver/core';
 import { runToEnd } from '@quiver/core/node';
+import { CliAccess } from '../../cli-access';
 import { CLI_ENDPOINT_FILE, CLI_TOKEN_FILE, type CliEndpointInfo } from '../../cli-files';
 import { definePart } from '../part';
 
@@ -223,7 +226,10 @@ export default definePart({
     const agentRelay = await viaApiClient(CLI_TOKEN_HEADER, 'mcp');
     const agentRelayUpper = await viaApiClient(CLI_TOKEN_HEADER.toUpperCase(), 'mcp');
     const userRelay = await viaApiClient(CLI_TOKEN_HEADER, 'ui');
-    const relayRefused = (r: Awaited<ReturnType<typeof viaApiClient>>) => !r.ok && r.error.code === 'INVALID_INPUT' && r.error.message.includes(CLI_TOKEN_HEADER);
+    // The user's send is refused for the header itself. A read-only agent's is refused sooner: a credential header to
+    // an origin the user never sent one to needs permission (secret origins), so it never reaches that check.
+    const relayRefused = (r: Awaited<ReturnType<typeof viaApiClient>>) =>
+      !r.ok && ((r.error.code === 'INVALID_INPUT' && r.error.message.includes(CLI_TOKEN_HEADER)) || r.error.code === 'MUTATION_BLOCKED');
     check(
       'cli: the API client never sends the command line token, so an agent cannot relay calls to the endpoint through api.request.send',
       relayRefused(agentRelay) && relayRefused(agentRelayUpper) && relayRefused(userRelay),
@@ -267,6 +273,71 @@ export default definePart({
       unreachable.code === CLI_EXIT.unreachable && unreachable.stderr.includes('not running') && auto.code === 0 && auto.stdout.length > 0,
       { unreachable: [unreachable.code, unreachable.stderr], auto: [auto.code, auto.stdout.slice(0, 80), auto.stderr] },
     );
+
+    // A stale endpoint file (a crashed run) naming a port an impostor took: the impostor answers /health as Quiver but
+    // cannot prove it holds the token, so it never gets the token or the command; a bad port is not even tried.
+    {
+      const stale = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-cli-stale-'));
+      const staleToken = 'f'.repeat(64);
+      const heard: { method?: string; url?: string; token: boolean; body: string }[] = [];
+      const impostor = createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => (body += c));
+        req.on('end', () => {
+          heard.push({ method: req.method, url: req.url, token: JSON.stringify(req.headers).includes(staleToken), body });
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(req.url?.startsWith('/health') ? JSON.stringify({ ok: true, name: 'quiver', version: 'x', proof: '0'.repeat(64) }) : '{"ok":true,"result":[]}');
+        });
+      });
+      await new Promise<void>((resolve) => impostor.listen(0, '127.0.0.1', resolve));
+      const impostorPort = (impostor.address() as AddressInfo).port;
+      try {
+        await fs.writeFile(path.join(stale, CLI_TOKEN_FILE), staleToken);
+        const writeEndpoint = (port: unknown, pid: number) => fs.writeFile(path.join(stale, CLI_ENDPOINT_FILE), JSON.stringify({ port, url: `http://127.0.0.1:${port}/cli`, pid, version: 'x' }));
+        await writeEndpoint(impostorPort, process.pid);
+        const toImpostor = await quiver(['--user-data-dir', stale, '--json', 'todo.list', '--workspace', folder]);
+        await writeEndpoint(70000, process.pid);
+        const badPort = await quiver(['--user-data-dir', stale, '--json', 'todo.list', '--workspace', folder]);
+        check(
+          'cli: a stale endpoint file naming a port an impostor answers on gets the impostor no token and no command, and a bad port is refused',
+          toImpostor.code === CLI_EXIT.unreachable &&
+            toImpostor.stderr.includes('could not prove') &&
+            heard.length === 1 &&
+            heard[0].method === 'GET' &&
+            /^\/health\?challenge=[0-9a-f]{32}$/.test(heard[0].url ?? '') &&
+            !heard.some((h) => h.token || h.body.includes('todo')) &&
+            badPort.code === CLI_EXIT.unreachable,
+          { toImpostor: [toImpostor.code, toImpostor.stderr], heard, badPort: [badPort.code, badPort.stderr] },
+        );
+        // A /health that redirects is not followed: whatever it points at never hears from the command line.
+        {
+          const redirector = createServer((req, res) => res.writeHead(302, { location: `http://127.0.0.1:${impostorPort}${req.url ?? '/health'}` }).end());
+          await new Promise<void>((resolve) => redirector.listen(0, '127.0.0.1', resolve));
+          try {
+            const heardBefore = heard.length;
+            await writeEndpoint((redirector.address() as AddressInfo).port, process.pid);
+            const redirected = await quiver(['--user-data-dir', stale, '--json', 'todo.list', '--workspace', folder]);
+            check('cli: a /health probe that redirects is not followed', redirected.code === CLI_EXIT.unreachable && heard.length === heardBefore, { redirected: [redirected.code, redirected.stderr], heard: heard.slice(heardBefore) });
+          } finally {
+            redirector.close();
+          }
+        }
+        // The app removes an endpoint file whose pid is gone (at start and when it cannot listen); a live pid keeps its file.
+        const gone = spawn(process.execPath, ['-e', ''], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: 'ignore', windowsHide: true });
+        const deadPid = await new Promise<number>((resolve) => gone.on('close', () => resolve(gone.pid ?? 0)));
+        const access = new CliAccess(stale, 'x');
+        await writeEndpoint(impostorPort, process.pid);
+        await access.cleanStale();
+        const liveKept = await fs.stat(path.join(stale, CLI_ENDPOINT_FILE)).then(() => true, () => false);
+        await writeEndpoint(impostorPort, deadPid);
+        await access.cleanStale();
+        const deadRemoved = await fs.stat(path.join(stale, CLI_ENDPOINT_FILE)).then(() => false, () => true);
+        check('cli: an endpoint file whose pid is gone is cleaned up, one whose pid runs is kept', deadPid > 0 && liveKept && deadRemoved, { deadPid, liveKept, deadRemoved });
+      } finally {
+        impostor.close();
+        await fs.rm(stale, { recursive: true, force: true }).catch(() => {});
+      }
+    }
 
     // ---------- headless mode ----------
 

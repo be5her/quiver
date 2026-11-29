@@ -39,7 +39,7 @@ export async function headless(dataDir: string, secretsFile: string | undefined,
     if (!file || typeof file !== 'object' || Array.isArray(file)) throw new CliUsageError(`--secrets ${secretsFile} must hold a JSON object of name to value`);
   }
   await fs.mkdir(dataDir, { recursive: true });
-  const host = new Host({ userDataDir: dataDir, version, secrets: headlessSecrets(file), broadcast: () => {}, serve: false });
+  const host = new Host({ userDataDir: dataDir, version, secrets: headlessSecrets(file), broadcast: () => {}, serve: false, autoRun: false });
   await host.start();
   return {
     mode: 'headless',

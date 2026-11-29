@@ -1,3 +1,5 @@
+import { QuiverError } from './errors';
+import { isSignInUrl, signInUrlRefused } from './external-url';
 import type { OAuth2Auth } from './models/api';
 
 /** A token as Quiver keeps it. Times are epoch milliseconds. */
@@ -27,13 +29,15 @@ export function oauthIdentity(auth: Pick<OAuth2Auth, 'grant' | 'tokenUrl' | 'cli
 /** The authorize page URL for the authorization code grant. */
 export function authorizeUrl(auth: Pick<OAuth2Auth, 'authUrl' | 'clientId' | 'scopes' | 'audience'>, params: { redirectUri: string; state: string; codeChallenge?: string }): string {
   const base = auth.authUrl?.trim();
-  if (!base) throw new Error('The authorization code grant needs the authorize URL');
+  if (!base) throw new QuiverError('INVALID_INPUT', 'The authorization code grant needs the authorize URL');
   let url: URL;
   try {
     url = new URL(base);
   } catch {
-    throw new Error(`The authorize URL ${base} is not a URL`);
+    throw new QuiverError('INVALID_INPUT', `The authorize URL ${base} is not a URL`);
   }
+  // The page asks for a password: over http on the network it can be read and replaced on the way.
+  if (!isSignInUrl(url.href)) throw new QuiverError('INVALID_INPUT', signInUrlRefused(`The authorize URL ${base}`), { reason: 'sign-in-not-https' });
   url.searchParams.set('response_type', 'code');
   url.searchParams.set('client_id', auth.clientId.trim());
   url.searchParams.set('redirect_uri', params.redirectUri);

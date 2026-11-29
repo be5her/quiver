@@ -96,6 +96,8 @@ const fetch = defineCommand({
   description:
     "Downloads new commits and branches from a remote (default: the current branch's remote) and prunes deleted remote branches. Only remote-tracking refs change; local branches and files are untouched. remote must be one of the repository's configured remotes, not a URL or a folder.",
   scope: 'workspace',
+  // Network git an agent could aim at any configured remote (its credentials, its transport): gated like pull and push.
+  mutating: true,
   input: GitRemoteInputSchema.pick({ remote: true }),
   handler: async ({ remote }, ctx): Promise<local.GitRemoteResult> => {
     const ws = workspace(ctx);
@@ -237,7 +239,39 @@ const push = defineCommand({
   },
 });
 
-export const localCommands: CommandDefinition[] = [status, branchList, log, diff, show, fetch, checkout, branchCreate, stage, unstage, commit, pull, push];
+const configStatus = defineCommand({
+  id: 'git.config.status',
+  title: 'Git config trust',
+  description:
+    "The workspace repository's own git settings that make git run a command (a filter, fsmonitor, a credential helper, hooks, an ssh command, includes and the like), from its local and worktree config and its initialised submodules', and whether they are trusted on this machine. While they are not, every other git command fails with details.reason \"untrusted-git-config\". Empty entries in most repositories.",
+  scope: 'workspace',
+  input: z.object({}),
+  handler: async (_i, ctx): Promise<local.GitConfigTrustStatus> => {
+    if (!ctx.workspace) throw new QuiverError('NO_WORKSPACE', 'Open a workspace first');
+    return local.configTrustStatus(ctx.workspace, ctx.host);
+  },
+});
+
+const configTrust = defineCommand({
+  id: 'git.config.trust',
+  title: 'Trust this repository',
+  description:
+    "Trusts the commands the workspace repository's own git config defines, as they are now, on this machine, so Quiver's git commands run there. Any change to them asks again. Only the user can: refused for agents.",
+  scope: 'workspace',
+  hidden: true,
+  input: z.object({}),
+  handler: async (_i, ctx): Promise<local.GitConfigTrustStatus> => {
+    if (!ctx.workspace) throw new QuiverError('NO_WORKSPACE', 'Open a workspace first');
+    if (ctx.caller === 'mcp') throw new QuiverError('INVALID_INPUT', 'Only the user can trust a repository, in the Git view or with the quiver command line', { reason: 'hidden' });
+    const ws = ctx.workspace;
+    const entries = await local.trustConfig(ws, ctx.host);
+    await local.ensureWatcher(ws, ctx.host);
+    changed(ctx, ws, 'status', 'branches', 'stashes', 'worktrees');
+    return { entries, trusted: true };
+  },
+});
+
+export const localCommands: CommandDefinition[] = [status, branchList, log, diff, show, fetch, checkout, branchCreate, stage, unstage, commit, pull, push, configStatus, configTrust];
 
 /** The repository watcher's lifecycle, spread into the git module. */
 export const localLifecycle = {

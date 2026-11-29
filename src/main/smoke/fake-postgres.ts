@@ -1,4 +1,5 @@
 import { createServer, type Socket } from 'node:net';
+import { TLSSocket } from 'node:tls';
 
 /**
  * Just enough of PostgreSQL's wire protocol for the database picker, the schemas in the tree and a table's details: a
@@ -6,10 +7,14 @@ import { createServer, type Socket } from 'node:net';
  * public alone by default) as plain queries, and the catalog queries behind db.schema.table as prepared ones, about one
  * table, whichever is asked for. `missing` databases answer 3D000 (does not exist), `denied` ones 42501. Columns carry
  * the type a real server gives them: `array_agg` of a `name` column is `name[]` unless cast, which pg leaves as the
- * text `{a,b}`.
+ * text `{a,b}`. A table's rows (db.table.rows: `SELECT * FROM …`, its COUNT and its estimate) come back only as prepared
+ * statements, the way a real server refuses more than one statement in one. `seen.queries` has every query with the
+ * protocol it came by: `simple` (Query, any number of statements) or `extended` (Parse, exactly one). With `tls` (a key
+ * and certificate) an SSLRequest is answered `S` and the rest runs over TLS; `seen.tls` counts those handshakes begun.
+ * Without it the SSLRequest is answered `N`.
  */
-export async function startFakePostgres(options: { password: string; databases: string[]; schemas?: string[]; missing?: string[]; denied?: string[] }) {
-  const seen: { connects: { database: string; user: string }[]; passwords: string[] } = { connects: [], passwords: [] };
+export async function startFakePostgres(options: { password: string; databases: string[]; schemas?: string[]; missing?: string[]; denied?: string[]; tls?: { key: Buffer; cert: Buffer } }) {
+  const seen: { connects: { database: string; user: string }[]; passwords: string[]; queries: { mode: 'simple' | 'extended'; sql: string }[]; tls: number } = { connects: [], passwords: [], queries: [], tls: 0 };
   const sockets = new Set<Socket>();
 
   const message = (type: string, body: Buffer) => {
@@ -87,6 +92,10 @@ export async function startFakePostgres(options: { password: string; databases: 
         ['items_order_fk', 'public', 'items', 'public', 'orders', '{tenant_id,order_id}', '{tenant_id,id}', 'f'],
       ]);
     }
+    // A table's rows: two of them, one matching any filter (the fake does not evaluate it).
+    if (/^SELECT \* FROM /.test(sql)) return resultSet([['id', TEXT], ['name', TEXT]], [['1', 'Ada']]);
+    if (/^SELECT COUNT\(\*\) FROM /.test(sql)) return resultSet([['count', TEXT]], [['1']]);
+    if (/^SELECT reltuples FROM pg_class/.test(sql)) return resultSet([['reltuples', TEXT]], [['2']]);
     return null;
   };
 
@@ -98,11 +107,23 @@ export async function startFakePostgres(options: { password: string; databases: 
     let started = false;
     let database = '';
     let prepared = '';
+    /** Where the protocol runs: the socket, or the TLS socket over it once the client asked for TLS. */
+    let io: Socket = socket;
 
     const startup = (body: Buffer) => {
       const code = body.readInt32BE(0);
-      // SSLRequest: no TLS here; the client carries on in plain text or gives up.
-      if (code === 80877103) return void socket.write('N');
+      // SSLRequest: TLS when the fake has a certificate, otherwise no and the client carries on in plain text or gives up.
+      if (code === 80877103) {
+        if (!options.tls) return void io.write('N');
+        socket.removeListener('data', onData);
+        socket.write('S');
+        seen.tls++;
+        const secure = new TLSSocket(socket, { isServer: true, key: options.tls.key, cert: options.tls.cert });
+        secure.on('error', () => {});
+        secure.on('data', onData);
+        io = secure;
+        return 'upgraded';
+      }
       started = true;
       const parts = body.subarray(4).toString('utf8').split('\0');
       const params = new Map<string, string>();
@@ -110,42 +131,45 @@ export async function startFakePostgres(options: { password: string; databases: 
       database = params.get('database') ?? params.get('user') ?? '';
       seen.connects.push({ database, user: params.get('user') ?? '' });
       // AuthenticationCleartextPassword.
-      socket.write(message('R', int32(3)));
+      io.write(message('R', int32(3)));
     };
 
     const authenticated = () => {
-      if (options.missing?.includes(database)) return void socket.end(failure('3D000', `database "${database}" does not exist`));
-      if (options.denied?.includes(database)) return void socket.end(failure('42501', `permission denied for database "${database}"`));
-      socket.write(Buffer.concat([message('R', int32(0)), ready]));
+      if (options.missing?.includes(database)) return void io.end(failure('3D000', `database "${database}" does not exist`));
+      if (options.denied?.includes(database)) return void io.end(failure('42501', `permission denied for database "${database}"`));
+      io.write(Buffer.concat([message('R', int32(0)), ready]));
     };
 
     const handle = (type: string, body: Buffer) => {
       if (type === 'p') {
         const password = body.toString('utf8').replace(/\0$/, '');
         seen.passwords.push(password);
-        if (password !== options.password) return void socket.end(failure('28P01', 'password authentication failed'));
+        if (password !== options.password) return void io.end(failure('28P01', 'password authentication failed'));
         return authenticated();
       }
       if (type === 'Q') {
-        const sql = body.toString('utf8');
-        if (/pg_database/.test(sql)) return void socket.write(rows('datname', options.databases));
-        if (/FROM pg_namespace/.test(sql)) return void socket.write(rows('nspname', options.schemas ?? ['public']));
-        if (/version\(\)/.test(sql)) return void socket.write(rows('version', ['PostgreSQL 16.0-fake']));
-        return void socket.write(Buffer.concat([failure('42601', `The fake does not know: ${sql}`), ready]));
+        const sql = body.toString('utf8').replace(/\0$/, '');
+        seen.queries.push({ mode: 'simple', sql });
+        if (/FROM pg_type/.test(sql)) return void io.write(Buffer.concat([resultSet([['oid', TEXT], ['typname', TEXT]], [['25', 'text']]), ready]));
+        if (/pg_database/.test(sql)) return void io.write(rows('datname', options.databases));
+        if (/FROM pg_namespace/.test(sql)) return void io.write(rows('nspname', options.schemas ?? ['public']));
+        if (/version\(\)/.test(sql)) return void io.write(rows('version', ['PostgreSQL 16.0-fake']));
+        return void io.write(Buffer.concat([failure('42601', `The fake does not know: ${sql}`), ready]));
       }
       // A prepared statement: Parse, Bind, Describe, Execute, Sync. The row description goes out with the rows.
       if (type === 'P') {
         const nameEnd = body.indexOf(0);
         prepared = body.subarray(nameEnd + 1, body.indexOf(0, nameEnd + 1)).toString('utf8');
-        return void socket.write(message('1', Buffer.alloc(0)));
+        seen.queries.push({ mode: 'extended', sql: prepared });
+        return void io.write(message('1', Buffer.alloc(0)));
       }
-      if (type === 'B') return void socket.write(message('2', Buffer.alloc(0)));
-      if (type === 'E') return void socket.write(catalog(prepared) ?? failure('42601', `The fake does not know: ${prepared}`));
-      if (type === 'S') return void socket.write(ready);
-      if (type === 'X') socket.end();
+      if (type === 'B') return void io.write(message('2', Buffer.alloc(0)));
+      if (type === 'E') return void io.write(catalog(prepared) ?? failure('42601', `The fake does not know: ${prepared}`));
+      if (type === 'S') return void io.write(ready);
+      if (type === 'X') io.end();
     };
 
-    socket.on('data', (chunk) => {
+    const onData = (chunk: Buffer | string) => {
       buffer = Buffer.concat([buffer, chunk as Buffer]);
       for (;;) {
         if (!started) {
@@ -154,7 +178,7 @@ export async function startFakePostgres(options: { password: string; databases: 
           if (buffer.length < length) return;
           const body = buffer.subarray(4, length);
           buffer = buffer.subarray(length);
-          startup(body);
+          if (startup(body) === 'upgraded') return;
         } else {
           if (buffer.length < 5) return;
           const length = buffer.readInt32BE(1);
@@ -165,7 +189,8 @@ export async function startFakePostgres(options: { password: string; databases: 
           handle(type, body);
         }
       }
-    });
+    };
+    socket.on('data', onData);
   });
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

@@ -1,9 +1,11 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { parseConnectionUrl } from '@quiver/core';
+import { INSECURE_REFUSAL, parseConnectionUrl, sqlLiteral } from '@quiver/core';
 import type { DbConnectionSummary, DbExportResult, DbSchemaMatch, DbTableApplyResult, DbTableColumns, DbConnectionTest, DbHistoryEntry, DbQueryResult, DbTable, DbTableDetail, RedisInfo, DbTableRows, RedisKeyDetail, RedisScanResult, SavedQuery } from '@quiver/core';
+import { SMOKE_CERTS } from '../fake-network';
 import { startFakePostgres } from '../fake-postgres';
-import { definePart, until } from '../part';
+import { startFakeRedis } from '../fake-redis';
+import { askedOutcome, definePart, outcomeOf, pullChange, scratchProject, secretBindings, until, type Outcome } from '../part';
 
 export default definePart({
   name: 'db',
@@ -17,6 +19,76 @@ export default definePart({
     check('db: sqlite connection saved', sqlite.kind === 'sqlite' && sqlite.hasPassword === false && sqlite.file === 'data/smoke.db');
     const sqliteTest = await run<DbConnectionTest>('db.connection.test', { id: sqlite.id }, ws.id);
     check('db: sqlite connects', sqliteTest.ok && sqliteTest.serverVersion.startsWith('SQLite'), sqliteTest.serverVersion);
+
+    // An agent reads a tunnel command with the credentials of a URL in it masked; saving it back keeps the stored one.
+    {
+      const tunnel = await run<DbConnectionSummary>('db.connection.save', { connection: { kind: 'redis', name: 'smoke masked tunnel', access: { type: 'command', command: 'tunnel --via https://u:db-cmd-pw-1@bastion.test {port}' } } }, ws.id);
+      const agentGet = await host.invoke('db.connection.get', { id: tunnel.id }, { caller: 'mcp', workspaceId: ws.id });
+      const shownAccess = agentGet.ok ? (agentGet.result as DbConnectionSummary).access : null;
+      const file = path.join(folder, '.quiver', 'db-connections', `${tunnel.id}.json`);
+      const before = await fs.readFile(file, 'utf8').catch(() => '');
+      const back = await host.invoke('db.connection.save', { connection: { ...(agentGet.ok ? (agentGet.result as DbConnectionSummary) : {}), name: 'smoke masked tunnel renamed' } }, { caller: 'mcp', workspaceId: ws.id });
+      const after = await fs.readFile(file, 'utf8').catch(() => '');
+      check(
+        'db agent masks: db_connection_get masks URL credentials in a tunnel command, and an agent saving it back keeps the command',
+        shownAccess?.type === 'command' && shownAccess.command === 'tunnel --via https://u:••••••••@bastion.test {port}' && back.ok && !JSON.stringify(back.result).includes('db-cmd-pw-1') && before.includes('db-cmd-pw-1') && after.includes('db-cmd-pw-1') && after.includes('renamed'),
+        { shownAccess, back: back.ok || back.error, after: after.slice(0, 300) },
+      );
+      await run('db.connection.delete', { id: tunnel.id }, ws.id);
+    }
+
+    // A connection file written by hand (another key order, defaults left out): an agent's rename still keeps the
+    // credentials in its access, and an agent's save that changes the access names what the masks replaced.
+    {
+      const made = await run<DbConnectionSummary>('db.connection.save', { connection: { kind: 'redis', name: 'smoke hand-written', access: { type: 'command', command: 'tunnel --via https://u:db-hand-pw-1@bastion.test {port}' } } }, ws.id);
+      const file = path.join(folder, '.quiver', 'db-connections', `${made.id}.json`);
+      const written = JSON.parse(await fs.readFile(file, 'utf8')) as Record<string, unknown>;
+      const handWritten = { updatedAt: written.updatedAt, createdAt: written.createdAt, access: { command: 'tunnel --via https://u:db-hand-pw-1@bastion.test {port}', type: 'command' }, kind: 'redis', name: 'smoke hand-written', id: made.id };
+      await fs.writeFile(file, JSON.stringify(handWritten, null, 2));
+      const asAgent = { caller: 'mcp' as const, workspaceId: ws.id };
+      const shown = await host.invoke('db.connection.get', { id: made.id }, asAgent);
+      const renamed = await host.invoke('db.connection.save', { connection: { ...(shown.ok ? (shown.result as DbConnectionSummary) : {}), name: 'smoke hand-written renamed' } }, asAgent);
+      const afterRename = await fs.readFile(file, 'utf8');
+      check(
+        'db agent masks: an agent renaming a hand-written connection file (other key order, defaults left out) keeps the credentials in its access',
+        shown.ok && renamed.ok && afterRename.includes('db-hand-pw-1') && afterRename.includes('renamed') && !(renamed.result as { secretsDropped?: string[] }).secretsDropped,
+        { renamed: renamed.ok ? renamed.result : renamed.error, afterRename: afterRename.slice(0, 300) },
+      );
+      const permsBefore = host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...permsBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+      try {
+        const access = shown.ok ? (shown.result as DbConnectionSummary).access : null;
+        const changed = access?.type === 'command' ? { ...access, command: access.command.replace('bastion.test', 'other.test') } : access;
+        const repointed = await host.invoke('db.connection.save', { connection: { ...(shown.ok ? (shown.result as DbConnectionSummary) : {}), access: changed } }, asAgent);
+        check(
+          'db agent masks: an agent save that changes the access reports the credential the mask replaced (secretsDropped)',
+          repointed.ok && JSON.stringify((repointed.result as { secretsDropped?: string[] }).secretsDropped) === JSON.stringify(['access.command']) && !(await fs.readFile(file, 'utf8')).includes('db-hand-pw-1'),
+          repointed.ok ? repointed.result : repointed.error,
+        );
+      } finally {
+        await run('config.update', { patch: { mcp: { ...host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
+      }
+      await run('db.connection.delete', { id: made.id }, ws.id);
+    }
+
+    // db.schema.search reports unreachable connections in its result: their messages are scrubbed for agents with the
+    // secrets of every environment (not only the active one).
+    {
+      const secretHost = 'smoke-db-secret-host-4321.invalid';
+      const env = await run<{ id: string; name: string }>('api.environment.create', { name: 'smoke db inactive secrets' }, ws.id);
+      await run('api.environment.save', { environment: { ...env, variables: [{ id: 'h', key: 'dbHost', value: secretHost, enabled: true, secret: true }] } }, ws.id);
+      const unreachable = await run<DbConnectionSummary>('db.connection.save', { connection: { kind: 'mysql', name: 'smoke unreachable', host: secretHost, port: 3306 } }, ws.id);
+      const uiSearch = await run<{ errors: { message: string }[] }>('db.schema.search', { query: 'x', connectionId: unreachable.id }, ws.id);
+      const agentSearch = await host.invoke('db.schema.search', { query: 'x', connectionId: unreachable.id }, { caller: 'mcp', workspaceId: ws.id });
+      const agentErrors = agentSearch.ok ? (agentSearch.result as { errors: { message: string }[] }).errors : [];
+      check(
+        'db agent masks: db_schema_search scrubs the errors it reports with the secrets of every environment; the UI reads them as they are',
+        uiSearch.errors.some((e) => e.message.includes(secretHost)) && agentErrors.length === uiSearch.errors.length && !JSON.stringify(agentErrors).includes(secretHost),
+        { ui: uiSearch.errors, agent: agentSearch.ok ? agentErrors : agentSearch.error },
+      );
+      await run('db.connection.delete', { id: unreachable.id }, ws.id);
+      await run('api.environment.delete', { id: env.id }, ws.id);
+    }
     const seeded = await run<DbQueryResult[]>(
       'db.query.run',
       {
@@ -125,6 +197,29 @@ export default definePart({
       { csv: csv.text, md: md.text, inserts: inserts.text, jsonFile, exportedUsers },
     );
 
+    // An agent's export file: only inside the project and never under .quiver, checked with the extension added, before
+    // the connection is even opened (an unknown connection is not what fails) and before the user is asked. The user
+    // still exports anywhere.
+    {
+      const outsideBase = path.join(t.hooksFolder, `db-agent-export-${Date.now()}`);
+      const agentOutside = await outcomeOf(t, 'db.export', { connectionId: sqlite.id, format: 'csv', table: 'users', path: outsideBase }, 'mcp', true);
+      const agentNoConnection = await outcomeOf(t, 'db.export', { connectionId: 'no-such-connection', format: 'csv', query: 'SELECT 1', path: outsideBase }, 'mcp', true);
+      const agentQuiver = await outcomeOf(t, 'db.export', { connectionId: sqlite.id, format: 'json', table: 'users', path: '.quiver/db-queries/planted' }, 'mcp', true);
+      const askedOutside = await askedOutcome(t, 'db.export', { connectionId: sqlite.id, format: 'csv', table: 'users', path: outsideBase });
+      const agentInside = await outcomeOf(t, 'db.export', { connectionId: sqlite.id, format: 'csv', table: 'users', path: 'exports/agent' }, 'mcp', true);
+      const uiOutside = await outcomeOf(t, 'db.export', { connectionId: sqlite.id, format: 'csv', table: 'users', path: outsideBase });
+      const written = (p: string) => fs.stat(p).then(() => true, () => false);
+      check(
+        'db: an agent export outside the project or into .quiver is refused before any connection or prompt; inside it works, and the user still exports anywhere',
+        !agentOutside.ok && agentOutside.reason === 'path-refused' && !agentNoConnection.ok && agentNoConnection.reason === 'path-refused' && !agentQuiver.ok && agentQuiver.message?.includes('.quiver') === true &&
+          !askedOutside.ok && !askedOutside.asked && agentInside.ok && (await written(path.join(folder, 'exports', 'agent.csv'))) && !(await written(path.join(folder, '.quiver', 'db-queries', 'planted.json'))) &&
+          uiOutside.ok && (await written(`${outsideBase}.csv`)),
+        { agentOutside, agentNoConnection, agentQuiver, askedOutside, agentInside: agentInside.ok || agentInside.message, uiOutside: uiOutside.ok || uiOutside.message },
+      );
+      await fs.rm(`${outsideBase}.csv`, { force: true });
+      await fs.rm(path.join(folder, 'exports', 'agent.csv'), { force: true });
+    }
+
     // History filters, a transaction that is rolled back, and cancel on an engine that cannot be interrupted.
     const historyHits = await run<DbHistoryEntry[]>('db.history.list', { search: 'grace', limit: 50 }, ws.id);
     const historyFailed = await run<DbHistoryEntry[]>('db.history.list', { ok: false, limit: 50 }, ws.id);
@@ -214,6 +309,16 @@ export default definePart({
       JSON.stringify(grafanaOnDisk.access) === JSON.stringify({ type: 'grafana', grafanaUrl: fakeGrafana.url, datasourceUid: 'redis-smoke', datasourceName: 'Redis-Smoke' }) && grafanaRedis.hasPassword === false,
       grafanaOnDisk.access,
     );
+    // An agent pointing it at another Grafana would have the user's next sign-in open there: that needs mutations.
+    {
+      const agentMove = await outcome('db.connection.save', { connection: { id: grafanaRedis.id, kind: 'redis', name: 'grafana redis', access: { ...grafanaAccess('redis-smoke', 'Redis-Smoke'), grafanaUrl: 'https://grafana.example.invalid' } } }, 'mcp');
+      const agentSame = await outcome('db.connection.save', { connection: { id: grafanaRedis.id, kind: 'redis', name: 'grafana redis', access: grafanaAccess('redis-smoke', 'Redis-Smoke') } }, 'mcp');
+      check(
+        'db: an agent moving a Redis-through-Grafana connection to another Grafana needs mutations (the same address does not)',
+        !agentMove.ok && agentMove.code === 'MUTATION_BLOCKED' && agentSame.ok,
+        { agentMove: said(agentMove), agentSame: said(agentSame) },
+      );
+    }
     const sqlViaGrafana = await outcome('db.connection.save', { connection: { kind: 'postgres', name: 'x', access: grafanaAccess('redis-smoke', 'Redis-Smoke') } });
     const indexViaGrafana = await outcome('db.connection.save', { connection: { kind: 'redis', name: 'x', dbIndex: 2, access: grafanaAccess('redis-smoke', 'Redis-Smoke') } });
     check(
@@ -246,6 +351,17 @@ export default definePart({
       agentSources.ok ? sources : said(agentSources),
     );
 
+    // A password left stored from before the connection went through Grafana (unbound: written straight into the local
+    // file) is not one the Grafana driver takes, so it neither locks the connection nor is checked against a binding.
+    {
+      const secretsFile = path.join(folder, '.quiver', 'local', 'db-secrets.json');
+      const before = await fs.readFile(secretsFile, 'utf8').catch(() => '{}');
+      await fs.writeFile(secretsFile, JSON.stringify({ ...(JSON.parse(before) as Record<string, string>), [grafanaRedis.id]: host.api.secrets.encrypt('leftover') }, null, 2));
+      await run('db.connection.disconnect', { id: grafanaRedis.id }, ws.id);
+      const leftover = await outcome('db.connection.test', { id: grafanaRedis.id });
+      await fs.writeFile(secretsFile, before);
+      check('db: a leftover stored password does not lock a Redis connection through Grafana, which takes none', leftover.ok, said(leftover));
+    }
     const grafanaTest = await run<DbConnectionTest>('db.connection.test', { id: grafanaRedis.id }, ws.id);
     check('db: through Grafana the test runs PING and INFO through the data source', grafanaTest.serverVersion === 'Redis 7.2.0-fake via Grafana (Redis-Smoke)', grafanaTest.serverVersion);
     const awkward = 'line one\nline "two" it\'s $HOME';
@@ -523,6 +639,251 @@ export default definePart({
       { agentById: said(agentById), agentElsewhere: said(agentElsewhere) },
     );
 
+    // A stored password is bound on this machine to the address the user saved it for: a pull that points the committed
+    // connection at another server (here another fake PostgreSQL) does not take it along, for anyone, until it is typed again.
+    {
+      const other = await startFakePostgres({ password: 'pg-secret', databases: ['app'] });
+      try {
+        const unbound = (o: Outcome, why: RegExp) => !o.ok && o.code === 'AUTH_REQUIRED' && o.reason === 'secret-unbound' && why.test(o.message ?? '');
+        const bound = await run<DbConnectionSummary>('db.connection.save', { connection: { ...pgDraft('app'), name: 'bound postgres' }, password: 'pg-secret' }, ws.id);
+        const boundOnSave = (await secretBindings(t, 'db-secret')).includes(bound.id);
+        const before = await outcomeOf(t, 'db.connection.test', { id: bound.id });
+        const pulled = await pullChange(t, 'db-connections', bound.id, { port: other.port }, async () => (await run<DbConnectionSummary>('db.connection.get', { id: bound.id }, ws.id)).port === other.port);
+        const afterPull = await outcomeOf(t, 'db.schema.tables', { connectionId: bound.id });
+        const agentAfterPull = await outcomeOf(t, 'db.connection.test', { id: bound.id }, 'mcp');
+        const formAfterPull = await outcomeOf(t, 'db.connection.databases', { connection: { ...pgDraft('app'), port: other.port, id: bound.id, name: 'bound postgres' } });
+        const dialledAfterPull = other.seen.connects.length;
+        // The user saves the new address but leaves the password field as it is: the binding stays where it was.
+        await run('db.connection.save', { connection: { ...pgDraft('app'), id: bound.id, name: 'bound postgres', port: other.port } }, ws.id);
+        const keptStored = await outcomeOf(t, 'db.connection.test', { id: bound.id });
+        // An agent with mutations allowed saves a password: it is stored, but it binds nothing.
+        const agentSave = await outcomeOf(t, 'db.connection.save', { connection: { ...pgDraft('app'), id: bound.id, name: 'bound postgres', port: other.port }, password: 'pg-secret' }, 'mcp', true);
+        const afterAgentSave = await outcomeOf(t, 'db.connection.test', { id: bound.id });
+        const dialledBeforeReentry = other.seen.connects.length;
+        await run('db.connection.save', { connection: { ...pgDraft('app'), id: bound.id, name: 'bound postgres', port: other.port }, password: 'pg-secret' }, ws.id);
+        const reentered = await outcomeOf(t, 'db.connection.test', { id: bound.id });
+        check(
+          'db: a stored password goes only to the address it was saved for: after a pulled change of address the next use, by the UI or an agent, is refused (secret-unbound) and nothing is dialled; saving the new address without the password or an agent saving one does not bind it; typing it again does',
+          boundOnSave && before.ok && pulled &&
+            unbound(afterPull, /saved for a different address/) && unbound(agentAfterPull, /enter the password again/) && unbound(formAfterPull, /different address/) && dialledAfterPull === 0 &&
+            unbound(keptStored, /different address/) && agentSave.ok && unbound(afterAgentSave, /different address/) && dialledBeforeReentry === 0 &&
+            reentered.ok && other.seen.passwords.at(-1) === 'pg-secret',
+          { boundOnSave, before, pulled, afterPull, agentAfterPull, formAfterPull, dialledAfterPull, keptStored, agentSave, afterAgentSave, dialledBeforeReentry, reentered },
+        );
+        // A password stored before Quiver bound them (written straight into the local file, as an older version did) is refused once, with a message saying so.
+        const legacy = await run<DbConnectionSummary>('db.connection.save', { connection: { ...pgDraft('app'), name: 'legacy postgres' } }, ws.id);
+        const secretsFile = path.join(folder, '.quiver', 'local', 'db-secrets.json');
+        const doc = JSON.parse(await fs.readFile(secretsFile, 'utf8')) as Record<string, string>;
+        await fs.writeFile(secretsFile, JSON.stringify({ ...doc, [legacy.id]: doc[bound.id] }, null, 2));
+        const seenBefore = fakePg.seen.connects.length;
+        const legacyUse = await outcomeOf(t, 'db.connection.test', { id: legacy.id });
+        const legacyDialled = fakePg.seen.connects.length - seenBefore;
+        await run('db.connection.delete', { id: bound.id }, ws.id);
+        await run('db.connection.delete', { id: legacy.id }, ws.id);
+        const left = await secretBindings(t, 'db-secret');
+        check(
+          'db: a password stored before bindings is refused with a message to enter it again, and deleting a connection drops its binding',
+          unbound(legacyUse, /before Quiver recorded/) && legacyDialled === 0 && !left.includes(bound.id) && !left.includes(legacy.id),
+          { legacyUse, legacyDialled, left },
+        );
+      } finally {
+        await other.close();
+      }
+    }
+
+    // TLS verifies the server's certificate (its chain and the host name) unless the user, in Quiver, accepts any
+    // certificate for one connection; an agent can neither set that nor use a connection that has it. The fakes serve
+    // the smoke's server certificate (certs/), signed by a CA this machine does not trust.
+    let tlsConnectionId: string | null = null;
+    let caConnectionId: string | null = null;
+    {
+      const tlsFiles = { key: await fs.readFile(path.join(SMOKE_CERTS, 'server.key')), cert: await fs.readFile(path.join(SMOKE_CERTS, 'server.crt')) };
+      const tlsPg = await startFakePostgres({ password: 'pg-secret', databases: ['app'], tls: tlsFiles });
+      const tlsRedis = await startFakeRedis({ tls: tlsFiles });
+      try {
+        const unverified = (o: Outcome) => !o.ok && o.reason === 'tls-unverified' && /certificate could not be verified/.test(o.message ?? '') && /Accept any certificate \(not verified\)/.test(o.message ?? '');
+        const agentRefused = (o: Outcome) => !o.ok && o.code === 'INVALID_INPUT' && o.message === INSECURE_REFUSAL;
+        const draft = { kind: 'postgres', name: 'tls postgres', host: '127.0.0.1', port: tlsPg.port, user: 'dev', database: 'app', ssl: true };
+        const saved = await run<DbConnectionSummary>('db.connection.save', { connection: draft, password: 'pg-secret' }, ws.id);
+        tlsConnectionId = saved.id;
+        const byDefault = await outcomeOf(t, 'db.connection.test', { id: saved.id });
+        const formDefault = await outcomeOf(t, 'db.connection.test', { connection: draft, password: 'pg-secret' });
+        check(
+          'db tls: a connection with TLS verifies the server certificate by default: one the machine does not trust is refused with a message naming "Accept any certificate", and no password is sent',
+          unverified(byDefault) && unverified(formDefault) && tlsPg.seen.tls >= 2 && tlsPg.seen.passwords.length === 0 && saved.sslInsecure === false,
+          { byDefault, formDefault, handshakes: tlsPg.seen.tls, passwords: tlsPg.seen.passwords },
+        );
+
+        // An agent never sets the option: on a new draft, over the stored connection, in a test or a database list; with mutations allowed, and before the user is asked.
+        const agentSave = await outcomeOf(t, 'db.connection.save', { connection: { ...draft, id: saved.id, sslInsecure: true } }, 'mcp', true);
+        const agentNew = await outcomeOf(t, 'db.connection.save', { connection: { ...draft, name: 'agent tls', sslInsecure: true } }, 'mcp', true);
+        const agentTest = await outcomeOf(t, 'db.connection.test', { connection: { ...draft, sslInsecure: true }, password: 'pg-secret' }, 'mcp', true);
+        const agentList = await outcomeOf(t, 'db.connection.databases', { connection: { ...draft, sslInsecure: true }, password: 'pg-secret' }, 'mcp', true);
+        const askedSave = await askedOutcome(t, 'db.connection.save', { connection: { ...draft, name: 'agent tls asked', sslInsecure: true } });
+        const stillVerified = (await run<DbConnectionSummary>('db.connection.get', { id: saved.id }, ws.id)).sslInsecure;
+        const agentMade = (await run<DbConnectionSummary[]>('db.connection.list', {}, ws.id)).filter((c) => c.name.startsWith('agent tls'));
+        check(
+          'db tls: an agent cannot turn the certificate check off: saving, testing or listing with sslInsecure is refused, also with mutations allowed and before the user is asked',
+          agentRefused(agentSave) && agentRefused(agentNew) && agentRefused(agentTest) && agentRefused(agentList) && agentRefused(askedSave) && !askedSave.asked && stillVerified === false && agentMade.length === 0 && tlsPg.seen.passwords.length === 0,
+          { agentSave, agentNew, agentTest, agentList, askedSave, stillVerified, agentMade: agentMade.length },
+        );
+
+        // The user ticks it in Quiver, typing the password again (the binding includes the option): it connects.
+        await run('db.connection.save', { connection: { ...draft, id: saved.id, sslInsecure: true }, password: 'pg-secret' }, ws.id);
+        const userTest = await outcomeOf(t, 'db.connection.test', { id: saved.id });
+        const userOpen = await outcomeOf(t, 'db.schema.databases', { connectionId: saved.id });
+        const openForUi = (await run<(DbConnectionSummary & { connected: boolean })[]>('db.connection.list', {}, ws.id)).find((c) => c.id === saved.id)?.connected;
+        check(
+          'db tls: with "Accept any certificate" set from Quiver the connection opens over TLS with its password',
+          userTest.ok && userOpen.ok && openForUi === true && tlsPg.seen.passwords.at(-1) === 'pg-secret',
+          { userTest, userOpen, openForUi },
+        );
+
+        // That connection is the user's: an agent cannot use it, though the UI has its driver open, nor save over it.
+        const passwordsBefore = tlsPg.seen.passwords.length;
+        const agentUse = await outcomeOf(t, 'db.schema.databases', { connectionId: saved.id }, 'mcp');
+        const agentQuery = await outcomeOf(t, 'db.query.run', { connectionId: saved.id, query: 'SELECT version()' }, 'mcp');
+        const agentById = await outcomeOf(t, 'db.connection.test', { id: saved.id }, 'mcp');
+        const agentDatabases = await outcomeOf(t, 'db.connection.databases', { id: saved.id }, 'mcp');
+        const agentCancel = await outcomeOf(t, 'db.query.cancel', { connectionId: saved.id }, 'mcp');
+        // Saving back what it read, renamed: the stored connection accepts any certificate, so that is refused too.
+        const agentRead = await outcomeOf(t, 'db.connection.get', { id: saved.id }, 'mcp');
+        const agentRename = await outcomeOf(t, 'db.connection.save', { connection: { ...(agentRead.result as DbConnectionSummary), name: 'tls postgres (agent)' } }, 'mcp', true);
+        const askedWrite = await askedOutcome(t, 'db.query.run', { connectionId: saved.id, query: 'DELETE FROM orders' });
+        const uiStill = await outcomeOf(t, 'db.schema.databases', { connectionId: saved.id });
+        check(
+          'db tls: an agent cannot use a connection that accepts any certificate, also while the UI has it open (no pooled driver handed over), nor save over it; a write is refused before the user is asked',
+          [agentUse, agentQuery, agentById, agentDatabases, agentCancel, agentRename, askedWrite].every(agentRefused) && !askedWrite.asked && uiStill.ok && tlsPg.seen.passwords.length === passwordsBefore,
+          { agentUse, agentQuery, agentById, agentDatabases, agentCancel, agentRename, askedWrite, uiStill, passwords: tlsPg.seen.passwords.length - passwordsBefore },
+        );
+
+        // A pull that turns the check off on a connection whose password is stored does not take the password along.
+        const pulledTo = await run<DbConnectionSummary>('db.connection.save', { connection: { ...draft, name: 'tls pulled' }, password: 'pg-secret' }, ws.id);
+        const handshakes = tlsPg.seen.tls;
+        const pulled = await pullChange(t, 'db-connections', pulledTo.id, { sslInsecure: true }, async () => (await run<DbConnectionSummary>('db.connection.get', { id: pulledTo.id }, ws.id)).sslInsecure === true);
+        const afterPull = await outcomeOf(t, 'db.connection.test', { id: pulledTo.id });
+        await run('db.connection.delete', { id: pulledTo.id }, ws.id);
+        check(
+          'db tls: a pulled change that sets "Accept any certificate" on a connection with a stored password is refused (secret-unbound) and nothing is dialled',
+          pulled && !afterPull.ok && afterPull.code === 'AUTH_REQUIRED' && afterPull.reason === 'secret-unbound' && tlsPg.seen.tls === handshakes,
+          { pulled, afterPull, handshakes: tlsPg.seen.tls - handshakes },
+        );
+
+        // Redis over TLS: the same check, the same option.
+        const redisDraft = { kind: 'redis', name: 'tls redis', host: '127.0.0.1', port: tlsRedis.port, ssl: true };
+        const redisDefault = await outcomeOf(t, 'db.connection.test', { connection: redisDraft, password: 'hunter2' });
+        const redisInsecure = await outcomeOf(t, 'db.connection.test', { connection: { ...redisDraft, sslInsecure: true }, password: 'hunter2' });
+        check('db tls: Redis over TLS refuses an untrusted certificate by default and connects with "Accept any certificate"', unverified(redisDefault) && redisInsecure.ok, { redisDefault, redisInsecure });
+
+        // A draft that leaves the option out keeps the stored value (so an agent's partial save cannot turn it off by
+        // omission), and an agent's save that turns it off is refused too: either way the user's setting stays.
+        const { sslInsecure: _leftOut, ...readWithoutFlag } = agentRead.result as DbConnectionSummary;
+        const agentPartial = await outcomeOf(t, 'db.connection.save', { connection: { ...readWithoutFlag, name: 'tls postgres partial' } }, 'mcp', true);
+        const agentOff = await outcomeOf(t, 'db.connection.save', { connection: { ...readWithoutFlag, name: 'tls postgres off', sslInsecure: false } }, 'mcp', true);
+        const keptFlag = await run<DbConnectionSummary>('db.connection.get', { id: saved.id }, ws.id);
+        const trustRefused = (o: Outcome) => !o.ok && o.code === 'INVALID_INPUT' && o.reason === 'tls-trust';
+        check(
+          'db tls: an agent draft that leaves "Accept any certificate" out keeps it (and is refused, the connection accepting any certificate), one that turns it off is refused, and the stored option stays',
+          agentRefused(agentPartial) && trustRefused(agentOff) && keptFlag.sslInsecure === true && keptFlag.name === 'tls postgres',
+          { agentPartial, agentOff, keptFlag: { sslInsecure: keptFlag.sslInsecure, name: keptFlag.name } },
+        );
+
+        // The option where TLS does not apply (a SQLite connection) does nothing: an agent is not refused for it, and a save clears it.
+        const sqliteFlagged = await pullChange(t, 'db-connections', sqlite.id, { ssl: true, sslInsecure: true, sslCa: 'x.pem' }, async () => (await run<DbConnectionSummary>('db.connection.get', { id: sqlite.id }, ws.id)).sslInsecure === true);
+        const agentOnSqlite = await outcomeOf(t, 'db.query.run', { connectionId: sqlite.id, query: 'SELECT 1 AS one' }, 'mcp');
+        const resaved = await run<DbConnectionSummary>('db.connection.save', { connection: await run<DbConnectionSummary>('db.connection.get', { id: sqlite.id }, ws.id) }, ws.id);
+        const sqliteDraftAgent = await outcomeOf(t, 'db.connection.test', { connection: { kind: 'sqlite', name: 'agent sqlite tls', file: ':memory:', ssl: true, sslInsecure: true } }, 'mcp', true);
+        check(
+          'db tls: "Accept any certificate" left on a SQLite connection refuses no agent call, and a save clears it with TLS and the CA file',
+          sqliteFlagged && agentOnSqlite.ok && sqliteDraftAgent.ok && resaved.ssl === false && resaved.sslInsecure === false && resaved.sslCa === '',
+          { sqliteFlagged, agentOnSqlite, sqliteDraftAgent, resaved: { ssl: resaved.ssl, sslInsecure: resaved.sslInsecure, sslCa: resaved.sslCa } },
+        );
+
+        // A CA file of the connection's own (a private or a provider's CA) is trusted on top of the default list.
+        const caDir = path.join(t.folder, 'tls-certs');
+        await fs.mkdir(caDir, { recursive: true });
+        const caFile = path.join(caDir, 'smoke-ca.pem');
+        await fs.copyFile(path.join(SMOKE_CERTS, 'ca.crt'), caFile);
+        await fs.copyFile(path.join(SMOKE_CERTS, 'ca.crt'), path.join(caDir, 'copy-ca.pem'));
+        const caDraft = { ...draft, name: 'tls postgres ca', sslCa: 'tls-certs/smoke-ca.pem' };
+        const caSaved = await run<DbConnectionSummary>('db.connection.save', { connection: caDraft, password: 'pg-secret' }, ws.id);
+        caConnectionId = caSaved.id;
+        const caTest = await outcomeOf(t, 'db.connection.test', { id: caSaved.id });
+        const caAbsolute = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: caFile }, password: 'pg-secret' });
+        const handshakesBefore = tlsPg.seen.tls;
+        const caMissing = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: 'tls-certs/missing.pem' }, password: 'pg-secret' });
+        const caOutside = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: '../outside-ca.pem' }, password: 'pg-secret' });
+        const caNotPem = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: 'data/smoke.db' }, password: 'pg-secret' });
+        const caNoHandshake = tlsPg.seen.tls === handshakesBefore;
+        const insecureWins = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: 'tls-certs/missing.pem', sslInsecure: true }, password: 'pg-secret' });
+        const caUnreadable = (o: Outcome, what: RegExp) => !o.ok && o.code === 'INVALID_INPUT' && o.reason === 'ssl-ca-unreadable' && what.test(o.message ?? '');
+        check(
+          'db tls: a connection with its CA file (relative to the project, or absolute) verifies a server that CA signed; a missing file, one outside the project or one with no certificate is a clear error before anything is dialled; "Accept any certificate" wins over the CA file',
+          caTest.ok && caAbsolute.ok && caUnreadable(caMissing, /cannot be read/) && caUnreadable(caOutside, /not a file in the project/) && caUnreadable(caNotPem, /no PEM certificate/) && caNoHandshake && insecureWins.ok,
+          { caTest, caAbsolute, caMissing, caOutside, caNotPem, caNoHandshake, insecureWins },
+        );
+
+        // An agent can use a connection with a CA file, but never sets, changes or drops one.
+        const agentCaUse = await outcomeOf(t, 'db.schema.databases', { connectionId: caSaved.id }, 'mcp');
+        const agentCaTest = await outcomeOf(t, 'db.connection.test', { id: caSaved.id }, 'mcp');
+        const agentCaRead = (await outcomeOf(t, 'db.connection.get', { id: caSaved.id }, 'mcp')).result as DbConnectionSummary;
+        const agentCaDraftTest = await outcomeOf(t, 'db.connection.test', { connection: { ...agentCaRead, sslCa: undefined } }, 'mcp', true);
+        const agentCaRename = await outcomeOf(t, 'db.connection.save', { connection: { ...agentCaRead, name: 'tls postgres ca (agent)' } }, 'mcp', true);
+        const agentCaChange = await outcomeOf(t, 'db.connection.save', { connection: { ...agentCaRead, sslCa: 'tls-certs/copy-ca.pem' } }, 'mcp', true);
+        const agentCaDrop = await outcomeOf(t, 'db.connection.save', { connection: { ...agentCaRead, sslCa: '' } }, 'mcp', true);
+        const agentCaNew = await outcomeOf(t, 'db.connection.save', { connection: { ...caDraft, name: 'agent ca' } }, 'mcp', true);
+        const agentCaNewTest = await outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, sslCa: caFile }, password: 'pg-secret' }, 'mcp', true);
+        const askedCa = await askedOutcome(t, 'db.connection.save', { connection: { ...caDraft, name: 'agent ca asked' } });
+        const caStored = await run<DbConnectionSummary>('db.connection.get', { id: caSaved.id }, ws.id);
+        await run('db.connection.save', { connection: { ...caStored, name: 'tls postgres ca' } }, ws.id);
+        const agentCaMade = (await run<DbConnectionSummary[]>('db.connection.list', {}, ws.id)).filter((c) => c.name.startsWith('agent ca'));
+        check(
+          'db tls: an agent can use a connection with a CA file (and a draft of it that leaves the file out uses it), but cannot set, change or drop one, also with mutations allowed and before the user is asked',
+          agentCaUse.ok && agentCaTest.ok && agentCaDraftTest.ok && agentCaRename.ok && [agentCaChange, agentCaDrop, agentCaNew, agentCaNewTest, askedCa].every(trustRefused) && !askedCa.asked && caStored.sslCa === 'tls-certs/smoke-ca.pem' && agentCaMade.length === 0,
+          { agentCaUse, agentCaTest, agentCaDraftTest, agentCaRename, agentCaChange, agentCaDrop, agentCaNew, agentCaNewTest, askedCa, caStored: caStored.sslCa, agentCaMade: agentCaMade.length },
+        );
+
+        // The CA file's path and content are part of what the stored password is bound to: a swapped file or a pulled path asks for it again.
+        const listCa = () => outcomeOf(t, 'db.connection.databases', { id: caSaved.id });
+        const caListed = await listCa();
+        const beforeSwap = tlsPg.seen.tls;
+        await fs.copyFile(path.join(SMOKE_CERTS, 'client.crt'), caFile);
+        const swapped = await listCa();
+        const swapDialled = tlsPg.seen.tls !== beforeSwap;
+        await fs.copyFile(path.join(SMOKE_CERTS, 'ca.crt'), caFile);
+        const restored = await listCa();
+        const pulledCa = await pullChange(t, 'db-connections', caSaved.id, { sslCa: 'tls-certs/copy-ca.pem' }, async () => (await run<DbConnectionSummary>('db.connection.get', { id: caSaved.id }, ws.id)).sslCa === 'tls-certs/copy-ca.pem');
+        const afterCaPull = await listCa();
+        await pullChange(t, 'db-connections', caSaved.id, { sslCa: 'tls-certs/smoke-ca.pem' }, async () => (await run<DbConnectionSummary>('db.connection.get', { id: caSaved.id }, ws.id)).sslCa === 'tls-certs/smoke-ca.pem');
+        // The CA file is confirmed per machine on save, with or without a stored password: that refusal comes first.
+        const unbound = (o: Outcome) => !o.ok && o.code === 'AUTH_REQUIRED' && o.reason === 'ssl-ca-not-approved';
+        check(
+          'db tls: a CA file is trusted only as the user saved it, by path and content: a swapped file or a pulled change of the path is refused (ssl-ca-not-approved) before anything is dialled',
+          caListed.ok && unbound(swapped) && !swapDialled && restored.ok && pulledCa && unbound(afterCaPull),
+          { caListed, swapped, swapDialled, restored, pulledCa, afterCaPull },
+        );
+
+        // Through a command tunnel the certificate is checked against the server name (the host field), not 127.0.0.1.
+        const { fakeTsh } = t.fixtures;
+        const viaTunnel = (host: string, extra: Record<string, unknown> = {}) =>
+          outcomeOf(t, 'db.connection.test', { connection: { ...caDraft, name: 'tls tunnel', host, port: 0, access: { type: 'command', command: `${fakeTsh.command} __forward {port} ${tlsPg.port}` }, ...extra }, password: 'pg-secret' });
+        const named = await viaTunnel('localhost');
+        const wrongName = await viaTunnel('db.example.test');
+        const legacy = await viaTunnel('127.0.0.1', { sslCa: '' });
+        check(
+          'db tls: through a command tunnel the certificate is checked against the server name; a wrong name is refused naming it, and one saved as 127.0.0.1 says to fill in the server name',
+          named.ok && unverified(wrongName) && /not issued for db\.example\.test/.test(wrongName.message ?? '') && unverified(legacy) && /Server name \(for the certificate\)/.test(legacy.message ?? ''),
+          { named, wrongName, legacy },
+        );
+
+        await run('db.connection.disconnect', { id: saved.id }, ws.id);
+        await run('db.connection.disconnect', { id: caSaved.id }, ws.id);
+      } finally {
+        await tlsPg.close();
+        await tlsRedis.close();
+      }
+    }
+
     check('mcp lists db tools', names.includes('db_query_run') && names.includes('db_redis_keys') && names.includes('db_table_rows'));
     const mcpRead = await rpc('tools/call', { name: 'db_query_run', arguments: { connectionId: sqlite.id, query: 'SELECT name FROM users ORDER BY id' } });
     const mcpRows = JSON.parse(mcpRead.result?.content?.[0]?.text ?? '[]') as DbQueryResult[];
@@ -560,6 +921,86 @@ export default definePart({
         { moveHost, movePort, moveWithPassword: moveWithPassword.blocked, testElsewhere, testAsIs: testAsIs.text.slice(0, 200), rename: rename.error, newTunnel, testTunnel, afterAgent: { host: afterAgent.host, port: afterAgent.port, name: afterAgent.name } },
       );
       await run('db.connection.save', { connection: base }, ws.id);
+    }
+
+    // {{variables}} in a connection resolve from .env and the API environment's secrets: an agent's new draft that dials with them needs mutations.
+    {
+      const tool = async (name: string, args: unknown) => {
+        const out = await rpc('tools/call', { name, arguments: args });
+        return out.result?.isError === true && (out.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED');
+      };
+      const draft = { kind: 'redis', name: 'agent vars', host: '127.0.0.1', port: fakeRedis.port, database: '{{token}}' };
+      const agentTest = await tool('db_connection_test', { connection: draft });
+      const agentDatabases = await tool('db_connection_databases', { connection: { ...draft, kind: 'postgres' } });
+      const agentSave = await tool('db_connection_save', { connection: draft });
+      const agentPlain = await tool('db_connection_test', { connection: { ...draft, database: '' } });
+      const uiTest = await host.invoke('db.connection.test', { connection: draft }, { caller: 'ui', workspaceId: ws.id });
+      const saved = (await run<DbConnectionSummary[]>('db.connection.list', {}, ws.id)).filter((c) => c.name === 'agent vars');
+      check(
+        'db: an agent testing, listing the databases of or saving a draft with {{variables}} is MUTATION_BLOCKED; without them, or from the UI, it works',
+        agentTest && agentDatabases && agentSave && !agentPlain && uiTest.ok && saved.length === 0,
+        { agentTest, agentDatabases, agentSave, agentPlain, ui: uiTest.ok || uiTest.error.message },
+      );
+    }
+
+    // A tunnel command comes from the project: it runs only once the user saved or tested the connection here, with the
+    // command as it resolves now (a pull that only edits .env changes it), whoever asks for the connection.
+    {
+      const project = await scratchProject(t, 'db-tunnel');
+      const { fakeTsh } = t.fixtures;
+      try {
+        const planted = { id: 'planted-tunnel', name: 'planted tunnel', kind: 'redis', access: { type: 'command', command: `${fakeTsh.command} __forward {port} {{REDIS_PORT}}` }, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+        await project.plant('db-connections', planted);
+        await fs.writeFile(path.join(project.folder, '.env'), `REDIS_PORT=${fakeRedis.port}\n`);
+        let opened = await project.reopen();
+        const testIt = async () => {
+          const out = await host.invoke('db.connection.test', { id: planted.id }, { caller: 'ui', workspaceId: opened.id });
+          return out.ok ? { ok: true, reason: null, message: '' } : { ok: false, reason: (out.error.details as { reason?: string } | undefined)?.reason ?? out.error.code, message: out.error.message };
+        };
+        const refused = await testIt();
+        const agentRefused = await project.asAgent('db.connection.test', { id: planted.id });
+        check(
+          'db: a committed tunnel command is refused until the user saves or tests it here, for agents too',
+          !refused.ok && refused.reason === 'tunnel-not-approved' && refused.message.includes('has not been run on this machine') && refused.message.includes('planted tunnel') && !agentRefused.ok && (agentRefused.error ?? '').includes('has not been run on this machine'),
+          { refused, agentRefused },
+        );
+        await run('db.connection.save', { connection: planted }, opened.id);
+        const afterSave = await testIt();
+        check('db: after a save in Quiver the tunnel command runs', afterSave.ok && (await project.approvals(fakeTsh.command)).keys.length === 1 && !(await project.approvals(fakeTsh.command)).leaks, afterSave);
+        // Testing an edited command in the form without saving runs it once, but neither approves it nor replaces the saved one's approval.
+        const savedHash = (await project.approvals()).entries;
+        const editedTest = await host.invoke('db.connection.test', { connection: { ...planted, access: { type: 'command', command: `${fakeTsh.command} __forward {port} {{REDIS_PORT}} edited` } } }, { caller: 'ui', workspaceId: opened.id });
+        const afterDraft = (await project.approvals()).entries;
+        const savedStill = await testIt();
+        await project.plant('db-connections', { ...planted, access: { type: 'command', command: `${fakeTsh.command} __forward {port} {{REDIS_PORT}} edited` } });
+        opened = await project.reopen();
+        const editedRefused = await testIt();
+        await project.plant('db-connections', planted);
+        opened = await project.reopen();
+        check(
+          'db: testing an unsaved edit of a saved tunnel command runs it but leaves the saved approval as it was and the edit unapproved',
+          editedTest.ok && JSON.stringify(afterDraft) === JSON.stringify(savedHash) && Object.keys(afterDraft).length === 1 && savedStill.ok && editedRefused.reason === 'tunnel-not-approved',
+          { editedTest: editedTest.ok ? 'ok' : editedTest.error, savedHash, afterDraft, savedStill, editedRefused },
+        );
+        await fs.writeFile(path.join(project.folder, '.env'), 'REDIS_PORT=1\n');
+        opened = await project.reopen();
+        const afterEnv = await testIt();
+        const agentSave = await project.asAgent('db.connection.save', { connection: planted });
+        const agentDraft = await project.asAgent('db.connection.test', { connection: { ...planted, id: undefined, name: 'agent draft' } });
+        const afterAgent = await testIt();
+        check(
+          'db: a .env change that changes the resolved command revokes it, and an agent saving or testing it never approves it',
+          afterEnv.reason === 'tunnel-not-approved' && agentSave.ok && !agentDraft.ok && (agentDraft.error ?? '').includes('has not been run on this machine') && afterAgent.reason === 'tunnel-not-approved',
+          { afterEnv, agentSave, agentDraft, afterAgent },
+        );
+        await fs.writeFile(path.join(project.folder, '.env'), `REDIS_PORT=${fakeRedis.port}\n`);
+        opened = await project.reopen();
+        const restored = await testIt();
+        await run('db.connection.delete', { id: planted.id }, opened.id);
+        check('db: the approved command runs again once it resolves as approved, and deleting the connection drops its approval', restored.ok && (await project.approvals()).keys.length === 0, restored);
+      } finally {
+        await project.dispose();
+      }
     }
 
     // Connection order: a manual order kept per machine in workspace state, which the list follows; connections never
@@ -603,6 +1044,169 @@ export default definePart({
     await run('db.connection.delete', { id: joiner.id }, ws.id);
     const orderAfterDelete = (await run<{ value: string[] | null }>('workspace.state.get', { key: 'db.connectionOrder' }, ws.id)).value ?? [];
     check('db: deleting a connection drops its place in the manual order and keeps the others', !orderAfterDelete.includes(joiner.id) && orderAfterDelete.slice(0, 3).join() === [ordered.b.id, ordered.c.id, ordered.a.id].join(), orderAfterDelete);
+    // ---------- the table browser's filter: one read-only expression ----------
+    // The filter goes into WHERE (…) as one balanced expression, for everyone; an agent's must also only read, as every
+    // engine reads it, or it is refused (not gated) before anything is sent. The fake PostgreSQL records every query and
+    // the protocol it came by: a table read goes as one prepared statement (extended), which a server never runs two of.
+    {
+      const agentRows = (where: string, allow = false) => outcomeOf(t, 'db.table.rows', { connectionId: pgSaved.id, table: 'orders', where }, 'mcp', allow);
+      const agentExport = (where: string, allow = true) => outcomeOf(t, 'db.export', { connectionId: pgSaved.id, format: 'csv', table: 'orders', where }, 'mcp', allow);
+      const stacked = 'true; DELETE FROM users; --';
+      const quotedWrite = `"pg_sleep"(10) IS NULL OR pg_catalog."pg_read_file"('/etc/passwd') IS NOT NULL`;
+      const eatsLimit = '1=1 --';
+      // A dollar-quote tag longer than 63 characters once hid the call from the tokenizer; a row lock in a subquery is a write too.
+      const tag = '$' + 'a'.repeat(63) + '$';
+      const longTag = `${tag}'${tag} IS NOT NULL AND pg_sleep(5) IS NOT NULL AND ${tag}'${tag} IS NOT NULL`;
+      const lockingSubquery = 'EXISTS (SELECT 1 FROM users FOR UPDATE)';
+      const queriesBefore = fakePg.seen.queries.length;
+      const refusedRows: Outcome[] = [];
+      for (const [where, allow] of [[stacked, false], [stacked, true], [quotedWrite, false], [quotedWrite, true], ['(@x := 1) = 1', false], [longTag, true], [lockingSubquery, true]] as const) refusedRows.push(await agentRows(where, allow));
+      const refusedExports = [await agentExport(stacked), await agentExport(quotedWrite), await agentExport(stacked, false)];
+      const askedExport = await askedOutcome(t, 'db.export', { connectionId: pgSaved.id, format: 'csv', table: 'orders', where: stacked });
+      const eaten = [await agentRows(eatsLimit), await agentExport(eatsLimit), await agentRows('a = 1) OR (1 = 1', true)];
+      const sentWhileRefused = fakePg.seen.queries.slice(queriesBefore);
+      check(
+        'db agent filter: an agent table filter with a stacked statement, a quoted writing function, a variable assignment, a call behind a long dollar-quote tag or a FOR UPDATE subquery is refused (also with mutations allowed, and for db.export before the user is asked), one that comments out the LIMIT or escapes the parenthesis is INVALID_INPUT, and nothing reaches the server',
+        refusedRows.every((o) => !o.ok && o.code === 'MUTATION_BLOCKED' && o.reason === 'filter-not-read') &&
+          refusedExports.every((o) => !o.ok && o.code === 'MUTATION_BLOCKED') &&
+          !askedExport.ok && !askedExport.asked &&
+          eaten.every((o) => !o.ok && o.code === 'INVALID_INPUT' && o.reason === 'filter-invalid') &&
+          sentWhileRefused.length === 0,
+        { refusedRows, refusedExports, askedExport, eaten, sentWhileRefused },
+      );
+      const plainBefore = fakePg.seen.queries.length;
+      const plain = await agentRows("name = 'Ada'");
+      const plainExport = await outcomeOf(t, 'db.export', { connectionId: pgSaved.id, format: 'csv', table: 'orders', where: "name = 'Ada'" }, 'mcp');
+      const reads = fakePg.seen.queries.slice(plainBefore).filter((q) => /^SELECT (\*|COUNT\(\*\)) FROM "public"\."orders"/.test(q.sql));
+      check(
+        'db agent filter: a plain filter works for an agent, composed as WHERE (…) and sent as one prepared statement (extended protocol), the count too',
+        plain.ok && (plain.result as DbTableRows).rows.length === 1 && plainExport.ok && reads.length === 4 && reads.every((q) => q.mode === 'extended' && q.sql.includes(`WHERE (name = 'Ada')`)),
+        { plain, plainExport: plainExport.ok || plainExport.message, reads },
+      );
+      // "Filter by this value" on a value ending in a backslash: the literal it builds is one string to PostgreSQL by default.
+      const backslashWhere = `name = ${sqlLiteral('postgres', 'Ada\\')}`;
+      const backslashBefore = fakePg.seen.queries.length;
+      const backslash = await outcomeOf(t, 'db.table.rows', { connectionId: pgSaved.id, table: 'orders', where: backslashWhere });
+      const backslashSent = fakePg.seen.queries.slice(backslashBefore).filter((q) => q.sql.includes(`WHERE (${backslashWhere})`));
+      check(
+        "db filter: the UI filters the fake PostgreSQL by a value ending in a backslash, written as Filter by value writes it (name = 'Ada\\'), and it is sent as WHERE (…)",
+        backslashWhere === "name = 'Ada\\'" && backslash.ok && (backslash.result as DbTableRows).rows.length === 1 && backslashSent.length >= 1,
+        { backslashWhere, backslash: backslash.ok ? backslash.result : backslash, backslashSent },
+      );
+      const usersBefore = (await run<DbTableRows>('db.table.rows', { connectionId: sqlite.id, table: 'users' }, ws.id)).total;
+      const uiBad = [await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users', where: eatsLimit }), await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users', where: 'id = 1) OR (1 = 1' }), await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users', where: "1 = 1; DELETE FROM users" })];
+      const uiFine = await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users', where: "name = 'Ada' OR name = 'a)b -- c'", orderBy: 'id' });
+      const uiNames = [await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: '' }), await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users\u0000x' }), await outcomeOf(t, 'db.table.rows', { connectionId: sqlite.id, table: 'users', orderBy: '' })];
+      const usersLeft = await run<DbTableRows>('db.table.rows', { connectionId: sqlite.id, table: 'users' }, ws.id);
+      check(
+        'db filter: the UI gets INVALID_INPUT for a filter that is not one balanced expression (nothing runs), and still filters normally with ) and -- inside strings; an empty or NUL table or column name is INVALID_INPUT',
+        uiBad.every((o) => !o.ok && o.code === 'INVALID_INPUT') && uiFine.ok && (uiFine.result as DbTableRows).rows.length === 1 && uiNames.every((o) => !o.ok && o.code === 'INVALID_INPUT') && usersLeft.total === usersBefore,
+        { uiBad, uiFine: uiFine.ok ? uiFine.result : uiFine.message, uiNames, usersLeft: usersLeft.total },
+      );
+    }
+
+    // ---------- SQLite files: agents stay inside the project, a committed file outside it needs the user ----------
+    {
+      const project = await scratchProject(t, 'db-sqlite-path');
+      const outsideDir = await fs.mkdtemp(path.join(t.hooksFolder, 'db-sqlite-outside-'));
+      const outsideDb = path.join(outsideDir, 'outside.db');
+      try {
+        await fs.mkdir(path.join(project.folder, 'data'), { recursive: true });
+        await fs.writeFile(path.join(project.folder, '.env'), 'SMOKE_SQLITE=data/var.db\n');
+        let opened = await project.reopen();
+        const as = async (caller: 'ui' | 'mcp', id: string, input: unknown, allow = false): Promise<Outcome> => {
+          const before = structuredClone(host.config.get().mcp);
+          if (allow) await run('config.update', { patch: { mcp: { ...before, permissions: { mode: 'allow', rules: [] } } } }, null);
+          try {
+            const out = await host.invoke(id, input, { caller, workspaceId: opened.id });
+            return out.ok ? { ok: true, result: out.result } : { ok: false, code: out.error.code, message: out.error.message, reason: (out.error.details as { reason?: unknown } | undefined)?.reason };
+          } finally {
+            if (allow) await run('config.update', { patch: { mcp: before } }, null);
+          }
+        };
+        const exists = (p: string) => fs.stat(p).then(() => true, () => false);
+        // Made by the user (anywhere), so the agent's read-only checks below have files to open.
+        await run('db.connection.test', { connection: { kind: 'sqlite', name: 'make inside', file: 'data/inside.db' } }, opened.id);
+        const sqliteDraft = (file: string, extra: Record<string, unknown> = {}) => ({ kind: 'sqlite', name: 'agent sqlite', file, readOnly: true, ...extra });
+        const outsideRel = path.relative(project.folder, outsideDb);
+        const refusedPaths = [
+          await as('mcp', 'db.connection.save', { connection: sqliteDraft(outsideDb) }, true),
+          await as('mcp', 'db.connection.test', { connection: sqliteDraft(outsideDb) }, true),
+          await as('mcp', 'db.connection.save', { connection: sqliteDraft(outsideRel) }, true),
+          await as('mcp', 'db.connection.test', { connection: sqliteDraft('data/../../outside.db') }, true),
+          await as('mcp', 'db.connection.save', { connection: sqliteDraft('.quiver/local/db-secrets.json') }, true),
+          await as('mcp', 'db.connection.databases', { connection: sqliteDraft(outsideDb) }, true),
+          // Asked about (the file does not exist yet): refused before the user is asked.
+          await askedOutcome(t, 'db.connection.save', { connection: sqliteDraft(outsideDb) }, opened.id),
+        ];
+        const uri = await as('ui', 'db.connection.test', { connection: sqliteDraft(`file:${outsideDb}?mode=ro`) });
+        check(
+          'db sqlite: an agent saving or testing a SQLite connection with an absolute path outside the project, a .. path or one under .quiver is refused (also with mutations allowed); a file: URI is refused for everyone',
+          refusedPaths.every((o) => !o.ok && o.code === 'INVALID_INPUT' && o.reason === 'path-refused' && !('asked' in o && o.asked)) && !uri.ok && uri.code === 'INVALID_INPUT' && !(await exists(outsideDb)),
+          { refusedPaths, uri },
+        );
+        const inside = await as('mcp', 'db.connection.save', { connection: sqliteDraft('data/inside.db') });
+        const insideTest = inside.ok ? await as('mcp', 'db.connection.test', { id: (inside.result as DbConnectionSummary).id }) : inside;
+        const created = await as('mcp', 'db.connection.save', { connection: { kind: 'sqlite', name: 'agent new', file: 'data/new-agent.db', readOnly: false } });
+        const createdTest = await as('mcp', 'db.connection.test', { connection: { kind: 'sqlite', name: 'agent new', file: 'data/new-agent.db', readOnly: true } });
+        check(
+          'db sqlite: an agent may save and test a read-only connection to a file in the project; a writable or new file is MUTATION_BLOCKED for a read-only agent, and nothing is created',
+          inside.ok && insideTest.ok && !created.ok && created.code === 'MUTATION_BLOCKED' && !createdTest.ok && createdTest.code === 'MUTATION_BLOCKED' && !(await exists(path.join(project.folder, 'data', 'new-agent.db'))),
+          { inside, insideTest, created, createdTest },
+        );
+        // A {{variable}} the agent saved pointing inside, then pointed outside: refused at connect time, for everyone.
+        const templated = await as('mcp', 'db.connection.save', { connection: sqliteDraft('{{SMOKE_SQLITE}}', { readOnly: false }) }, true);
+        const templatedId = templated.ok ? (templated.result as DbConnectionSummary).id : '';
+        const templatedFirst = await as('mcp', 'db.schema.tables', { connectionId: templatedId });
+        await fs.writeFile(path.join(project.folder, '.env'), `SMOKE_SQLITE=${outsideDb}\n`);
+        opened = await project.reopen();
+        const templatedDraft = await as('mcp', 'db.connection.test', { connection: sqliteDraft('{{SMOKE_SQLITE}}') }, true);
+        const templatedSave = await as('mcp', 'db.connection.save', { connection: { id: templatedId, kind: 'sqlite', name: 'agent sqlite renamed', file: '{{SMOKE_SQLITE}}' } }, true);
+        const templatedAgent = await as('mcp', 'db.schema.tables', { connectionId: templatedId });
+        const templatedUi = await as('ui', 'db.schema.tables', { connectionId: templatedId });
+        check(
+          'db sqlite: a {{variable}} an agent saved inside the project and then pointed outside is refused, as a draft, a save and at connect time (sqlite-path-not-approved, for the UI too)',
+          templated.ok && templatedFirst.ok && !templatedDraft.ok && templatedDraft.reason === 'path-refused' && !templatedSave.ok && templatedSave.reason === 'path-refused' &&
+            !templatedAgent.ok && templatedAgent.reason === 'sqlite-path-not-approved' && !templatedUi.ok && templatedUi.reason === 'sqlite-path-not-approved' && !(await exists(outsideDb)),
+          { templated, templatedFirst, templatedDraft, templatedSave, templatedAgent, templatedUi },
+        );
+        // A connection planted in .quiver/db-connections/ pointing outside: refused for everyone until the user saves or tests it here.
+        const planted = { id: 'planted-sqlite', name: 'planted sqlite', kind: 'sqlite', file: outsideDb, readOnly: false, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+        await project.plant('db-connections', planted);
+        opened = await project.reopen();
+        const plantedUi = await as('ui', 'db.schema.tables', { connectionId: planted.id });
+        const plantedAgent = await as('mcp', 'db.query.run', { connectionId: planted.id, query: 'SELECT 1' });
+        const plantedMessage = plantedUi.ok ? '' : (plantedUi.message ?? '');
+        const userTest = await as('ui', 'db.connection.test', { id: planted.id });
+        const approvedUi = await as('ui', 'db.schema.tables', { connectionId: planted.id });
+        const approvedAgent = await as('mcp', 'db.query.run', { connectionId: planted.id, query: 'SELECT 1' });
+        check(
+          'db sqlite: a committed connection to a file outside the project is refused for the UI and agents (sqlite-path-not-approved) until the user tests or saves it here, then opens for both',
+          !plantedUi.ok && plantedUi.reason === 'sqlite-path-not-approved' && /save or test it/.test(plantedMessage) && !plantedAgent.ok && plantedAgent.reason === 'sqlite-path-not-approved' &&
+            userTest.ok && approvedUi.ok && approvedAgent.ok && (await project.approvals()).keys.some((k) => k.endsWith(':db-sqlite-path:planted-sqlite')),
+          { plantedUi, plantedAgent, userTest, approvedUi, approvedAgent, approvals: (await project.approvals()).keys },
+        );
+        // An agent's SQL never opens another file: ATTACH and VACUUM INTO are refused, with mutations allowed and before the user is asked.
+        const attachOutside = path.join(outsideDir, 'attached.db');
+        const insideId = inside.ok ? (inside.result as DbConnectionSummary).id : '';
+        const attach = await as('mcp', 'db.query.run', { connectionId: insideId, query: `ATTACH DATABASE '${attachOutside}' AS x` }, true);
+        const vacuum = await as('mcp', 'db.query.run', { connectionId: insideId, query: `SELECT 1; VACUUM INTO '${attachOutside}'` }, true);
+        const exportAttach = await as('mcp', 'db.export', { connectionId: insideId, format: 'csv', query: `ATTACH '${attachOutside}' AS x` }, true);
+        const tempStore = await as('mcp', 'db.query.run', { connectionId: insideId, query: `PRAGMA temp_store_directory = '${outsideDir}'` }, true);
+        check(
+          'db sqlite: an agent ATTACH DATABASE, VACUUM INTO or PRAGMA temp_store_directory on a SQLite connection is refused, also with mutations allowed, and no file appears',
+          !attach.ok && attach.reason === 'sqlite-file-statement' && !vacuum.ok && vacuum.reason === 'sqlite-file-statement' && !exportAttach.ok && exportAttach.reason === 'sqlite-file-statement' &&
+            !tempStore.ok && tempStore.reason === 'sqlite-file-statement' && !(await exists(attachOutside)),
+          { attach, vacuum, exportAttach, tempStore },
+        );
+        await run('db.connection.delete', { id: planted.id }, opened.id);
+        check('db sqlite: deleting the connection drops its file approval', !(await project.approvals()).keys.some((k) => k.endsWith(':db-sqlite-path:planted-sqlite')), (await project.approvals()).keys);
+      } finally {
+        await project.dispose();
+        await fs.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
     await run('db.connection.reorder', { connectionIds: [ordered.c.id, ordered.a.id, ordered.b.id] }, ws.id);
     const removeOrdered = async () => {
       for (const c of Object.values(ordered)) await run('db.connection.delete', { id: c.id }, ws.id).catch(() => {});
@@ -611,6 +1215,9 @@ export default definePart({
     return {
       after: async () => {
         await removeOrdered();
+        if (tlsConnectionId) await run('db.connection.delete', { id: tlsConnectionId }, ws.id).catch(() => {});
+        if (caConnectionId) await run('db.connection.delete', { id: caConnectionId }, ws.id).catch(() => {});
+        await fs.rm(path.join(t.folder, 'tls-certs'), { recursive: true, force: true });
         await fakePg.close();
       },
       ui: async (u) => {
@@ -1020,6 +1627,87 @@ export default definePart({
           await until(() => js(`Boolean([...document.querySelectorAll('[data-testid=db-database-error]')].find((e) => e.offsetParent !== null))`) as Promise<boolean>, 15000);
           const listError = await js(`[...document.querySelectorAll('[data-testid=db-database-error]')].find((e) => e.offsetParent !== null)?.textContent.trim() ?? null`);
           check('ui: a server that cannot be reached says so under the field, with no menu', typeof listError === 'string' && listError.length > 0 && (await js(`document.querySelectorAll('[data-testid=db-database-option]').length`)) === 0, listError);
+          await js(`(() => { const tab = document.querySelector('[data-testid=tab][aria-selected=true] [aria-label="Close tab"]'); if (tab) tab.click(); })()`);
+          await wait(300);
+          await js(`[...document.querySelectorAll('[role=dialog] button, [data-testid=dialog] button')].find((b) => /discard|don.t save|close/i.test(b.textContent))?.click()`);
+          await wait(200);
+        }
+        // TLS in the connection form: "Accept any certificate" sits under Use TLS, only while TLS is on, with a warning when ticked.
+        {
+          await js(`[...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.title || '').includes('Databases'))?.click()`);
+          await wait(300);
+          await js(`[...document.querySelectorAll('[data-testid=db-connection-row]')].find((r) => r.textContent.includes('tls postgres') && !r.textContent.includes('tls postgres ca'))?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 200, clientY: 200 }))`);
+          await wait(150);
+          await js(`[...document.querySelectorAll('[data-testid=context-menu] button')].find((b) => b.textContent.includes('Edit connection'))?.click()`);
+          const visible = (testId: string) => `[...document.querySelectorAll('[data-testid=${testId}]')].find((e) => e.offsetParent !== null)`;
+          await until(() => js(`Boolean(${visible('db-ssl-insecure')})`) as Promise<boolean>, 4000);
+          const ticked = await js(`${visible('db-ssl-insecure')}?.checked ?? null`);
+          const label = await js(`${visible('db-ssl-insecure')}?.closest('label')?.textContent.trim() ?? null`);
+          const warning = await js(`${visible('db-ssl-insecure-warning')}?.textContent.trim() ?? null`);
+          await shot('08g-db-tls-accept-any-certificate');
+          // TLS off hides the option and clears it; TLS on again shows it unticked, and ticking it back leaves the form as saved.
+          await js(`${visible('db-ssl')}?.click()`);
+          await wait(150);
+          const hiddenWithoutTls = await js(`!${visible('db-ssl-insecure')}`);
+          await js(`${visible('db-ssl')}?.click()`);
+          await wait(150);
+          const untickedAgain = await js(`${visible('db-ssl-insecure')}?.checked ?? null`);
+          await js(`${visible('db-ssl-insecure')}?.click()`);
+          await wait(150);
+          const dirty = await js(`[...document.querySelectorAll('button[title="Ctrl+S"]')].find((b) => b.offsetParent !== null)?.textContent.trim()`);
+          check(
+            'ui: the connection form shows "Accept any certificate (not verified)" under Use TLS with a warning when ticked, hides and clears it without TLS',
+            ticked === true && label === 'Accept any certificate (not verified)' && typeof warning === 'string' && /Agents cannot use this connection/.test(warning) && hiddenWithoutTls === true && untickedAgain === false && dirty === 'Save',
+            { ticked, label, warning, hiddenWithoutTls, untickedAgain, dirty },
+          );
+          await js(`(() => { const tab = document.querySelector('[data-testid=tab][aria-selected=true] [aria-label="Close tab"]'); if (tab) tab.click(); })()`);
+          await wait(300);
+        }
+        // The CA file under Use TLS, the password hint when TLS settings a stored password is bound to change, and the
+        // server name a command tunnel's certificate is checked against.
+        if (caConnectionId) {
+          const visible = (testId: string) => `[...document.querySelectorAll('[data-testid=${testId}]')].find((e) => e.offsetParent !== null)`;
+          await js(`[...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.title || '').includes('Databases'))?.click()`);
+          await wait(300);
+          await js(`[...document.querySelectorAll('[data-testid=db-connection-row]')].find((r) => r.textContent.includes('tls postgres ca'))?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 200, clientY: 200 }))`);
+          await wait(150);
+          await js(`[...document.querySelectorAll('[data-testid=context-menu] button')].find((b) => b.textContent.includes('Edit connection'))?.click()`);
+          await until(() => js(`Boolean(${visible('db-ssl-ca-path')})`) as Promise<boolean>, 4000);
+          const caPath = await js(`${visible('db-ssl-ca-path')}?.value ?? null`);
+          const hintBefore = await js(`Boolean(${visible('db-password-again')})`);
+          await shot('08h-db-tls-ca-file');
+          // Accepting any certificate: the CA field is disabled (that wins), and the stored password must be typed again.
+          await js(`${visible('db-ssl-insecure')}?.click()`);
+          await wait(150);
+          const caDisabled = await js(`${visible('db-ssl-ca-path')}?.disabled ?? null`);
+          const hint = await js(`${visible('db-password-again')}?.textContent.trim() ?? null`);
+          await js(`[...document.querySelectorAll('button')].find((b) => b.offsetParent !== null && b.textContent.trim() === 'Test')?.click()`);
+          await until(() => js(`[...document.querySelectorAll('[role=status]')].some((e) => e.offsetParent !== null && /to test them/.test(e.textContent))`) as Promise<boolean>, 8000);
+          const testMessage = await js(`[...document.querySelectorAll('[role=status]')].find((e) => e.offsetParent !== null && /to test them/.test(e.textContent))?.textContent.trim() ?? null`);
+          await shot('08i-db-tls-password-again');
+          check(
+            'ui: the connection form shows the CA file under Use TLS, disables it while any certificate is accepted, and says to enter the password again (also on Test) when TLS settings a stored password is bound to changed',
+            caPath === 'tls-certs/smoke-ca.pem' && hintBefore === false && caDisabled === true && hint === 'These TLS settings changed: enter the password again' && testMessage === 'These TLS settings changed: enter the password again to test them.',
+            { caPath, hintBefore, caDisabled, hint, testMessage },
+          );
+          // A command tunnel with TLS: the server name field (the host, kept), and its note.
+          await js(`${visible('db-ssl-insecure')}?.click()`);
+          await wait(100);
+          if (!(await js(`Boolean(${visible('db-access')})`))) await js(`${visible('db-access-toggle')}?.click()`);
+          await wait(100);
+          await js(`(() => { const s = ${visible('db-access')}; if (s) { s.value = 'command'; s.dispatchEvent(new Event('change', { bubbles: true })); } })()`);
+          await until(() => js(`Boolean(${visible('db-tls-server-name')})`) as Promise<boolean>, 4000);
+          const serverName = await js(`${visible('db-tls-server-name')}?.querySelector('input')?.value ?? null`);
+          const serverLabel = await js(`${visible('db-tls-server-name')}?.querySelector('label')?.textContent.trim() ?? null`);
+          const serverNote = await js(`${visible('db-tls-server-name')}?.querySelector('p')?.textContent.trim() ?? null`);
+          await js(`${visible('db-tls-server-name')}?.scrollIntoView({ block: 'center' })`);
+          await wait(100);
+          await shot('08j-db-tls-tunnel-server-name');
+          check(
+            'ui: with a command tunnel and TLS the form asks for the server name the certificate is checked against, keeping the host, and says the tunnel is dialled on 127.0.0.1',
+            serverName === '127.0.0.1' && serverLabel === 'Server name (for the certificate)' && typeof serverNote === 'string' && /dialled on 127\.0\.0\.1/.test(serverNote) && /password again/.test(serverNote),
+            { serverName, serverLabel, serverNote },
+          );
           await js(`(() => { const tab = document.querySelector('[data-testid=tab][aria-selected=true] [aria-label="Close tab"]'); if (tab) tab.click(); })()`);
           await wait(300);
           await js(`[...document.querySelectorAll('[role=dialog] button, [data-testid=dialog] button')].find((b) => /discard|don.t save|close/i.test(b.textContent))?.click()`);

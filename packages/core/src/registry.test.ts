@@ -99,6 +99,18 @@ describe('CommandRegistry', () => {
     });
   });
 
+  it('refuses hidden commands to MCP callers, whatever the permissions say', async () => {
+    const hiddenRegistry = new CommandRegistry();
+    const internal = defineCommand({ id: 'test.internal', title: 'Internal', description: 'for the window', scope: 'global', hidden: true, input: z.object({}), handler: async () => 'ran' });
+    hiddenRegistry.registerModule({ id: 'test', commands: [internal] });
+    const allowAll = fakeHost({ permissions: { mode: 'allow', rules: [{ match: 'test.internal', action: 'allow' }] } });
+    const trace: ExecuteTrace = {};
+    await expect(hiddenRegistry.execute('test.internal', {}, { caller: 'mcp', host: allowAll }, trace)).rejects.toMatchObject({ code: 'INVALID_INPUT', details: { reason: 'hidden' } });
+    expect(trace.decision).toBe('refused');
+    await expect(hiddenRegistry.execute('test.internal', {}, { caller: 'ui', host: fakeHost() })).resolves.toBe('ran');
+    await expect(hiddenRegistry.execute('test.internal', {}, { caller: 'cli', host: fakeHost() })).resolves.toBe('ran');
+  });
+
   it('blocks mutating commands for MCP callers unless allowed', async () => {
     const ws = workspaceWithRules([]);
     await expect(registry.execute('test.destroy', {}, { caller: 'mcp', host: fakeHost(), workspace: ws })).rejects.toBeInstanceOf(
@@ -107,6 +119,44 @@ describe('CommandRegistry', () => {
     await expect(
       registry.execute('test.destroy', {}, { caller: 'mcp', host: fakeHost({ permissions: { mode: 'allow', rules: [] } }), workspace: ws }),
     ).resolves.toBe('done');
+  });
+
+  it('tells the handler whether the call was let through as one that changes data', async () => {
+    const seen = new CommandRegistry();
+    const probe = defineCommand({ id: 'test.probe', title: 'Probe', description: 'reads', scope: 'global', input: z.object({}), handler: async (_i, ctx) => ctx.mutatingAuthorized });
+    seen.registerModule({ id: 'test', commands: [probe] });
+    const call = (host: HostApi) => seen.execute('test.probe', {}, { caller: 'mcp', host });
+    // Read-only: a read goes through, not as changing data.
+    await expect(call(fakeHost())).resolves.toBe(false);
+    // Allow mode, or an allow rule over read-only: a risk the handler finds only as it acts is allowed too.
+    await expect(call(fakeHost({ permissions: { mode: 'allow', rules: [] } }))).resolves.toBe(true);
+    await expect(call(fakeHost({ permissions: { mode: 'read-only', rules: [{ match: 'test.probe', action: 'allow' }] } }))).resolves.toBe(true);
+    // Ask mode lets a read through without asking, but not as changing data.
+    await expect(call(fakeHost({ permissions: { mode: 'ask', rules: [] } }))).resolves.toBe(false);
+    // A deny rule for the command refuses it as before.
+    await expect(call(fakeHost({ permissions: { mode: 'allow', rules: [{ match: 'test.probe', action: 'deny' }] } }))).rejects.toMatchObject({ code: 'MUTATION_BLOCKED', details: { reason: 'rule' } });
+    // The user approved a prompt that showed the call as not changing data: not a later surprise.
+    await expect(call(fakeHost({ permissions: { mode: 'ask', rules: [{ match: 'test.probe', action: 'ask' }] } }, () => ({ approved: true, how: 'once' })))).resolves.toBe(false);
+  });
+
+  it('never counts a rule for one read action as allowing the command to change data', async () => {
+    const reads = new CommandRegistry();
+    const query = defineCommand({
+      id: 'test.query',
+      title: 'Query',
+      description: 'reads or writes',
+      scope: 'global',
+      mutating: ({ sql }) => !sql.startsWith('SELECT'),
+      actions: { list: ['select', 'write'], of: ({ sql }) => (sql.startsWith('SELECT') ? 'select' : 'write') },
+      input: z.object({ sql: z.string() }),
+      handler: async (_i, ctx) => ctx.mutatingAuthorized,
+    });
+    reads.registerModule({ id: 'test', commands: [query] });
+    const call = (rules: { match: string; action: 'allow' | 'deny' | 'ask' }[]) => reads.execute('test.query', { sql: 'SELECT 1' }, { caller: 'mcp', host: fakeHost({ permissions: { mode: 'read-only', rules } }) });
+    // An allow rule for the read action lets the read through, not as changing data.
+    await expect(call([{ match: 'test.query#select', action: 'allow' }])).resolves.toBe(false);
+    // A rule for the whole command does.
+    await expect(call([{ match: 'test.query', action: 'allow' }])).resolves.toBe(true);
   });
 
   it('says why an agent was refused', async () => {
@@ -337,5 +387,93 @@ describe('CommandRegistry and command actions', () => {
 
   it('lists the commands that declare actions', () => {
     expect(registry.listActions()).toEqual([{ commandId: 'test.sql', actions: ['select', 'ddl', 'other'], describe: { ddl: 'schema changes' } }]);
+  });
+});
+
+describe('CommandRegistry and what agents read', () => {
+  const registry = new CommandRegistry();
+  const reveal = defineCommand({
+    id: 'test.reveal',
+    title: 'Reveal',
+    description: 'returns a secret',
+    scope: 'global',
+    input: z.object({ fail: z.boolean().default(false), plain: z.boolean().default(false) }),
+    handler: async ({ fail, plain }) => {
+      if (fail && plain) throw new Error('could not reach https://u:pw-12345@h.test/');
+      if (fail) throw new QuiverError('REQUEST_FAILED', 'GET https://h.test/?token=tttt1111 said sekret-42', { url: 'https://u:pw-12345@h.test/', output: ['sekret-42'] });
+      return { token: 'sekret-42' };
+    },
+    redact: (result) => ({ ...result, token: REDACTED }),
+    scrubError: (err) => (err instanceof QuiverError ? new QuiverError(err.code, err.message.replace('sekret-42', REDACTED), err.details) : err),
+  });
+  const bare = defineCommand({
+    id: 'test.bare',
+    title: 'Bare',
+    description: 'throws with a URL',
+    scope: 'global',
+    input: z.object({}),
+    handler: async () => {
+      throw new QuiverError('NOT_FOUND', 'nothing at https://h.test/?api_key=kkkk2222');
+    },
+  });
+  const brokenScrub = defineCommand({
+    id: 'test.brokenScrub',
+    title: 'Broken scrubber',
+    description: 'a scrubError that throws',
+    scope: 'global',
+    input: z.object({}),
+    handler: async () => {
+      throw new QuiverError('REQUEST_FAILED', 'GET https://u:pw-12345@h.test/ failed');
+    },
+    scrubError: () => {
+      throw new Error('scrubber broke');
+    },
+  });
+  const brokenRedact = defineCommand({
+    id: 'test.brokenRedact',
+    title: 'Broken redactor',
+    description: 'a redact that throws',
+    scope: 'global',
+    input: z.object({}),
+    handler: async () => ({ token: 'sekret-42' }),
+    redact: () => {
+      throw new Error('redactor broke on sekret-42');
+    },
+  });
+  registry.registerModule({ id: 'test', commands: [reveal, bare, brokenScrub, brokenRedact] });
+
+  it('a scrubError that throws still lets the default scrub mask the original error', async () => {
+    await expect(registry.execute('test.brokenScrub', {}, { caller: 'mcp', host: fakeHost() })).rejects.toMatchObject({ code: 'REQUEST_FAILED', message: `GET https://u:${REDACTED}@h.test/ failed` });
+  });
+
+  it('a redact that throws fails the call closed, the result and the redactor’s error not handed over', async () => {
+    const err = await registry.execute('test.brokenRedact', {}, { caller: 'mcp', host: fakeHost() }).then(() => { throw new Error('resolved'); }, (e: unknown) => e as QuiverError);
+    expect(err.code).toBe('INTERNAL');
+    expect(err.message).not.toContain('sekret-42');
+    await expect(registry.execute('test.brokenRedact', {}, { caller: 'ui', host: fakeHost() })).resolves.toEqual({ token: 'sekret-42' });
+  });
+
+  it('applies a command’s redactor to an agent’s result only', async () => {
+    await expect(registry.execute('test.reveal', {}, { caller: 'mcp', host: fakeHost() })).resolves.toEqual({ token: REDACTED });
+    await expect(registry.execute('test.reveal', {}, { caller: 'ui', host: fakeHost() })).resolves.toEqual({ token: 'sekret-42' });
+    await expect(registry.execute('test.reveal', {}, { caller: 'cli', host: fakeHost() })).resolves.toEqual({ token: 'sekret-42' });
+  });
+
+  it('scrubs an agent’s errors (the command’s values, then URL credentials) and keeps the code', async () => {
+    const err = await registry.execute('test.reveal', { fail: true }, { caller: 'mcp', host: fakeHost() }).then(() => { throw new Error('resolved'); }, (e: unknown) => e as QuiverError);
+    expect(err).toBeInstanceOf(QuiverError);
+    expect(err.code).toBe('REQUEST_FAILED');
+    expect(err.message).toBe(`GET https://h.test/?token=${REDACTED} said ${REDACTED}`);
+    expect(err.details).toEqual({ url: `https://u:${REDACTED}@h.test/`, output: ['sekret-42'] });
+    const plain = await registry.execute('test.reveal', { fail: true, plain: true }, { caller: 'mcp', host: fakeHost() }).then(() => { throw new Error('resolved'); }, (e: unknown) => e as QuiverError);
+    expect(plain).toBeInstanceOf(Error);
+    expect(plain.message).toBe(`could not reach https://u:${REDACTED}@h.test/`);
+    await expect(registry.execute('test.bare', {}, { caller: 'mcp', host: fakeHost() })).rejects.toMatchObject({ code: 'NOT_FOUND', message: `nothing at https://h.test/?api_key=${REDACTED}` });
+  });
+
+  it('leaves the UI’s errors as they are', async () => {
+    const err = await registry.execute('test.reveal', { fail: true }, { caller: 'ui', host: fakeHost() }).then(() => { throw new Error('resolved'); }, (e: unknown) => e as QuiverError);
+    expect(err.message).toBe('GET https://h.test/?token=tttt1111 said sekret-42');
+    await expect(registry.execute('test.bare', {}, { caller: 'ui', host: fakeHost() })).rejects.toMatchObject({ message: 'nothing at https://h.test/?api_key=kkkk2222' });
   });
 });

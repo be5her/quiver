@@ -97,6 +97,7 @@ export class CertificatesTab implements TabComponent {
   }
 
   protected files(c: CertificateView): string {
-    return c.pfxPath ? c.pfxPath : [c.certPath, c.keyPath].filter(Boolean).join(' + ');
+    // An entry may only trust a CA for its hosts.
+    return c.pfxPath ? c.pfxPath : [c.certPath, c.keyPath].filter(Boolean).join(' + ') || (c.caPath ? `CA ${c.caPath}` : '');
   }
 }

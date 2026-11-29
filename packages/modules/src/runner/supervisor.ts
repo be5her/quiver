@@ -1,5 +1,4 @@
 import type { ChildProcess } from 'node:child_process';
-import { promises as fs } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -9,6 +8,8 @@ import {
   RunnerTaskSchema,
   dotenvToMap,
   hasNestedRepetition,
+  isSecretName,
+  textUrlScrubValues,
   newId,
   nowIso,
   parseDotenv,
@@ -22,8 +23,8 @@ import {
   type RunnerWaitResult,
   type WorkspaceApi,
 } from '@quiver/core';
-import { killTree, spawnTree } from '@quiver/core/node';
-import { findProfileFile } from '../env/files';
+import { killTree, resolveProjectPath, spawnTree } from '@quiver/core/node';
+import { findProfileFile, readEnvFile } from '../env/files';
 import { githubAccountEnv } from '../git/pr';
 
 // The process supervisor: runs saved tasks as whole process trees, keeps their output, tells when they are ready,
@@ -60,6 +61,8 @@ interface Run {
   task: RunnerTask;
   /** Values never shown in the output: the GitHub token the task got from the workspace's account. */
   secrets?: string[];
+  /** Values an agent never reads in the output: those of the credential-named variables the task was started with. */
+  agentSecrets?: string[];
   proc: RunnerProc;
   out: RingBuffer<RunnerOutputLine>;
   child: ChildProcess | null;
@@ -131,11 +134,18 @@ export function leavesFolder(back: string): boolean {
   return back === '..' || back.startsWith(`..${path.sep}`) || path.isAbsolute(back);
 }
 
-/** A path inside the workspace folder; one that climbs out of it is refused. */
-function insideWorkspace(ws: WorkspaceApi, rel: string): string {
+/**
+ * A path inside the workspace folder; one that climbs out of it is refused, also through a link (a committed task's
+ * folder linking out of the project, checked by real path), and so is one under `.git` or `.quiver`.
+ */
+async function insideWorkspace(ws: WorkspaceApi, rel: string): Promise<string> {
   const root = path.resolve(ws.path);
   const abs = path.resolve(root, rel || '.');
-  if (leavesFolder(path.relative(root, abs))) throw new QuiverError('INVALID_INPUT', `${rel} is outside the workspace folder`);
+  const back = path.relative(root, abs);
+  if (leavesFolder(back)) throw new QuiverError('INVALID_INPUT', `${rel} is outside the workspace folder`);
+  if (!back) return abs;
+  const placed = await resolveProjectPath(root, back);
+  if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `The task's folder must be inside the workspace folder: ${placed.refused}`);
   return abs;
 }
 
@@ -151,12 +161,10 @@ async function profileEnv(ws: WorkspaceApi, cwd: string, profile: string): Promi
     const elsewhere = found.candidates.length ? `; other folders have ${found.candidates.join(', ')}, so give the one to use as the profile` : '';
     throw new QuiverError('NOT_FOUND', `No env file for the profile ${name} (.env.${name} or ${name}.env) in the task's folder or above it${elsewhere}`);
   }
-  try {
-    return dotenvToMap(parseDotenv(await fs.readFile(found.abs, 'utf8')));
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new QuiverError('NOT_FOUND', `No env file for the profile ${name}: ${found.rel} does not exist`);
-    throw err;
-  }
+  // Read through the env module's check, links and all, as env.file.read would.
+  const text = await readEnvFile(ws, found.rel);
+  if (text === null) throw new QuiverError('NOT_FOUND', `No env file for the profile ${name}: ${found.rel} does not exist`);
+  return dotenvToMap(parseDotenv(text));
 }
 
 /** A pattern longer than this is refused before it is even looked at. */
@@ -340,12 +348,21 @@ async function launch(run: Run): Promise<void> {
   // get it, and an open port would mark the task ready at once. The ready pattern, when there is one, still counts.
   let portHeld = false;
   try {
-    const cwd = insideWorkspace(ws, task.cwd);
+    const cwd = await insideWorkspace(ws, task.cwd);
     // The GitHub account the workspace chose comes first, so a task's own GH_TOKEN or git settings still win.
     const accountEnv = await githubAccountEnv(ws, cwd, (line) => record(run, 'system', line));
-    if (accountEnv.GH_TOKEN) run.secrets = [accountEnv.GH_TOKEN];
-    const env: Record<string, string> = { ...accountEnv, ...(task.envProfile ? await profileEnv(ws, cwd, task.envProfile) : {}) };
+    const profile = task.envProfile ? await profileEnv(ws, cwd, task.envProfile) : {};
+    const env: Record<string, string> = { ...accountEnv, ...profile };
     for (const kv of task.env) if (kv.enabled && kv.key) env[kv.key] = kv.value;
+    if (accountEnv.GH_TOKEN) run.secrets = [accountEnv.GH_TOKEN];
+    // The values of credential-named variables (from the env profile or the task's own env): scrubbed from what an
+    // agent reads of the output, never from what is recorded (a short `PASSWORD=root` would mask every "root" the
+    // user reads, and ready patterns would stop matching).
+    run.agentSecrets = Object.entries({ ...profile, ...Object.fromEntries(task.env.filter((kv) => kv.enabled && kv.key).map((kv) => [kv.key, kv.value])) })
+      .filter(([key, value]) => isSecretName(key) && value.trim() !== '')
+      .map(([, value]) => value);
+    // A token used as a URL's whole userinfo in the command or any env value, which the task may print outside a URL.
+    run.agentSecrets.push(...[task.command, ...Object.values(env)].flatMap((text) => textUrlScrubValues(text)));
     portHeld = task.port !== undefined && (await portOpen(task.port));
     // A stop that came while the environment was read (an auto restart) wins.
     if (run.stopping) {
@@ -539,6 +556,13 @@ export function readOutput(ws: WorkspaceApi, taskId: string, opts: { runId?: str
   return { runId: run.proc.runId, lines: read.items.map((i) => i.value), next: read.next, dropped: read.dropped };
 }
 
+/** The values of the credential-named variables a run (the latest, or `runId`) of the task was started with, to scrub from what an agent reads. */
+export function runAgentSecrets(ws: WorkspaceApi, taskId: string, runId?: string): string[] {
+  const runs = workspaces.get(ws.id)?.get(taskId)?.runs ?? [];
+  const run = runId ? runs.find((r) => r.proc.runId === runId) : runs.at(-1);
+  return run?.agentSecrets ?? [];
+}
+
 /** Writes to the process's stdin as given; add a line break to send a line. */
 export function writeInput(ws: WorkspaceApi, taskId: string, text: string): RunnerProcInfo {
   const run = currentRun(ws.id, taskId);
@@ -551,11 +575,13 @@ export function writeInput(ws: WorkspaceApi, taskId: string, text: string): Runn
  * Waits until the task is ready, or until a line of the current run matches `pattern` (lines it printed before the
  * call count too). Gives up when the run ends first or the time is up.
  */
-export function waitFor(ws: WorkspaceApi, taskId: string, opts: { pattern?: string; timeoutMs: number }): Promise<RunnerWaitResult> {
+export function waitFor(ws: WorkspaceApi, taskId: string, opts: { pattern?: string; timeoutMs: number; scrub?: (text: string) => string }): Promise<RunnerWaitResult> {
   const run = currentRun(ws.id, taskId);
   if (!run) throw new QuiverError('NOT_FOUND', `The task ${taskId} has not run`);
   const pattern = opts.pattern ? compilePattern(opts.pattern, 'The pattern') : null;
-  const matches = (line: RunnerOutputLine) => line.stream !== 'system' && pattern!.test(stripAnsi(line.text));
+  // `scrub`: the line as the caller reads it (an agent's, with secrets masked) is what its pattern sees.
+  const scrub = opts.scrub ?? ((text: string) => text);
+  const matches = (line: RunnerOutputLine) => line.stream !== 'system' && pattern!.test(scrub(stripAnsi(line.text)));
   return new Promise((resolve) => {
     let timer: NodeJS.Timeout | undefined;
     const finish = (result: Omit<RunnerWaitResult, 'proc'>) => {

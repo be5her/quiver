@@ -12,7 +12,7 @@ A connection is one JSON file under `.quiver/metabase-connections/`: a name, the
 
 **Test** asks Metabase who the connection is (`/api/user/current`) and which version it runs, and shows "Signed in as … · Metabase v…". When a request cannot authenticate it fails with a code the views act on:
 - `SIGN_IN_REQUIRED`: a browser connection with no session on this machine. The views offer "Sign in to Metabase".
-- `AUTH_REQUIRED`: an API key connection with no key on this machine.
+- `AUTH_REQUIRED`: an API key connection with no key on this machine, or one whose stored key was set for another address (`details.reason: "secret-unbound"`, see Storage).
 - `AUTH_FAILED`: Metabase refused the key (401 or 403), because it was revoked or mistyped.
 
 For the last two the views offer to open the connection, where the key is set. Other failures show Metabase's own message.
@@ -27,9 +27,13 @@ For the last two the views offer to open the connection, where the key is set. O
 
 ## Storage
 
-Connections are committed under `.quiver/metabase-connections/` and hold no secret. API keys are encrypted per machine in `.quiver/local` (`metabase-secrets`) and never committed. The native query history is per machine, under `.quiver/local` (`metabase-history`). Browser sign-ins are Electron session partitions in the app data folder, one per Metabase origin. Views refresh on `metabase.changed` when a session, a key or the history changes.
+Connections are committed under `.quiver/metabase-connections/` and hold no secret. API keys are encrypted per machine in `.quiver/local` (`metabase-secrets`) and never committed. A key in that file that was not encrypted on this machine (it came with the project, an archive or another machine) is not used and counts as not stored (`hasApiKey` false), and the connection's session says once that it must be entered again; deleting the connection removes it. The native query history is per machine, under `.quiver/local` (`metabase-history`). Browser sign-ins are Electron session partitions in the app data folder, one per Metabase origin. Views refresh on `metabase.changed` when a session, a key or the history changes.
+
+A stored API key is bound on this machine to the origin it was set for: when you set the key in the connection tab (or `metabase.apikey.set` from Quiver or the command line), Quiver records the origin of the connection's address (in `auto-run-approvals.json` in the app data folder, as kind `metabase-secret`, only a SHA-256). Before every request that would carry the key, by anyone, the connection's current origin is compared with it; when it differs the key is not sent and nothing is requested: the call fails with `AUTH_REQUIRED` and `details.reason: "secret-unbound"`, saying the stored API key was saved for a different address and to open the connection and enter it again, and the session check shows the connection signed out with that message, so the views offer to open the connection where the key is set. A pull or an agent's edit that gives the committed connection another address therefore never takes the key along. Saving the new address keeps the old binding; setting the key again binds it to the address the connection has now. The connection tab sends the address it showed with the key (`forUrl`): when the connection was pointed elsewhere meanwhile (a pull, an agent), the key is refused with `CONFLICT` ("This connection's address changed while you were entering the secret (now …)") and neither stored nor sent; from the command line `forUrl` may be left out. Clearing the key or deleting the connection drops the binding, and an agent's `metabase_apikey_set` (mutations allowed) never makes or moves one. Keys stored before Quiver bound them are not bound automatically: each such connection shows the error once ("saved before Quiver recorded the address") until the key is set again. Browser sign-ins are not concerned: their session lives in the partition of the origin itself.
 
 ## Agents
+
+An error Metabase answered with has the connection's API key scrubbed where it is built, so no command returns it, `metabase_session` and `metabase_connection_test` among them.
 
 Allowed:
 - `metabase_connection_list`, `metabase_connection_get` and `metabase_connection_test`
@@ -41,24 +45,30 @@ Allowed:
 - `metabase_history_list`
 
 Decided per call:
-- `metabase_connection_save`: gated when it gives a connection with a stored API key another `url` (the key would be sent there); creating, renaming and other changes are allowed
+- `metabase_connection_save`: gated when it gives a connection with a stored API key another `url` (the key would be sent there), or a browser sign-in connection another `url` (your next sign-in would open its page); creating, renaming and other changes are allowed
 - `metabase_query_run`: `SELECT`, `SHOW` and `EXPLAIN` work, anything that writes is gated
-- `metabase_export`: exports a question (`cardId`), SQL (`sql`) or a table through filters (`tableId`); gated when it writes a file, or when its SQL writes; without a path it returns CSV or JSON as text
+- `metabase_export`: exports a question (`cardId`), SQL (`sql`) or a table through filters (`tableId`); gated when it writes a file, or when its SQL writes; without a path it returns CSV or JSON as text. With mutations enabled an agent's file (its name with the extension added) must still be inside the workspace folder, links followed, not a link itself and never under `.git` or `.quiver` (in any spelling Windows opens the same, `.GIT`, `.quiver.`), checked before anything reaches Metabase and before the user is asked; the user exports anywhere
 
 Gated:
 - `metabase_signout`, which ends a session every connection to that Metabase shares
-- `metabase_apikey_set` and `metabase_apikey_clear`
+- `metabase_apikey_set` and `metabase_apikey_clear`; a key an agent sets is never bound to an address, so it is not sent until you set it in Quiver
 - `metabase_connection_delete`, which also clears the key
 - `metabase_history_clear`
 
+The sign-in window shows https only, or plain http on this machine (`127.0.0.1`, `localhost`, `[::1]`): a page navigating, a server redirecting or a popup opening anywhere else is stopped, and the window's title names the origin shown (a page cannot change it). A frame inside the page is held to the same rule, and a download the page starts is cancelled. A browser connection whose address is plain http on the network (a LAN name such as `http://metabase.lan`) is refused for sign-in with INVALID_INPUT saying that sign-in pages must be https, or http on this machine only, as the password and session would cross the network readable; there is no way around it, so use its https address.
+
 Signing in is not a tool: it needs a person at the window, so `metabase.signin` is hidden from MCP and the palette. A call from an agent when nobody is signed in fails with `SIGN_IN_REQUIRED`, and its message tells the agent to ask you to sign in from Quiver's Metabase view. API keys are never returned: `metabase_apikey_set` answers with the connection summary, which says only whether a key is stored (`hasApiKey`).
+
+An API key goes to the connection's own origin only, for anyone's call (fetch keeps `x-api-key` on a redirect to another host): a redirect within the Metabase origin is followed, one to another origin fails with an error naming it and nothing is sent there.
 
 ## Verified by
 
-The smoke runs a fake Metabase. Its login page signs in the way Google's button does: it opens a popup, which sets the `metabase.SESSION` cookie without an expiry, as Metabase does after a Google sign-in, and posts the outcome back, without anyone clicking (the Logs part's fake Grafana covers the redirect flow); it also accepts a fixed API key. It has one database with two tables, a collection tree with a sub-collection, two native questions (one with a text parameter it echoes in a column) and a dashboard with both. `/api/dataset` records the SQL it gets, fails a query that mentions `boom` the way Metabase fails one, and truncates a large one at 2000 rows. It answers query builder (MBQL) table queries from the table's fixed rows, applying the filters, the order, the limit and the page, records each body it gets, and fails a table that does not exist the way Metabase does. The export endpoints answer CSV, JSON and Excel bytes, for table queries too.
+The smoke runs a fake Metabase. Its login page signs in the way Google's button does: it opens a popup, which sets the `metabase.SESSION` cookie without an expiry, as Metabase does after a Google sign-in, and posts the outcome back, without anyone clicking (the Logs part's fake Grafana covers the redirect flow); it also accepts a fixed API key. It has one database with two tables, a collection tree with a sub-collection, two native questions (one with a text parameter it echoes in a column) and a dashboard with both. `/api/dataset` records the SQL it gets, fails a query that mentions `boom` the way Metabase fails one, and truncates a large one at 2000 rows. It answers query builder (MBQL) table queries from the table's fixed rows, applying the filters, the order, the limit and the page, records each body it gets, and fails a table that does not exist the way Metabase does. The export endpoints answer CSV, JSON and Excel bytes, for table queries too. A separate local server answering 307 to another origin checks that an API-key connection's test fails naming it, with no second request.
 
 The host-level checks cover:
 - normalising the address and refusing a bad one
+- an agent moving a browser connection to another address gated (the same address not), and a sign-in at a plain http address on the network refused
+- an API key not encrypted on this machine reported as not stored, the session saying to enter it again, and deleting the connection removing it
 - `SIGN_IN_REQUIRED` before signing in, then sign-in, who is signed in, the session cookie kept for 14 days so it survives a restart, and a second sign-in that opens no window and keeps a session cookie that has no expiry yet
 - databases, tables with their fields, the collection tree and items, and search
 - a question with a parameter and its columns, and a dashboard's questions
@@ -67,6 +77,7 @@ The host-level checks cover:
 - a CSV export as text and an Excel export to a file, and a table export through a filter as CSV text
 - the history and clearing it
 - an API key connection: `AUTH_REQUIRED` before a key, setting it, the test with the key, a summary that says a key is stored but never holds it, and clearing it
+- the key's binding: a UI `apikey.set` binds it and calls work; a change of address in the committed file on disk (as a pull makes it) refuses the next call, an agent's test and the session check with `secret-unbound`, and the fake sees no key; a UI save of the new address, an agent's `apikey.set` (mutations allowed) and a UI `apikey.set` whose `forUrl` is the old address (`CONFLICT`) still refuse; setting it again works; a key written straight into the local secrets file is refused with the "before Quiver recorded" message; deleting drops the binding
 - what agents may call: no sign-in tool, `metabase_table_rows` allowed, an `INSERT` refused and a `SELECT` allowed, and the gated commands refused, and moving a connection with a stored key to another address refused while a rename is allowed
 - sign-out on Metabase and locally
 
@@ -79,3 +90,5 @@ In the UI, the checks cover:
 - the error box with its Sign in button
 
 The smoke checks are in [`src/main/smoke/parts/metabase.ts`](../../../../src/main/smoke/parts/metabase.ts); `npm run smoke -- metabase` runs them alone, with `--shots` for the UI checks.
+
+An agent's `metabase_export` to an absolute path outside the project, a `..` path or `.quiver` is refused before anything reaches the fake Metabase and before the user is asked; inside the project it writes the file.

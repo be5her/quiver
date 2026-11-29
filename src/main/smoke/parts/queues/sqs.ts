@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { QueueConnection, QueueDestination, QueueMessage } from '@quiver/core';
-import { until, type SmokeSection } from '../../part';
+import { outcomeOf, pullChange, secretBindings, until, type Outcome, type SmokeSection } from '../../part';
 import { startFakeSqs } from '../../fake-sqs';
 
 type Summary = QueueConnection & { secrets: string[] };
@@ -12,7 +12,8 @@ type Wait = { message: QueueMessage | null; timedOut: boolean };
 type Tested = { ok: boolean; message: string };
 
 // Queues: the SQS driver against a fake of the SQS JSON protocol, which this section starts and closes itself.
-const section: SmokeSection = async ({ host, check, run, ws, folder, rpc }) => {
+const section: SmokeSection = async (t) => {
+  const { host, check, run, ws, folder, rpc } = t;
   const fail = async (id: string, input: unknown): Promise<string> => {
     const out = await host.invoke(id, input, { caller: 'ui', workspaceId: ws.id });
     return out.ok ? 'ok' : out.error.code;
@@ -296,23 +297,81 @@ const section: SmokeSection = async ({ host, check, run, ws, folder, rpc }) => {
     check('sqs: a tail ends once the connection it started on changes', quiet.consumer.status === 'error' && (quiet.consumer.error ?? '').includes('connection changed'), quiet.consumer);
     await run('queues.consumer.stop', { consumerId: quietTail.id, forget: true }, ws.id);
 
-    // A pulled commit that points the connection at another endpoint (localhost instead of 127.0.0.1: another origin,
-    // the same fake) does not take the stored key along; a rename keeps refusing; the key typed again goes there.
+    // A stored key is bound on this machine to the endpoint and region it was saved for: a pulled commit that points the
+    // connection at another endpoint (localhost instead of 127.0.0.1: another origin, the same fake) does not take it
+    // along, for the UI or an agent; a rename or a save of the new endpoint without the key keeps refusing; the key typed again goes there.
+    const unbound = (o: Outcome, why: RegExp) => !o.ok && o.code === 'AUTH_REQUIRED' && o.reason === 'secret-unbound' && why.test(o.message ?? '');
+    const boundOnSave = (await secretBindings(t, 'queue-secret')).includes(moved.id);
     const pulledUrl = fake.url.replace('127.0.0.1', 'localhost');
-    await fs.writeFile(movedFile, JSON.stringify({ ...JSON.parse(await fs.readFile(movedFile, 'utf8')), endpoint: pulledUrl, accessKeyId: fake.accessKeyId }, null, 2));
-    await until(async () => (await run<Summary>('queues.connection.get', { id: moved.id }, ws.id)).endpoint === pulledUrl, 3000);
-    const pulledEndpoint = await fail('queues.destination.list', { connectionId: moved.id });
-    const pulledRequests = fake.seen.ops.length;
+    const pulled = await pullChange(t, 'queues', moved.id, { endpoint: pulledUrl, accessKeyId: fake.accessKeyId }, async () => (await run<Summary>('queues.connection.get', { id: moved.id }, ws.id)).endpoint === pulledUrl);
+    // A tail of another connection keeps polling the same fake, so only requests addressed to the pulled origin count.
+    const toPulled = () => fake.seen.hosts.filter((h) => h.startsWith('localhost')).length;
+    const pulledRequests = toPulled();
+    const pulledEndpoint = await outcomeOf(t, 'queues.destination.list', { connectionId: moved.id });
+    const agentPulled = await outcomeOf(t, 'queues.destination.list', { connectionId: moved.id }, 'mcp');
+    const testPulled = await run<Tested>('queues.connection.test', { id: moved.id }, ws.id);
     await run('queues.connection.save', { connection: { id: moved.id, name: 'smoke sqs moved again' } }, ws.id);
-    const afterRename = await fail('queues.destination.list', { connectionId: moved.id });
-    const signedElsewhere = fake.seen.ops.length - pulledRequests;
+    const afterRename = await outcomeOf(t, 'queues.destination.list', { connectionId: moved.id });
+    await run('queues.connection.save', { connection: { id: moved.id, endpoint: pulledUrl, region: 'us-east-1' } }, ws.id);
+    const keptStored = await outcomeOf(t, 'queues.destination.list', { connectionId: moved.id });
+    const agentSave = await outcomeOf(t, 'queues.connection.save', { connection: { id: moved.id }, secrets: { secretAccessKey: fake.secretAccessKey } }, 'mcp', true);
+    const afterAgentSave = await outcomeOf(t, 'queues.destination.list', { connectionId: moved.id });
+    const signedElsewhere = toPulled() - pulledRequests;
     await run('queues.connection.save', { connection: { id: moved.id }, secrets: { secretAccessKey: fake.secretAccessKey } }, ws.id);
-    const reentered = await fail('queues.destination.list', { connectionId: moved.id });
+    const reentered = await outcomeOf(t, 'queues.destination.list', { connectionId: moved.id });
     check(
-      'sqs: a stored key stays with the endpoint it was saved for: a pulled endpoint is refused, also after a rename, until the key is typed again',
-      pulledEndpoint === 'AUTH_FAILED' && afterRename === 'AUTH_FAILED' && signedElsewhere === 0 && reentered === 'ok',
-      { pulledEndpoint, afterRename, signedElsewhere, reentered },
+      'sqs: a stored key goes only to the endpoint it was saved for: a pulled endpoint is refused (secret-unbound) for the UI and agents and nothing is signed; a rename, a save of the new endpoint without the key or an agent saving one does not bind it; typing it again does',
+      boundOnSave && pulled &&
+        unbound(pulledEndpoint, /saved for a different address/) && unbound(agentPulled, /enter the secret again/) && !testPulled.ok && /different address/.test(testPulled.message) &&
+        unbound(afterRename, /different address/) && unbound(keptStored, /different address/) && agentSave.ok && unbound(afterAgentSave, /different address/) && signedElsewhere === 0 && reentered.ok,
+      { boundOnSave, pulled, pulledEndpoint, agentPulled, testPulled, afterRename, keptStored, agentSave, afterAgentSave, signedElsewhere, reentered: reentered.ok ? 'ok' : reentered },
     );
+    // A key stored before bindings (written straight into the local file, as an older version did) is refused with a
+    // message to enter it again, and the old bindings file a repository could ship is neither read nor written.
+    const legacy = await run<Summary>('queues.connection.save', { connection: { name: 'smoke sqs legacy', kind: 'sqs', endpoint: pulledUrl, accessKeyId: fake.accessKeyId } }, ws.id);
+    ids.push(legacy.id);
+    const localDir = path.join(folder, '.quiver', 'local');
+    const secretsDoc = JSON.parse(await fs.readFile(path.join(localDir, 'queues-secrets.json'), 'utf8')) as Record<string, Record<string, string>>;
+    await fs.writeFile(path.join(localDir, 'queues-secrets.json'), JSON.stringify({ ...secretsDoc, [legacy.id]: secretsDoc[moved.id] }, null, 2));
+    await fs.writeFile(path.join(localDir, 'queues-secret-bindings.json'), JSON.stringify({ [legacy.id]: 'http://127.0.0.1 (us-east-1)' }, null, 2));
+    const legacyRequests = toPulled();
+    const legacyUse = await outcomeOf(t, 'queues.destination.list', { connectionId: legacy.id });
+    const legacySigned = toPulled() - legacyRequests;
+    const bindingsFile = await fs.readFile(path.join(localDir, 'queues-secret-bindings.json'), 'utf8');
+    await fs.rm(path.join(localDir, 'queues-secret-bindings.json'), { force: true });
+    await run('queues.connection.delete', { id: moved.id }, ws.id);
+    await run('queues.connection.delete', { id: legacy.id }, ws.id);
+    const left = await secretBindings(t, 'queue-secret');
+    check(
+      'sqs: a key stored before bindings is refused with a message to enter it again (the old bindings file changes nothing), and deleting a connection drops its binding',
+      unbound(legacyUse, /before Quiver recorded/) && legacySigned === 0 && bindingsFile.includes(legacy.id) && !left.includes(moved.id) && !left.includes(legacy.id),
+      { legacyUse, legacySigned, left },
+    );
+
+    // One binding covers both secrets of an access key. Saving one where the binding matches keeps the other; saving one
+    // after a pull moved the connection removes (and names) the stored one the save did not give, so it never goes there.
+    {
+      type Saved = Summary & { droppedSecrets?: string[] };
+      const two = await run<Saved>('queues.connection.save', { connection: { name: 'smoke sqs two secrets', kind: 'sqs', endpoint: fake.url, accessKeyId: fake.accessKeyId }, secrets: { secretAccessKey: fake.secretAccessKey, sessionToken: 'token-1' } }, ws.id);
+      ids.push(two.id);
+      const sameTarget = await run<Saved>('queues.connection.save', { connection: { id: two.id }, secrets: { sessionToken: 'token-2' } }, ws.id);
+      const stillWorks = await outcomeOf(t, 'queues.destination.list', { connectionId: two.id });
+      const movedTwo = await pullChange(t, 'queues', two.id, { endpoint: pulledUrl }, async () => (await run<Summary>('queues.connection.get', { id: two.id }, ws.id)).endpoint === pulledUrl);
+      const signedBefore = toPulled();
+      const rebound = await run<Saved>('queues.connection.save', { connection: { id: two.id }, secrets: { sessionToken: 'token-3' } }, ws.id);
+      const afterRebound = await outcomeOf(t, 'queues.destination.list', { connectionId: two.id });
+      const signedTwo = toPulled() - signedBefore;
+      check(
+        'sqs: saving one secret keeps the other where the binding matches; after a pulled endpoint the stored secret the save does not give is removed and named, and the connection asks for it instead of signing with it',
+        sameTarget.secrets.join() === 'secretAccessKey,sessionToken' && !sameTarget.droppedSecrets && stillWorks.ok && movedTwo &&
+          rebound.droppedSecrets?.join() === 'secretAccessKey' && rebound.secrets.join() === 'sessionToken' && !afterRebound.ok && afterRebound.code === 'INVALID_INPUT' && /needs its secret/.test(afterRebound.message ?? '') && signedTwo === 0,
+        { sameTarget, stillWorks: stillWorks.ok || stillWorks, movedTwo, rebound, afterRebound, signedTwo },
+      );
+      // The token left is stored for the old endpoint; settings without an access key do not use it, so it is not checked (no secret-unbound).
+      await pullChange(t, 'queues', two.id, { endpoint: fake.url, accessKeyId: '' }, async () => (await run<Summary>('queues.connection.get', { id: two.id }, ws.id)).accessKeyId === '');
+      const withoutKey = await outcomeOf(t, 'queues.destination.list', { connectionId: two.id });
+      check('sqs: a stored secret the settings do not use (no access key) does not lock the connection', !withoutKey.ok && withoutKey.code === 'INVALID_INPUT' && /access key of its own/.test(withoutKey.message ?? ''), withoutKey);
+    }
 
     // ---------- purge, groups, delete ----------
     await run('queues.destination.purge', { connectionId: conn.id, destination: 'orders' }, ws.id);
