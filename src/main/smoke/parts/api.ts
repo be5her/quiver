@@ -2214,7 +2214,8 @@ export default definePart({
         );
       } finally {
         await run('config.update', { patch: { mcp: { ...host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
-        await run('api.network.save', { proxy: 'none', url: '', noProxy: [] }, null);
+        // Back to the defaults a new install has, which a later check of the Settings page reads.
+        await run('api.network.save', { proxy: 'none', url: '', noProxy: ['localhost', '127.0.0.1', '::1'], username: '', password: '' }, null);
       }
       // URL credentials in rows not named like a credential, and the Basic header's base64, never reach an agent: not
       // in what was sent, the echoed response, nor an exported command.
