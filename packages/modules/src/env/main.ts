@@ -38,6 +38,7 @@ import {
 import { z } from 'zod';
 import { getEnvironment, listEnvironments, saveEnvironment } from '../api/env';
 import { EnvWatcher, backupFile, gitStatus, listBackups, readBackup, resolveEnvPath, scanEnvFiles } from './files';
+import { secretsCommands } from './secrets-commands';
 
 const watcher = new EnvWatcher();
 
@@ -483,7 +484,7 @@ const fileExport = defineCommand({
 
 export const envModule = defineModule({
   id: 'env',
-  commands: [fileList, fileRead, fileWrite, fileSet, fileUnset, fileCreate, fileDelete, fileDiff, fileSync, profileList, profileUse, backupList, backupRestore, fileImport, fileExport],
+  commands: [fileList, fileRead, fileWrite, fileSet, fileUnset, fileCreate, fileDelete, fileDiff, fileSync, profileList, profileUse, backupList, backupRestore, fileImport, fileExport, ...secretsCommands],
   onWorkspaceOpen: async (workspace, host) => {
     await listFiles(workspace, host).catch((err) => console.warn(`[quiver] env files of "${workspace.name}" not scanned: ${(err as Error).message}`));
   },

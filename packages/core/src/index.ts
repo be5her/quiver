@@ -30,6 +30,7 @@ export * from './models/realtime';
 export * from './models/mcp';
 export * from './models/mcp-recording';
 export * from './models/env';
+export * from './models/env-secrets';
 export * from './models/todo';
 export * from './models/logs';
 export * from './models/metabase';

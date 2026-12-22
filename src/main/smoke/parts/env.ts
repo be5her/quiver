@@ -5,10 +5,11 @@ import { promisify } from 'node:util';
 import type { EnvBackup, EnvDiff, EnvFileContent, EnvFileSummary, EnvProfileGroup, Environment } from '@quiver/core';
 import { findNode } from '../fake-tsh';
 import { definePart, scratchProject, until } from '../part';
+import { envSecretsSection } from './env/secrets';
 
 export default definePart({
   name: 'env',
-  summary: 'Env files: discovery, parsing, masking, edits, compare, profiles, backups, agents over MCP, the UI',
+  summary: 'Env files: discovery, parsing, masking, edits, compare, profiles, backups, encrypted secret sets, agents over MCP, the UI',
   async run(t) {
     const { host, check, run, ws, folder, hooksFolder, env, rpc, toolNames: names } = t;
 
@@ -281,6 +282,8 @@ export default definePart({
       }
     }
 
+    const secrets = await envSecretsSection(t);
+
     return {
       ui: async (u) => {
         const { js, wait, shot } = u;
@@ -401,6 +404,8 @@ export default definePart({
         check('ui: history lists the backups kept before each change', Array.isArray(backupRows) && backupRows.length >= 3 && backupRows.every((t: string) => t.includes('Restore')), backupRows);
         await clickEnvView('Keys');
         await wait(200);
+
+        if (secrets) await secrets.ui?.(u);
       },
     };
   },

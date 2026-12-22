@@ -190,6 +190,17 @@ const reasons: Record<string, string[]> = {
     'env.file.import',
     'env.file.export',
   ],
+  'every value (and the note) of a secret set masked by the env module; the commands that return a value or export are hidden, so never tools': [
+    'env.secrets.list',
+    'env.secrets.get',
+    'env.secrets.create',
+    'env.secrets.update',
+    'env.secrets.delete',
+    'env.secrets.set',
+    'env.secrets.rename',
+    'env.secrets.unset',
+    'env.secrets.import',
+  ],
   'tool results computed from what the agent passed in': [
     'tools.json.format',
     'tools.json.minify',

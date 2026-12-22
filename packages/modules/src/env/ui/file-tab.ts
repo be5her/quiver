@@ -1,12 +1,13 @@
 import { Component, computed, effect, inject, input, linkedSignal, signal, untracked } from '@angular/core';
 import { envKindLabel, type EnvFileContent, type EnvFileSummary, type EnvProfileGroup } from '@quiver/core';
 import { Badge, Button, CodeEditor, HostBridge, Icon, IconButton, Segment, Segmented, Select, Spinner, TabsState, Toasts, injectHostEvent, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
-import { Eye, EyeOff, Save, Trash2, Upload } from 'lucide';
+import { Eye, EyeOff, LockKeyhole, Save, Trash2, Upload } from 'lucide';
 import { EnvCompareView } from './compare-view';
 import { EnvActions, type FileView } from './env-actions';
 import { WARNING_TITLE, maskedText } from './env-format';
 import { EnvHistoryView } from './history-view';
 import { EnvKeysView } from './keys-view';
+import { EnvSecretsActions } from './secrets-actions';
 
 /** Text being edited, and the file text the edits started from. */
 interface Edit {
@@ -26,11 +27,12 @@ export class EnvFileTab implements TabComponent {
   private readonly tabs = inject(TabsState);
   private readonly toasts = inject(Toasts);
   protected readonly env = inject(EnvActions);
+  protected readonly secrets = inject(EnvSecretsActions);
 
   readonly tab = input.required<Tab>();
   readonly scope = input.required<string>();
 
-  protected readonly icons = { Eye, EyeOff, Save, Trash2, Upload };
+  protected readonly icons = { Eye, EyeOff, LockKeyhole, Save, Trash2, Upload };
   protected readonly warningTitle = WARNING_TITLE;
   protected readonly importTitle = 'Copy these keys into a Quiver environment for {{variables}}';
   private readonly filePath = computed(() => String(this.tab().data?.['path'] ?? ''));

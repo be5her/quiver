@@ -89,7 +89,7 @@ There is no OS keychain, so secrets the app encrypted on this machine cannot be 
 - `QUIVER_SECRET_<NAME>`: the name upper-cased, with camelCase and anything that is not a letter or digit turned into `_` (`token` is `QUIVER_SECRET_TOKEN`, `apiToken` and `api.token` are `QUIVER_SECRET_API_TOKEN`);
 - `--secrets <file.json>`: an object of name to value, which wins over the variables.
 
-Today that covers the API client's environments: a secret variable takes its value from its name, and that value is used for the run and never written to the project. What a headless command stores itself (a cookie jar, an OAuth token, a secret you save) is kept unencrypted (`plain:`) under `.quiver/local`, as the app does on a machine without a keychain; on your own machine, run such commands connected. A cookie jar the app encrypted is the exception: a headless run leaves it as it is and keeps the cookies its requests receive in memory for the run.
+Today that covers the API client's environments: a secret variable takes its value from its name, and that value is used for the run and never written to the project. What a headless command stores itself (a cookie jar, an OAuth token, a secret you save) is kept unencrypted (`plain:`) under `.quiver/local`, as the app does on a machine without a keychain; on your own machine, run such commands connected. A cookie jar the app encrypted is the exception: a headless run leaves it as it is and keeps the cookies its requests receive in memory for the run. So are the secret sets of the Env files module (`env.secrets.*`), which are never stored unencrypted: a headless run is refused with `SECRET_UNAVAILABLE`.
 
 ## CI: running a collection
 
