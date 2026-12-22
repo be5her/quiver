@@ -44,9 +44,9 @@ export interface ToolDescriptor {
   live?: boolean;
   /**
    * How the tool is drawn: text in the input and output editors (the default); 'qr' draws the QR tool's symbol from its
-   * result in place of the output editor; 'dns' and 'netscan' are views of their own in place of both editors.
+   * result in place of the output editor; 'random', 'dns' and 'netscan' are views of their own in place of both editors.
    */
-  render?: 'qr' | 'dns' | 'netscan';
+  render?: 'qr' | 'random' | 'dns' | 'netscan';
 }
 
 /** The JWT tab's verdict once a key is given: valid and when it expires, or what is wrong. */
@@ -146,6 +146,7 @@ export const TOOLS: ToolDescriptor[] = [
       { key: 'uppercase', label: 'Uppercase', type: 'boolean', default: false },
     ],
   },
+  { id: 'random', title: 'Random string', description: 'Passwords, keys and test data, optionally from a seed.', commandId: 'tools.random.string', render: 'random' },
   { id: 'timestamp', title: 'Timestamp', description: 'Convert between unix and ISO.', commandId: 'tools.timestamp.convert', inputKey: 'value', outputLanguage: 'json', placeholder: 'now, 1700000000, or 2026-01-01T00:00:00Z', live: true },
   {
     id: 'qr',
