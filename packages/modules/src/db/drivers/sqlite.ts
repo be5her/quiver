@@ -213,7 +213,8 @@ export class SqliteDriver implements Driver {
   }
 
   async tableRows(name: string, options: TableRowsOptions): Promise<DbTableRows> {
-    const target = qualifiedName('sqlite', name, options.database && options.database !== 'main' ? options.database : null);
+    const attached = options.database && options.database !== 'main' ? options.database : null;
+    const target = qualifiedName('sqlite', name, attached);
     const where = tableFilterClause('sqlite', options.where);
     const order = options.orderBy ? ` ORDER BY ${quoteIdentifier('sqlite', options.orderBy)} ${options.direction === 'desc' ? 'DESC' : 'ASC'}` : '';
     const select = `SELECT * FROM ${target}${where}${order} LIMIT ${options.limit} OFFSET ${options.offset}`;
@@ -230,7 +231,7 @@ export class SqliteDriver implements Driver {
     } catch (err) {
       throw wrapError(err);
     }
-    return { columns, rows, total, approximate: false, limit: options.limit, offset: options.offset, durationMs: performance.now() - started };
+    return { location: { database: attached, schema: null }, columns, rows, total, approximate: false, limit: options.limit, offset: options.offset, durationMs: performance.now() - started };
   }
 }
 

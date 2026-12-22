@@ -831,7 +831,7 @@ const tableRows = defineCommand({
   id: 'db.table.rows',
   title: 'Browse table rows',
   description:
-    'Pages through a table with optional WHERE filter and ordering. Returns rows as arrays in column order plus the total count. The filter is one condition, as written after WHERE (it goes in parentheses): no semicolons or comments, parentheses balanced. For agents it must only read (no writing function or variable assignment); anything else is refused, run it with db.query.run.',
+    'Pages through a table with optional WHERE filter and ordering. Returns rows as arrays in column order plus the total count, and the location they came from (the database connected to and, for PostgreSQL, the schema). The filter is one condition, as written after WHERE (it goes in parentheses): no semicolons or comments, parentheses balanced. For agents it must only read (no writing function or variable assignment); anything else is refused, run it with db.query.run.',
   scope: 'workspace',
   input: ConnectionIdInput.extend({
     table: SqlName,

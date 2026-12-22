@@ -6,7 +6,7 @@ import { DbActions } from './db-actions';
 import { DbError } from './db-error';
 import { ExportMenu, type ExportSource } from './export-menu';
 import { formatCell, formatCount, formatDuration } from './db-format';
-import { ResultGrid, type CellEdit, type FilterBy, type FollowKey, type GridSort } from './result-grid';
+import { ResultGrid, type CellEdit, type FilterBy, type FollowKey, type GridSort, type GridTable } from './result-grid';
 
 const PAGE = 100;
 
@@ -77,6 +77,12 @@ export class TableDataView {
 
   protected readonly primaryKey = computed(() => this.detail()?.primaryKey ?? []);
   protected readonly editable = computed(() => this.primaryKey().length > 0);
+  /** For "Copy path": where the rows in hand were read from, under the connection's name. */
+  protected readonly source = computed<GridTable | null>(() => {
+    const data = this.rows.value();
+    const connection = this.connectionName();
+    return data && connection ? { connection, ...data.location, table: this.table(), primaryKey: this.detail()?.primaryKey ?? null } : null;
+  });
   protected readonly readOnlyReason = computed(() => (this.detail() && !this.editable() ? 'Read-only: no primary key' : null));
   protected readonly foreignKeys = computed(() => this.detail()?.foreignKeys ?? []);
   private readonly columnNames = computed(() => (this.rows.value()?.columns ?? []).map((c) => c.name));
