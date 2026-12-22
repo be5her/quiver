@@ -3,6 +3,7 @@ import type { ApiAuth, ApiCollection, ApiRequest, FormField, KeyValue, RequestBo
 import type { McpServer, McpServerDraft } from './models/mcp';
 import type { MockCapturedRequest, MockFallback, MockReplayResult, MockRoute, MockRouteDraft, MockServer, MockServerDraft } from './models/mock';
 import type { RealtimeConnection, RealtimeConnectionDraft } from './models/realtime';
+import type { RunnerScript } from './models/runner';
 import {
   REDACTED,
   isSecretName,
@@ -19,7 +20,7 @@ import {
 } from './redact';
 
 // What agents read of the definitions saved with a project (requests, collections, MCP servers, realtime connections,
-// mock servers, runner tasks) and of what a mock server captured: the credentials typed into them masked, and the way
+// mock servers, runner tasks and scripts) and of what a mock server captured: the credentials typed into them masked, and the way
 // back (`restoreMasked*`): a definition an agent read and saves again keeps the credentials it could not see, as long
 // as nothing that decides where they go or what uses them changed.
 
@@ -200,6 +201,19 @@ export function redactRunnerTask<T extends { command?: string; env?: KeyValue[] 
   const out: T = { ...task };
   if (typeof task.command === 'string') out.command = scrubText(task.command);
   if (task.env) out.env = redactSecretRows(task.env);
+  return out;
+}
+
+/**
+ * A runner script as an agent reads it: the URL credentials in its code, arguments and interpreter command masked. In
+ * code, `?token=${token}` names a variable and holds no credential, so its `$` (where the URL ends) is left alone.
+ */
+export function redactRunnerScript<T extends { code?: string; args?: string[]; interpreter?: string[] }>(script: T): T {
+  if (!script || typeof script !== 'object') return script;
+  const out: T = { ...script };
+  if (typeof script.code === 'string') out.code = script.code.split(/(?<==)(?=\$\{)/).map((part) => scrubText(part)).join('');
+  if (Array.isArray(script.args)) out.args = script.args.map((arg) => scrubText(arg));
+  if (Array.isArray(script.interpreter)) out.interpreter = script.interpreter.map((part) => scrubText(part));
   return out;
 }
 
@@ -411,6 +425,21 @@ export function restoreMaskedRunnerTask<T extends { id?: string; command?: strin
   if (incoming.command !== undefined) out.command = existing.command;
   if (incoming.env) out.env = restoreRows(existing.env, shown.env, incoming.env);
   return out;
+}
+
+/**
+ * A runner script draft an agent saves: the credentials in its code, arguments and interpreter back only while
+ * everything that decides what runs with them (its language, code, arguments, interpreter, extension, folder and env
+ * profile) is as shown, so in practice when only its name changes. Otherwise it is saved as written, masks and all.
+ */
+export function restoreMaskedRunnerScript<T extends Partial<RunnerScript>>(existing: RunnerScript | undefined, incoming: T): T {
+  if (!existing || !incoming || incoming.id !== existing.id) return incoming;
+  const shown = redactRunnerScript(existing);
+  incoming = whole(shown, incoming);
+  const unchanged =
+    (['language', 'code', 'args', 'interpreter', 'extension', 'cwd'] as const).every((field) => kept(incoming[field], shown[field])) &&
+    (incoming.envProfile === undefined || (incoming.envProfile.trim() || undefined) === (existing.envProfile || undefined));
+  return unchanged ? { ...incoming, code: existing.code, args: existing.args, interpreter: existing.interpreter } : incoming;
 }
 
 /** A proxy URL an agent saves: the stored one when it is exactly what the agent was shown (its password masked), otherwise as written. */

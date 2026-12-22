@@ -61,7 +61,7 @@ const procList = defineCommand({
   id: 'runner.proc.list',
   title: 'List running tasks',
   description:
-    'Lists the latest run of every task started since the workspace opened: `state` (starting, ready, running, stopping, exited, crashed), `pid`, `uptimeMs` while it runs, `port`, `restarts` (automatic restarts of this run) and `restartAt` when a crashed task with auto restart is waiting to start again. A task with a ready pattern or a port stays `starting` until the pattern prints or the port accepts connections; one without either is `running`.',
+    'Lists the latest run of every task and script (`taskId` is then `script:<id>`) started since the workspace opened: `state` (starting, ready, running, stopping, exited, crashed), `pid`, `uptimeMs` while it runs, `port`, `restarts` (automatic restarts of this run) and `restartAt` when a crashed task with auto restart is waiting to start again. A task with a ready pattern or a port stays `starting` until the pattern prints or the port accepts connections; one without either is `running`, and so is a script. `stopped` marks a run that exited because it was asked to.',
   scope: 'workspace',
   input: z.object({}),
   handler: async (_input, ctx) => listProcs(ws(ctx)),
@@ -71,7 +71,7 @@ const procStart = defineCommand({
   id: 'runner.proc.start',
   title: 'Start task',
   description:
-    'Starts a saved task through the shell in its folder, as a new run with its own output. A task already running (or waiting to restart) is left alone and its run returned. Returns at once; use runner.proc.wait to wait until it is ready.',
+    'Starts a saved task through the shell in its folder, or a script (`script:<id>`) with its interpreter, as a new run with its own output. A task already running (or waiting to restart) is left alone and its run returned. Returns at once; use runner.proc.wait to wait until it is ready.',
   scope: 'workspace',
   mutating: true,
   input: RunnerTaskRefInputSchema,
@@ -113,7 +113,7 @@ const procWait = defineCommand({
   id: 'runner.proc.wait',
   title: 'Wait for task',
   description:
-    'Waits until the task\'s current run is ready (its ready pattern printed or its port opened; a task with neither counts once started), or, with `pattern`, until a line of the run matches that regular expression (case-insensitive; lines printed before the call count). Answers `matched`, `timedOut`, the matching `line` and the run. Ends early with `matched: false` when the run exits without a restart pending.',
+    'Waits until the task\'s current run is ready (its ready pattern printed or its port opened; a task with neither counts once started), or, with `pattern`, until a line of the run matches that regular expression (case-insensitive; lines printed before the call count). Answers `matched`, `timedOut`, the matching `line` and the run. Ends early with `matched: false` when the run exits without a restart pending, so a pattern the output never has waits for a script to end.',
   scope: 'workspace',
   input: RunnerWaitInputSchema,
   // The user's pattern is matched against the line as printed; an agent's against the line as it reads it (scrubbed),
