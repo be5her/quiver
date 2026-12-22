@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { HostEventMessage, RunnerOutputChunk, RunnerTask, WorkspaceInfo } from '@quiver/core';
+import { findNode } from '../../fake-tsh';
 import { until, type SmokeSection } from '../../part';
 
 interface Discovered {
@@ -165,7 +166,7 @@ const section: SmokeSection = async ({ host, check, run, ws, rpc, toolNames }) =
     check('runner: a saved discovered task starts through runner.proc.start', ran);
 
     // ---------- delete stops a running task first ----------
-    const long = await run<RunnerTask>('runner.task.save', { task: { name: 'long', command: `"${process.execPath}" -e "setTimeout(() => {}, 60000)"`, env: [{ id: 'n', key: 'ELECTRON_RUN_AS_NODE', value: '1', enabled: true }] } }, fx.id);
+    const long = await run<RunnerTask>('runner.task.save', { task: { name: 'long', command: `"${findNode()}" -e "setTimeout(() => {}, 60000)"` } }, fx.id);
     const started = await run<{ pid?: number }>('runner.proc.start', { taskId: long.id }, fx.id);
     const removed = await run<{ deleted: boolean; stopped: { state: string } | null }>('runner.task.delete', { id: long.id }, fx.id);
     check('runner: deleting a running task stops it first', removed.deleted && removed.stopped?.state === 'exited' && Boolean(started.pid), removed);
@@ -222,15 +223,14 @@ const section: SmokeSection = async ({ host, check, run, ws, rpc, toolNames }) =
   // ---------- what an agent reads of a task's credential env, and what the output shows ----------
   const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
   const env = [
-    { id: 'n', key: 'ELECTRON_RUN_AS_NODE', value: '1', enabled: true },
     { id: 'p', key: 'DB_PASSWORD', value: 'rn-pw-12345', enabled: true },
   ];
-  const maskedTask = await run<RunnerTask>('runner.task.save', { task: { name: 'masked', command: `"${process.execPath}" -e "console.log('pw=' + process.env.DB_PASSWORD)"`, env } }, ws.id);
+  const maskedTask = await run<RunnerTask>('runner.task.save', { task: { name: 'masked', command: `"${findNode()}" -e "console.log('pw=' + process.env.DB_PASSWORD)"`, env } }, ws.id);
   const agentTask = await asAgent('runner.task.get', { id: maskedTask.id });
   const uiTask = await run<RunnerTask>('runner.task.get', { id: maskedTask.id }, ws.id);
   check(
     'runner agent masks: runner_task_get masks a credential-named env value, the UI shows it',
-    agentTask.ok && !JSON.stringify(agentTask.result).includes('rn-pw-12345') && (agentTask.result as RunnerTask).env[1].value === '••••••••' && uiTask.env[1].value === 'rn-pw-12345',
+    agentTask.ok && !JSON.stringify(agentTask.result).includes('rn-pw-12345') && (agentTask.result as RunnerTask).env[0].value === '••••••••' && uiTask.env[0].value === 'rn-pw-12345',
     agentTask.ok ? (agentTask.result as RunnerTask).env : agentTask.error,
   );
   const permsBefore = host.config.get().mcp;

@@ -5,6 +5,7 @@ import type { BrowserWindow } from 'electron';
 import type { Environment, WorkspaceInfo } from '@quiver/core';
 import type { Host } from '../host';
 import { startFixtures } from './fixtures';
+import { emulateFocus, isolateWindow } from './isolate';
 import { freePort, type PartHooks, type RpcResult, type SmokeContext, type SmokePart, type UiContext } from './part';
 import api from './parts/api';
 import cli from './parts/cli';
@@ -166,6 +167,7 @@ export async function runSmokeTest(host: Host, openWindow: () => BrowserWindow):
     // The renderer loads when a part has checks for it: always in a full run, which checks that it boots cleanly.
     if (withHooks('renderer').length || (shotsDir && withHooks('ui').length)) {
       win = openWindow();
+      isolateWindow(win, { show: Boolean(shotsDir) });
       const errors: string[] = [];
       win.webContents.on('console-message', (e) => {
         if (e.level === 'error') errors.push(e.message);
@@ -174,6 +176,7 @@ export async function runSmokeTest(host: Host, openWindow: () => BrowserWindow):
         win!.webContents.once('did-finish-load', () => resolve());
         win!.webContents.once('did-fail-load', (_e, code, desc) => reject(new Error(`renderer failed to load: ${code} ${desc}`)));
       });
+      await emulateFocus(win);
       await new Promise((r) => setTimeout(r, 2500));
       const title = await win.webContents.executeJavaScript('document.querySelector("[data-testid=app-ready]") ? "ready" : "not-ready"');
       check('renderer mounted', title === 'ready', title);

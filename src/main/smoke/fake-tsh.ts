@@ -134,7 +134,10 @@ export async function writeFakeTsh(dir: string, redisPort: number): Promise<Fake
   };
 }
 
-/** `npm run smoke` always has node on PATH; resolve it to an absolute path so spawn needs no shell. */
+/**
+ * The Node that runs the fakes and the fixtures' servers. `npm run smoke` always has it on PATH; resolved to an absolute
+ * path so spawn needs no shell. Not Electron run as Node: on Windows that can take many seconds to end once killed.
+ */
 export function findNode(): string {
   const name = process.platform === 'win32' ? 'node.exe' : 'node';
   for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {

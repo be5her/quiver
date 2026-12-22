@@ -147,6 +147,8 @@ export default definePart({
       after: () => fakeVl.close(),
       ui: async (u) => {
         const { js, wait, shot } = u;
+        // In a whole run the UI comes long after the entries were made.
+        fakeGrafana.logs.refresh();
         // Logs: the connection signed in above, its entries with level chips and histogram, filters from an entry and from the picker, the setup.
         await js(`document.querySelector('[data-testid=activity-item][data-drag-id=logs]').click()`);
         await wait(600);

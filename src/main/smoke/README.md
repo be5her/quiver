@@ -2,6 +2,8 @@
 
 `npm run smoke` builds the app, starts Electron with `QUIVER_SMOKE=1` and runs every check against local fakes: an echo server, a GraphQL endpoint, WebSocket and SSE servers, a RESP server standing in for Redis, a fake Grafana and a fake VictoriaLogs sharing its log entries, a UDP DNS responder on 127.0.0.1 with a small zone, a fake `tsh` and MCP servers. Nothing outside the machine is touched, user data goes to a temporary folder and Quiver's MCP server listens on a private port, so a Quiver you have open is left alone. The run prints one `PASS` or `FAIL` line per check, a table of checks and time per part, and exits non-zero when a check failed.
 
+Only one smoke runs at a time on a machine. Several at once slow each other down until checks time out, so a run started while another is going, from any checkout or worktree, says which one it waits for and starts when that ends (`scripts/smoke-lock.mjs`). You can keep using the computer meanwhile: the smoke's window lets the real mouse through, never takes the keyboard focus and opens without coming to the front (`isolate.ts`); the checks send their input straight to the page.
+
 ## Running part of it
 
 The checks are split into parts, one per module plus `shell` for the app around them and `cli` for the `quiver` command line. While working on a change, run the parts it touches; before committing, run the whole smoke once, because a change in one place can break another.

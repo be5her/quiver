@@ -184,7 +184,7 @@ async function main(): Promise<void> {
 
   if (process.env.QUIVER_SMOKE) {
     const code =
-      updates && process.env.QUIVER_UPDATE_FEED ? await runUpdateSmoke(updates) : await runSmokeTest(host, () => createMainWindow({ show: Boolean(process.env.QUIVER_SMOKE_SHOTS) }));
+      updates && process.env.QUIVER_UPDATE_FEED ? await runUpdateSmoke(updates) : await runSmokeTest(host, () => createMainWindow({ show: false }));
     await host.stop();
     await fs.rm(app.getPath('userData'), { recursive: true, force: true }).catch(() => {});
     // Piped stdout is asynchronous on Windows; give the final summary line a moment to leave the process.

@@ -7,13 +7,15 @@
 //   npm run smoke -- --list             the parts and what each covers
 //
 // A run that names parts rebuilds the renderer only when its sources changed since the last build; a full run always
-// rebuilds everything. QUIVER_SMOKE_PARTS, QUIVER_SMOKE_SKIP and QUIVER_SMOKE_SHOTS work too, for running Electron
+// rebuilds everything. Only one smoke runs at a time on this machine: another, from any checkout, waits for it.
+// QUIVER_SMOKE_PARTS, QUIVER_SMOKE_SKIP and QUIVER_SMOKE_SHOTS work too, for running Electron
 // directly (QUIVER_SMOKE=1 electron .).
 import { spawn, spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { takeSmokeLock } from './smoke-lock.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(root, 'package.json'));
@@ -93,6 +95,11 @@ function rendererStale() {
   const files = ['package-lock.json', 'tsconfig.base.json'].map((f) => statSync(path.join(root, f)).mtimeMs);
   return Math.max(...inputs, ...files) > built;
 }
+
+await takeSmokeLock({
+  info: `${root} (${full ? 'every part' : only.length ? only.join(' ') : `all but ${skip.join(' ')}`}, process ${process.pid})`,
+  onWait: (holder) => console.log(`[smoke] waiting for the smoke running in ${holder}`),
+});
 
 const electronVite = path.join(path.dirname(require.resolve('electron-vite/package.json')), 'bin', 'electron-vite.js');
 step('main and preload build', electronVite, ['build'], root);
