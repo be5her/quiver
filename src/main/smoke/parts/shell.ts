@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
-import { BrowserWindow, session, type DownloadItem } from 'electron';
+import { app, BrowserWindow, session, type DownloadItem } from 'electron';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_PALETTE, quitsWhenMainWindowCloses, resolvePalette, trayVisible } from '@quiver/core';
@@ -78,17 +78,22 @@ export default definePart({
           }
         };
         let title = '';
-        let popups = 0;
         const watcher = setInterval(() => {
-          const wins = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed() && w.getTitle().startsWith('Smoke guard'));
-          if (wins[0]) title = wins[0].getTitle();
-          popups = Math.max(popups, wins.length - 1);
+          const shown = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.getTitle().startsWith('Smoke guard'));
+          if (shown) title = shown.getTitle();
         }, 50);
+        // Counted as they are created, not as they are open: a sign-in answers before its window has finished closing, so
+        // the next one can open beside it. Each of the two sign-ins opens its own window; any more is a popup.
+        let opened = 0;
+        const onWindow = () => void opened++;
+        app.on('browser-window-created', onWindow);
         await signIn(`${base}/page`, 1500);
         // A followed redirect would fail to load the unknown host and end the sign-in with that error; stopped, it waits.
         const redirected = await signIn(`${base}/redirect`, 800);
         clearInterval(watcher);
         const refused = await signIn('http://evil.example.invalid/login', 500);
+        app.off('browser-window-created', onWindow);
+        const popups = opened - 2;
         check(
           'sign-in window: navigation, redirects and popups to anything but https or loopback http are stopped, the title names the origin and the page cannot change it, and a plain http address is not opened',
           seen.length > 0 && seen.every((u) => u.startsWith(base)) && title === `Smoke guard — ${base}` && popups === 0 && redirected === 'closed' && refused.includes('must be https'),
