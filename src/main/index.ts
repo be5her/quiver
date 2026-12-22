@@ -1,4 +1,4 @@
-import { promises as fs } from 'node:fs';
+import { promises as fs, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BrowserWindow, Notification, app, clipboard, dialog, safeStorage, shell } from 'electron';
@@ -28,6 +28,12 @@ if (process.env.QUIVER_SMOKE) {
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
   app.commandLine.appendSwitch('disable-renderer-backgrounding');
+  // Electron answers an uncaught exception with a dialog and waits for someone to close it; a smoke has nobody there, so
+  // it would hang, and every other smoke on the machine would wait for it. It fails with the error instead.
+  process.on('uncaughtException', (err) => {
+    writeSync(2, `SMOKE FAILED: uncaught exception in the main process: ${err?.stack ?? String(err)}\n`);
+    app.exit(1);
+  });
 }
 
 /**
