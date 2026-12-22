@@ -230,6 +230,12 @@ export interface SecretsApi {
  */
 export type ConfigUpdate = Partial<GlobalConfig> | ((current: GlobalConfig) => Partial<GlobalConfig>);
 
+/** The system clipboard, to put something there for the user. Write-only on purpose: nothing in Quiver may read what the user copied. */
+export interface ClipboardApi {
+  /** Replaces what the clipboard holds. */
+  writeText(text: string): Promise<void>;
+}
+
 /** What the host (Electron main process, or a CLI) gives to commands. */
 export interface HostApi {
   readonly version: string;
@@ -239,6 +245,8 @@ export interface HostApi {
   dialogs?: {
     pickFile(options?: { title?: string; filters?: { name: string; extensions: string[] }[]; defaultPath?: string }): Promise<string | undefined>;
   };
+  /** Present in the app; absent in the headless CLI. */
+  clipboard?: ClipboardApi;
   /** Opens a folder in the system's file manager; present when the host has a window. */
   revealFolder?(folder: string): Promise<void>;
   config: {
@@ -474,6 +482,8 @@ export interface HostEvents {
   'queues.changed': { workspaceId: string; reason: 'connections' | 'messages' | 'consumer'; connectionId?: string; consumerId?: string; destination?: string };
   /** Tools: a network scan got through more addresses (`done` of `total`), with the host just found, if any. */
   'tools.netscan.progress': { scanId: string; done: number; total: number; host?: NetScanHost };
+  /** Tools: an agent had `count` random strings generated into the user's clipboard. Never carries the value. */
+  'tools.random.copied': { agent: string; count: number };
   /** The in-app updater moved: checking, a version found, download progress, downloaded, or an error. */
   'app.update': UpdateState;
 }

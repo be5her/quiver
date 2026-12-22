@@ -1,13 +1,14 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BrowserWindow, Notification, app, dialog, safeStorage, shell } from 'electron';
+import { BrowserWindow, Notification, app, clipboard, dialog, safeStorage, shell } from 'electron';
 import { QuiverError, launchedHidden, quitsWhenMainWindowCloses, trayVisible, type PendingApproval, type SecretsApi } from '@quiver/core';
 import { hardenProgramSearch } from '@quiver/core/node';
 import { LoginItems, electronLoginItemDriver } from './background';
 import { Host } from './host';
 import { registerIpc } from './ipc';
 import { runSmokeTest } from './smoke';
+import { fakeClipboard } from './smoke/fake-clipboard';
 import { fakeLoginItemDriver } from './smoke/fake-login-item';
 import { runUpdateSmoke } from './smoke-update';
 import { Updater } from './updater';
@@ -170,6 +171,8 @@ async function main(): Promise<void> {
     pickFolder,
     pickFile,
     pickSavePath,
+    // The smoke must never touch what the user has copied: a recorder stands in for the system clipboard.
+    clipboard: process.env.QUIVER_SMOKE ? fakeClipboard : { writeText: (text) => clipboard.writeText(text) },
     revealFolder: process.env.QUIVER_SMOKE ? undefined : revealFolder,
     updates,
     // The smoke signs in against a local fake that needs no hands, so its window stays hidden.

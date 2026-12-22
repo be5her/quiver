@@ -201,6 +201,7 @@ const reasons: Record<string, string[]> = {
     'env.secrets.unset',
     'env.secrets.import',
   ],
+  'a value generated for the agent; with output clipboard it goes to the user’s clipboard and the result holds only facts about it (random-string.test.ts proves it)': ['tools.random.string'],
   'tool results computed from what the agent passed in': [
     'tools.json.format',
     'tools.json.minify',
