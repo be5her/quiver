@@ -48,7 +48,7 @@ export interface DotenvEntry {
 
 export const ENV_MASK = '••••••••';
 
-const PAIR = /^(\s*)(export\s+)?([\w.-]+)(\s*=\s*|\s*:\s+)(.*)$/;
+const PAIR = /^(\s*)(export\s+)?([\w.-]+)(\s*=\s*|\s*:\s+)(.*)$/s;
 const SECRET_KEY = /(secret|passw(or)?d|pwd|token|api[_-]?key|private|credential|auth|signing|salt|dsn|connection[_-]?str|access[_-]?key|client[_-]?id|license|cookie|session[_-]?key|encryption|cipher|webhook[_-]?url)/i;
 const SECRET_VALUE = /^[a-z][a-z0-9+.-]*:\/\/[^/@\s]+:[^/@\s]+@/i;
 const INTERPOLATION = /(^|[^\\])\$(\{[\w.-]+(:-[^}]*)?\}|[A-Za-z_][\w]*)/;
