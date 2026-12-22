@@ -384,7 +384,7 @@ export default definePart({
         await wait(200);
         const dirtyLabels = await envLabels();
         await js(`document.querySelector('[data-testid=env-save]')?.click()`);
-        await wait(1200);
+        await until(async () => (await envLabels()) === 'Save|Text', 10_000);
         const envAfter = await fs.readFile(path.join(envRoot, '.env'), 'utf8');
         const savedLabels = await envLabels();
         check(
