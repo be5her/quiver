@@ -34,6 +34,7 @@ import {
 import { z } from 'zod';
 import { grafanaSessions as sessions } from '../grafana/sessions';
 import { GrafanaLogsBackend, VictoriaLogsBackend, type LogsBackend, type LogsRange } from './backends';
+import { copyConnectionCommand } from '../copy-connection';
 import { assertSecretBound, assertTargetUnchanged, bindSecret, forgetSecret, isSecretUnbound, notEncryptedHereError } from '../secret-binding';
 import { connectionsWithSecret, readLogsSecret, writeLogsSecret } from './secrets';
 
@@ -302,6 +303,33 @@ const connectionDelete = defineCommand({
   },
 });
 
+/** A Grafana sign-in belongs to the address on this machine, so a copy finds it there by itself: only a direct connection's secret is copied. */
+const connectionCopy = copyConnectionCommand<LogsConnection>({
+  id: 'logs.connection.copy',
+  title: 'Copy logs connection to another workspace',
+  collection: LOGS_COLLECTION,
+  get: getConnection,
+  secret: {
+    kind: 'logs-secret',
+    what: 'password or token',
+    stored: async (w, host, conn) => conn.kind === 'victorialogs' && conn.auth !== 'none' && (await connectionsWithSecret(w, host)).has(conn.id),
+    read: async (w, host, conn) => {
+      const { value, handed } = await readLogsSecret(w, host, conn.id);
+      // One handed in for this run (the headless command line) is never written down.
+      if (handed || !value) return '';
+      await assertSecretBound(host, w, 'logs-secret', conn.id, logsSecretTarget(conn), conn.name, 'password or token');
+      return value;
+    },
+    target: async (_w, _host, conn) => {
+      const spec = logsSecretTarget(conn);
+      if (!spec) throw new QuiverError('INVALID_INPUT', 'the connection has no address yet');
+      return { spec, address: conn.url };
+    },
+    write: writeLogsSecret,
+    announce: (host, w) => host.emit('logs.changed', { reason: 'session', workspaceId: w.id }),
+  },
+});
+
 const connectionTest = defineCommand({
   id: 'logs.connection.test',
   title: 'Test logs connection',
@@ -480,5 +508,5 @@ const historyClear = defineCommand({
 export const logsModule = defineModule({
   id: 'logs',
   collections: { [LOGS_COLLECTION]: LogsConnectionSchema },
-  commands: [connectionList, connectionGet, connectionSave, connectionDelete, connectionTest, session, signIn, signOut, datasources, query, hits, fields, values, historyList, historyClear],
+  commands: [connectionList, connectionGet, connectionSave, connectionDelete, connectionCopy, connectionTest, session, signIn, signOut, datasources, query, hits, fields, values, historyList, historyClear],
 });

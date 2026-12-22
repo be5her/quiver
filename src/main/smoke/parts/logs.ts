@@ -3,9 +3,10 @@ import { promises as fs } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import { maskArguments, type LogsConnectionSummary, type LogsConnectionTest, type LogsDatasource, type LogsFieldCount, type LogsHistoryEntry, type LogsHits, type LogsQueryResult, type LogsSession } from '@quiver/core';
+import { maskArguments, type ConnectionCopyResult, type LogsConnectionSummary, type LogsConnectionTest, type LogsDatasource, type LogsFieldCount, type LogsHistoryEntry, type LogsHits, type LogsQueryResult, type LogsSession } from '@quiver/core';
+import { copyChecks, copyDialogChecks, outcomeIn, type CopySubject } from '../copy-connection';
 import { FAKE_VICTORIALOGS_VERSION, startFakeVictoriaLogs, type FakeVictoriaLogs } from '../fake-victorialogs';
-import { definePart, freePort, outcomeOf, pullChange, secretBindings, until, type Outcome, type SmokeContext, type UiContext } from '../part';
+import { definePart, freePort, outcomeOf, pullChange, scratchProject, secretBindings, until, type Outcome, type SmokeContext, type UiContext } from '../part';
 
 export default definePart({
   name: 'logs',
@@ -557,8 +558,39 @@ async function directChecks(t: SmokeContext, vl: FakeVictoriaLogs): Promise<{ ui
   check('logs: a connection file without a kind is read as a Grafana connection, and saving it keeps it one', old.kind === 'grafana' && old.grafanaUrl === 'https://grafana.example.com' && old.hasSecret === false && oldSignIn.kind === 'grafana', { kind: old.kind, saved: oldSignIn.kind });
   await run('logs.connection.delete', { id: oldId }, ws.id);
 
+  // Copying a connection into another workspace: the token of a direct one, and a Grafana one whose sign-in is this machine's.
+  const copySubject: CopySubject = {
+    label: 'logs',
+    command: 'logs.connection.copy',
+    collection: 'logs-connections',
+    id: saved.id,
+    name: (await run<LogsConnectionSummary>('logs.connection.get', { id: saved.id }, ws.id)).name,
+    secret: TOKEN,
+    address: vl.url,
+    use: (id, workspaceId) => outcomeIn(t, workspaceId, 'logs.query', { id }),
+  };
+  await copyChecks(t, copySubject);
+  {
+    const target = await scratchProject(t, 'copy-logs-grafana');
+    try {
+      const there = await target.reopen();
+      const grafana = (await run<LogsConnectionSummary[]>('logs.connection.list', {}, ws.id)).find((c) => c.kind === 'grafana')!;
+      const logins = t.fixtures.fakeGrafana.seen.logins;
+      const copied = await run<ConnectionCopyResult>('logs.connection.copy', { id: grafana.id, workspaceId: there.id, copySecret: true }, ws.id);
+      const used = await outcomeIn(t, there.id, 'logs.query', { id: copied.id });
+      check(
+        "logs copy: a Grafana connection has no secret to copy and uses this machine's sign-in for its address, without another login",
+        copied.copied && copied.secret.state === 'none' && used.ok && t.fixtures.fakeGrafana.seen.logins === logins && (await target.approvals()).keys.length === 0,
+        { copied, used: used.ok ? 'ok' : used },
+      );
+    } finally {
+      await target.dispose();
+    }
+  }
+
   return {
-    ui: async ({ js, wait, shot }) => {
+    ui: async (u) => {
+      const { js, wait, shot } = u;
       const tab = '[data-testid=logs-connection-tab][data-kind=victorialogs]';
       const row = (await js(`(() => { const r = document.querySelector('[data-testid=logs-connection][data-kind=victorialogs]'); return r && { text: r.textContent.trim(), session: r.getAttribute('data-session'), title: r.getAttribute('title') }; })()`)) as { text: string; session: string; title: string } | null;
       check('ui: logs: the sidebar shows the direct connection as direct, with its check instead of a signed-in user', Boolean(row?.text.includes('VL-Direct') && row.text.includes('direct') && row.title.includes('VictoriaLogs') && row.title.includes('Direct · Reachable')), row);
@@ -624,6 +656,15 @@ async function directChecks(t: SmokeContext, vl: FakeVictoriaLogs): Promise<{ ui
       await until(async () => (await tabsOpen()) === 2, 3000);
       const tabsLeft = await tabsOpen();
       check('ui: logs: deleting a connection from its setup removes it and closes its tab', gone && tabsLeft === 2, { gone, tabsLeft });
+
+      // The sidebar's menu: what the other modules have, and Copy to workspace….
+      const directRow = `document.querySelector('[data-testid=logs-connection][data-kind=victorialogs]')`;
+      await js(`${directRow}?.querySelector('[data-testid=logs-connection-menu]')?.click()`);
+      await until(async () => (await js(`Boolean(document.querySelector('[data-testid=context-menu]'))`)) === true, 3000);
+      const menu = (await js(`[...document.querySelectorAll('[data-testid=context-menu] [role=menuitem]')].map((i) => i.querySelector('.truncate').textContent.trim())`)) as string[];
+      await js(`document.querySelector('[data-testid=context-menu]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      check('ui: logs: the … button of a connection opens its menu', menu.join() === 'Open connection,Copy to workspace…,Delete connection', menu);
+      await copyDialogChecks(t, u, { ...copySubject, row: directRow, shot: '28k-logs-copy-connection' });
     },
   };
 }

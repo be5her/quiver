@@ -5,6 +5,7 @@ import path from 'node:path';
 import { session } from 'electron';
 import { metabasePartition } from '@quiver/core';
 import type {
+  ConnectionCopyResult,
   DbQueryResult,
   MetabaseCard,
   MetabaseCollection,
@@ -18,7 +19,8 @@ import type {
   MetabaseTable,
   MetabaseTestResult,
 } from '@quiver/core';
-import { askedOutcome, definePart, outcomeOf, pullChange, secretBindings, until, type Outcome } from '../part';
+import { copyChecks, copyDialogChecks, outcomeIn, type CopySubject } from '../copy-connection';
+import { askedOutcome, definePart, outcomeOf, pullChange, scratchProject, secretBindings, until, type Outcome } from '../part';
 
 /** Every file under a folder but the `skip` folders, as text, for checks that a secret is nowhere in it. */
 async function readAll(dir: string, skip: string[] = []): Promise<string> {
@@ -571,6 +573,35 @@ export default definePart({
     const back = await run<MetabaseSession>('metabase.signin', { connectionId: browser.id }, ws.id);
     check('metabase: signing in after signing out goes through the login page again', back.state === 'signed-in' && fakeMetabase.seen.logins === logins0 + 2, { back: back.state, logins: fakeMetabase.seen.logins });
 
+    // Copying a connection into another workspace: an API key, and a browser one whose sign-in is this machine's.
+    const copySubject: CopySubject = {
+      label: 'metabase',
+      command: 'metabase.connection.copy',
+      collection: 'metabase-connections',
+      id: keyed.id,
+      name: 'Smoke key',
+      secret: fakeMetabase.apiKey,
+      address: fakeMetabase.url,
+      use: (id, workspaceId) => outcomeIn(t, workspaceId, 'metabase.databases', { connectionId: id }),
+    };
+    await copyChecks(t, copySubject);
+    {
+      const target = await scratchProject(t, 'copy-metabase-browser');
+      try {
+        const there = await target.reopen();
+        const logins = fakeMetabase.seen.logins;
+        const copied = await run<ConnectionCopyResult>('metabase.connection.copy', { id: browser.id, workspaceId: there.id, copySecret: true }, ws.id);
+        const used = await outcomeIn(t, there.id, 'metabase.databases', { connectionId: copied.id });
+        check(
+          "metabase copy: a browser connection has no key to copy and uses this machine's sign-in for its address, without another login",
+          copied.copied && copied.secret.state === 'none' && used.ok && fakeMetabase.seen.logins === logins && (await target.approvals()).keys.length === 0,
+          { copied, used: used.ok ? 'ok' : used },
+        );
+      } finally {
+        await target.dispose();
+      }
+    }
+
     return {
       ui: async (u) => {
         const { js, wait, shot } = u;
@@ -850,6 +881,7 @@ export default definePart({
         await shot('29g-metabase-connection-apikey-dark');
         await js(`document.documentElement.classList.remove('dark')`);
         await wait(200);
+        await copyDialogChecks(t, u, { ...copySubject, row: row('Smoke key'), shot: '29h-metabase-copy-connection' });
         await js(`document.querySelector('[data-testid=activity-item][data-drag-id=api]')?.click()`);
         await wait(200);
       },

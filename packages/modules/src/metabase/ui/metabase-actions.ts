@@ -1,6 +1,6 @@
 import { Service, inject, untracked } from '@angular/core';
 import { newId, type MetabaseConnectionSummary, type MetabaseSession } from '@quiver/core';
-import { AppState, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
+import { AppState, CopyConnection, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
 
 export interface OpenMetabaseQueryOptions {
   databaseId?: number | null;
@@ -15,6 +15,7 @@ export class MetabaseActions {
   private readonly host = inject(HostBridge);
   private readonly tabs = inject(TabsState);
   private readonly dialogs = inject(Dialogs);
+  private readonly copier = inject(CopyConnection);
   private readonly toasts = inject(Toasts);
 
   private scope(): string {
@@ -117,6 +118,7 @@ export class MetabaseActions {
     const items: ContextMenuItem[] = [
       { label: 'New query', testId: 'mb-menu-new-query', select: () => this.openQuery(conn) },
       { label: 'Edit connection', testId: 'mb-menu-edit', select: () => this.openConnectionTab(conn) },
+      this.copier.menuItem({ command: 'metabase.connection.copy', id: conn.id, name: conn.name }),
     ];
     if (conn.auth === 'browser') items.push({ label: 'Sign out', testId: 'mb-menu-signout', disabled: conn.session.state !== 'signed-in', select: () => void this.signOut(conn) });
     items.push('separator', { label: 'Delete connection', testId: 'mb-menu-delete', danger: true, select: () => void this.deleteConnection(conn) });

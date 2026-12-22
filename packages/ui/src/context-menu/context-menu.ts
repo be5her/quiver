@@ -5,6 +5,8 @@ export type ContextMenuItem =
       label: string;
       select(): void;
       shortcut?: string;
+      /** A second, smaller line under the label, e.g. why the item is disabled. */
+      hint?: string;
       disabled?: boolean;
       danger?: boolean;
       /** Set (true or false) to make the item a checkbox, shown with a tick when true. */
