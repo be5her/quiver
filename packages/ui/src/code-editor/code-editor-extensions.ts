@@ -3,8 +3,9 @@ import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirro
 import { html } from '@codemirror/lang-html';
 import { javascript } from '@codemirror/lang-javascript';
 import { json } from '@codemirror/lang-json';
+import { python } from '@codemirror/lang-python';
 import { MySQL, PostgreSQL, SQLite, StandardSQL, sql, type SQLNamespace } from '@codemirror/lang-sql';
-import { bracketMatching, defaultHighlightStyle, foldGutter, foldKeymap, indentOnInput, syntaxHighlighting } from '@codemirror/language';
+import { bracketMatching, defaultHighlightStyle, foldGutter, foldKeymap, indentOnInput, indentUnit, syntaxHighlighting } from '@codemirror/language';
 import { lintKeymap } from '@codemirror/lint';
 import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search';
 import { EditorState, Prec, RangeSetBuilder, type ChangeSpec, type Extension } from '@codemirror/state';
@@ -31,7 +32,7 @@ import type { GraphQLSchema } from 'graphql';
 import type { VariableHover } from '../variables/variable-hover';
 import { lookupVariable, type VariableContext } from '../variables/variables';
 
-export type CodeLanguage = 'json' | 'javascript' | 'html' | 'xml' | 'sql' | 'graphql' | 'text';
+export type CodeLanguage = 'json' | 'javascript' | 'python' | 'html' | 'xml' | 'sql' | 'graphql' | 'text';
 export type SqlDialect = 'mysql' | 'postgres' | 'sqlite' | 'standard';
 export type { SQLNamespace };
 export type { Completion, CompletionContext, CompletionResult, CompletionSource } from '@codemirror/autocomplete';
@@ -67,6 +68,8 @@ function languageExtension({ language, sqlDialect, sqlSchema, sqlDefaultTable, g
       return [json()];
     case 'javascript':
       return [javascript()];
+    case 'python':
+      return [python(), indentUnit.of('    ')];
     case 'html':
     case 'xml':
       return [html()];

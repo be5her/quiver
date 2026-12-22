@@ -43,6 +43,7 @@ const reasons: Record<string, string[]> = {
     'realtime.connection.delete',
     'realtime.message.clear',
     'runner.task.delete',
+    'runner.script.delete',
     'runner.proc.list',
     'runner.proc.start',
     'runner.proc.stop',

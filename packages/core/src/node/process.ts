@@ -13,6 +13,8 @@ export interface SpawnTreeOptions {
   stdio?: StdioOptions;
   /** Run through the platform shell, for user-written command lines such as `npm run dev`. */
   shell?: boolean;
+  /** A program of the user's own (a script's interpreter, given by its full path): it gets the environment as the user had it, as a shell does. */
+  userEnv?: boolean;
 }
 
 /**
@@ -22,7 +24,7 @@ export interface SpawnTreeOptions {
 export function spawnTree(program: string, args: readonly string[], options: SpawnTreeOptions = {}): ChildProcess {
   // A user-written command line runs in the shell as it would in the user's terminal, so cmd.exe finds a script in
   // the task's folder (`gradlew build`) unless the user's own environment says otherwise, or the task's own env does.
-  const base = options.shell ? userExeSearchEnv(process.env) : process.env;
+  const base = options.shell || options.userEnv ? userExeSearchEnv(process.env) : process.env;
   const env = options.env ? { ...withoutNames(base, Object.keys(options.env)), ...options.env } : base;
   return spawn(program, [...args], {
     cwd: options.cwd,

@@ -5,6 +5,8 @@ import { StringDecoder } from 'node:string_decoder';
 import {
   QuiverError,
   RingBuffer,
+  RunnerScriptIdSchema,
+  RunnerScriptSchema,
   RunnerTaskSchema,
   dotenvToMap,
   hasNestedRepetition,
@@ -13,12 +15,15 @@ import {
   newId,
   nowIso,
   parseDotenv,
+  scriptIdOf,
+  scriptRef,
   type HostApi,
   type RunnerOutputChunk,
   type RunnerOutputLine,
   type RunnerProc,
   type RunnerProcInfo,
   type RunnerProcState,
+  type RunnerScript,
   type RunnerTask,
   type RunnerWaitResult,
   type WorkspaceApi,
@@ -26,12 +31,16 @@ import {
 import { killTree, resolveProjectPath, spawnTree } from '@quiver/core/node';
 import { findProfileFile, readEnvFile } from '../env/files';
 import { githubAccountEnv } from '../git/pr';
+import { leavesFolder } from './paths';
+import { prepareScript } from './script-run';
 
-// The process supervisor: runs saved tasks as whole process trees, keeps their output, tells when they are ready,
+// The process supervisor: runs saved tasks and scripts as whole process trees, keeps their output, tells when they are ready,
 // restarts crashed ones when asked to and stops everything when the workspace closes or the app quits.
 
 /** Saved tasks live in `.quiver/runner/<id>.json`; lane R1 owns writing them, the supervisor only reads. */
 const TASKS_COLLECTION = 'runner';
+/** Saved scripts live in `.quiver/runner-scripts/<id>.json` (`scripts.ts` writes them). */
+export const SCRIPTS_COLLECTION = 'runner-scripts';
 /** Lines kept per run. */
 export const OUTPUT_LINES = 5000;
 /** Runs kept per task, the current one included, so the output of the last few is still readable. */
@@ -55,10 +64,15 @@ interface Waiter {
   check(run: Run, line?: RunnerOutputLine): boolean;
 }
 
+/** What a run starts: a saved task's command line, or a script, which then stands in as a task without a command. */
+interface RunTask extends RunnerTask {
+  script?: RunnerScript;
+}
+
 interface Run {
   ws: WorkspaceApi;
   host: HostApi;
-  task: RunnerTask;
+  task: RunTask;
   /** Values never shown in the output: the GitHub token the task got from the workspace's account. */
   secrets?: string[];
   /** Values an agent never reads in the output: those of the credential-named variables the task was started with. */
@@ -88,7 +102,7 @@ interface TaskRuns {
   runs: Run[];
 }
 
-/** Workspace id -> task id -> its runs. */
+/** Workspace id -> task id (`script:<id>` for a script) -> its runs. */
 const workspaces = new Map<string, Map<string, TaskRuns>>();
 /** Starts in flight, so two starts of one task at once give one process. */
 const starting = new Map<string, Promise<RunnerProcInfo>>();
@@ -126,12 +140,20 @@ export async function readTask(ws: WorkspaceApi, taskId: string): Promise<Runner
   return parsed.data;
 }
 
-/**
- * Whether a path relative to a folder (`path.relative(folder, p)`) leaves it: `..` or `../x`, or another drive. A
- * folder named `..cache` inside it does not. The runner's one test for this, for saved, started and discovered paths.
- */
-export function leavesFolder(back: string): boolean {
-  return back === '..' || back.startsWith(`..${path.sep}`) || path.isAbsolute(back);
+export async function readScript(ws: WorkspaceApi, id: string): Promise<RunnerScript> {
+  const item = RunnerScriptIdSchema.safeParse(id).success ? await ws.store.get(SCRIPTS_COLLECTION, id) : undefined;
+  if (!item) throw new QuiverError('NOT_FOUND', `No saved script ${id}`);
+  const parsed = RunnerScriptSchema.safeParse(item);
+  if (!parsed.success) throw new QuiverError('INVALID_INPUT', `The saved script ${id} is not valid: ${parsed.error.message}`);
+  return parsed.data;
+}
+
+/** What a `taskId` of `runner.proc.*` names, ready to start. */
+async function readRunTask(ws: WorkspaceApi, taskId: string): Promise<RunTask> {
+  const scriptId = scriptIdOf(taskId);
+  if (scriptId === null) return readTask(ws, taskId);
+  const script = await readScript(ws, scriptId);
+  return { ...RunnerTaskSchema.parse({ id: scriptRef(script.id), name: script.name, cwd: script.cwd, envProfile: script.envProfile }), script };
 }
 
 /**
@@ -337,6 +359,7 @@ async function launch(run: Run): Promise<void> {
   run.proc.pid = undefined;
   run.proc.endedAt = undefined;
   run.proc.exitCode = undefined;
+  run.proc.stopped = undefined;
   run.proc.startedAt = nowIso();
   run.proc.state = 'starting';
   run.firstSeq = run.out.last;
@@ -361,20 +384,25 @@ async function launch(run: Run): Promise<void> {
     run.agentSecrets = Object.entries({ ...profile, ...Object.fromEntries(task.env.filter((kv) => kv.enabled && kv.key).map((kv) => [kv.key, kv.value])) })
       .filter(([key, value]) => isSecretName(key) && value.trim() !== '')
       .map(([, value]) => value);
-    // A token used as a URL's whole userinfo in the command or any env value, which the task may print outside a URL.
-    run.agentSecrets.push(...[task.command, ...Object.values(env)].flatMap((text) => textUrlScrubValues(text)));
+    // A token used as a URL's whole userinfo in the command (or script) or any env value, which the task may print outside a URL.
+    const written = task.script ? [task.script.code, ...task.script.args, ...task.script.interpreter] : [task.command];
+    run.agentSecrets.push(...[...written, ...Object.values(env)].flatMap((text) => textUrlScrubValues(text)));
     portHeld = task.port !== undefined && (await portOpen(task.port));
+    const script = task.script ? await prepareScript(ws, task.script, cwd, profile) : null;
     // A stop that came while the environment was read (an auto restart) wins.
     if (run.stopping) {
       run.ended = true;
       run.proc.endedAt = nowIso();
+      run.proc.stopped = true;
       setState(run, 'exited');
       resolveExit();
       return;
     }
-    record(run, 'system', `$ ${task.command}${task.cwd ? `  (in ${task.cwd})` : ''}`);
+    record(run, 'system', `$ ${script ? script.shown : task.command}${task.cwd ? `  (in ${task.cwd})` : ''}`);
     if (portHeld) record(run, 'system', `Port ${task.port} is already in use by another process, so it cannot tell when this task is ready`);
-    child = spawnTree(task.command, [], { cwd, env, shell: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    child = script
+      ? spawnTree(script.program, script.args, { cwd, env: { ...env, ...script.env }, userEnv: true, stdio: ['pipe', 'pipe', 'pipe'] })
+      : spawnTree(task.command, [], { cwd, env, shell: true, stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (err) {
     fail(run, (err as Error).message);
     resolveExit();
@@ -420,6 +448,7 @@ function exitedWith(run: Run, code: number | null, signal: NodeJS.Signals | null
   run.child = null;
   run.proc.endedAt = nowIso();
   run.proc.exitCode = code;
+  run.proc.stopped = run.stopping || undefined;
   const how = signal ? `was stopped by ${signal}` : `exited with code ${code}`;
   const crashed = !run.stopping && code !== 0;
   record(run, 'system', run.stopping ? 'Stopped' : `The process ${how}`);
@@ -465,7 +494,7 @@ async function stopRun(run: Run): Promise<void> {
   clearTimeout(timer);
 }
 
-function newRun(ws: WorkspaceApi, host: HostApi, task: RunnerTask): Run {
+function newRun(ws: WorkspaceApi, host: HostApi, task: RunTask): Run {
   return {
     ws,
     host,
@@ -511,7 +540,7 @@ function killAllOnExit(): void {
   });
 }
 
-/** Starts the saved task; one that is already running (or waiting to restart) is left as it is. */
+/** Starts the saved task or script; one that is already running (or waiting to restart) is left as it is. */
 export function startTask(ws: WorkspaceApi, host: HostApi, taskId: string): Promise<RunnerProcInfo> {
   killAllOnExit();
   const key = `${ws.id}\u0000${taskId}`;
@@ -520,7 +549,7 @@ export function startTask(ws: WorkspaceApi, host: HostApi, taskId: string): Prom
   const job = (async () => {
     const existing = currentRun(ws.id, taskId);
     if (existing && isLive(existing) && !existing.stopping) return info(existing);
-    const task = await readTask(ws, taskId);
+    const task = await readRunTask(ws, taskId);
     const run = newRun(ws, host, task);
     const entry = tasksOf(ws.id).get(taskId) ?? { runs: [] };
     entry.runs.push(run);

@@ -468,7 +468,7 @@ export interface HostEvents {
   'todo.changed': { workspaceId: string };
   /** Git: the working tree, index or HEAD changed (`status`), branches or refs moved (`branches`), the stashes changed (`stashes`), the pull request list was refreshed (`prs`), or worktrees were added, removed, locked or switched (`worktrees`). */
   'git.changed': { workspaceId: string; reason: 'status' | 'branches' | 'stashes' | 'prs' | 'worktrees' };
-  /** Process runner: saved tasks changed (`tasks`), a process changed state (`state`), or a run printed output (`output`, throttled). */
+  /** Process runner: saved tasks or scripts changed (`tasks`), a process changed state (`state`), or a run printed output (`output`, throttled). `taskId` is `script:<id>` for a script. */
   'runner.changed': { workspaceId: string; reason: 'tasks' | 'state' | 'output'; taskId?: string; runId?: string };
   /** Queues: connections changed (`connections`), messages were produced or purged (`messages`), or a live consumer got messages or ended (`consumer`); `destination` when one topic or queue was touched. */
   'queues.changed': { workspaceId: string; reason: 'connections' | 'messages' | 'consumer'; connectionId?: string; consumerId?: string; destination?: string };

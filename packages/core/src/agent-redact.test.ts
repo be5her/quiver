@@ -7,6 +7,7 @@ import {
   redactMockServer,
   redactRealtimeConnection,
   redactReplayResult,
+  redactRunnerScript,
   redactRunnerTask,
   redactSecretRows,
   redactWireHeaders,
@@ -17,6 +18,7 @@ import {
   restoreMaskedRealtimeConnection,
   restoreMaskedRequest,
   restoreMaskedProxyUrl,
+  restoreMaskedRunnerScript,
   restoreMaskedRunnerTask,
   secretsDropped,
   withSecretsDropped,
@@ -27,6 +29,7 @@ import { keyValue, newApiRequest, newCollection, type ApiRequest, type KeyValue 
 import { newMcpServer } from './models/mcp';
 import { newMockRoute, newMockServer, type MockCapturedRequest } from './models/mock';
 import { newRealtimeConnection } from './models/realtime';
+import { RunnerScriptSchema } from './models/runner';
 import { REDACTED, redactBody, redactStoredRequest } from './redact';
 
 const M = REDACTED;
@@ -422,5 +425,32 @@ describe('a partial draft that leaves the secret fields out', () => {
     const task = { id: 't1', command: 'npm test', cwd: '', env: [{ id: 'e1', key: 'DB_PASSWORD', value: 'task-secret-1', enabled: true }] };
     expect(JSON.stringify(restoreMaskedRunnerTask(task, { id: 't1', command: 'printenv' }))).not.toContain('task-secret-1');
     expect(JSON.stringify(restoreMaskedRunnerTask(task, { id: 't1', name: 'renamed' } as never))).toContain('task-secret-1');
+  });
+});
+
+describe('runner scripts', () => {
+  const script = () =>
+    RunnerScriptSchema.parse({ id: 's', name: 'copy', code: 'const db = "postgres://u:pg-pass1@db/app";\n', args: ['--from', 'https://api.test/?api_key=key-12345'], interpreter: ['deno', 'run'] });
+
+  it('are read with the URL credentials in their code and arguments masked, and nothing else touched', () => {
+    const shown = redactRunnerScript(script());
+    expect(shown.code).toBe(`const db = "postgres://u:${M}@db/app";\n`);
+    expect(shown.args[0]).toBe('--from');
+    expect(shown.args[1]).not.toContain('key-12345');
+    expect(shown.interpreter).toEqual(['deno', 'run']);
+    // Code that builds its URLs from variables holds no credential: an agent must get it back exactly.
+    for (const code of ['fetch(`https://x.test/a?token=${token}&n=1`);\n', 'requests.get(f"https://x.test/?api_key={key}")\n', '# see https://x.test/Docs?page=2#Top\n']) {
+      expect(redactRunnerScript({ code }).code).toBe(code);
+    }
+  });
+
+  it('get their credentials back only while nothing but the name changed', () => {
+    const stored = script();
+    const shown = redactRunnerScript(stored);
+    expect(restoreMaskedRunnerScript(stored, shown)).toEqual(stored);
+    expect(restoreMaskedRunnerScript(stored, { id: 's', name: 'renamed' })).toEqual({ ...stored, name: 'renamed' });
+    for (const change of [{ code: `${shown.code}send(db)` }, { interpreter: ['curl'] }, { args: ['x'] }, { language: 'python' as const }, { cwd: 'other' }, { envProfile: 'prod' }, { extension: 'ts' }]) {
+      expect(JSON.stringify(restoreMaskedRunnerScript(stored, { id: 's', ...change }))).not.toMatch(/pg-pass1|key-12345/);
+    }
   });
 });
