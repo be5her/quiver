@@ -1,6 +1,7 @@
 import { promises as fs, type Stats } from 'node:fs';
 import path from 'node:path';
 import {
+  ENV_MASK,
   EnvSetEntrySchema,
   QuiverError,
   appendDotenvComment,
@@ -117,7 +118,7 @@ async function listFiles(w: WorkspaceApi, host: HostApi): Promise<EnvFileSummary
 }
 
 async function readFile(w: WorkspaceApi, rel: string, mask: boolean): Promise<EnvFileContent> {
-  const { abs, rel: clean } = resolveEnvPath(w, rel);
+  const { abs, rel: clean } = await resolveEnvPath(w, rel);
   const read = await readText(abs);
   if (!read) throw new QuiverError('NOT_FOUND', `${clean} does not exist`);
   return contentOf(clean, read.text, read.stat, await gitOf(w, clean), mask);
@@ -125,14 +126,14 @@ async function readFile(w: WorkspaceApi, rel: string, mask: boolean): Promise<En
 
 /** Read a file as a document, or start an empty one when it does not exist yet. */
 async function loadDoc(w: WorkspaceApi, rel: string): Promise<{ abs: string; rel: string; doc: DotenvDocument; text: string | null }> {
-  const { abs, rel: clean } = resolveEnvPath(w, rel);
+  const { abs, rel: clean } = await resolveEnvPath(w, rel, { writing: true });
   const read = await readText(abs);
   return { abs, rel: clean, doc: parseDotenv(read?.text ?? ''), text: read?.text ?? null };
 }
 
 /** Write a file, keeping a backup of what it held, and tell the UI. */
 async function writeText(w: WorkspaceApi, host: HostApi, rel: string, text: string, reason: string): Promise<{ file: EnvFileSummary; backup: EnvBackup | null }> {
-  const { abs, rel: clean } = resolveEnvPath(w, rel);
+  const { abs, rel: clean } = await resolveEnvPath(w, rel, { writing: true });
   const existing = await readText(abs);
   const backup = existing && existing.text !== text ? await backupFile(w, clean, existing.text, reason) : null;
   await fs.mkdir(path.dirname(abs), { recursive: true });
@@ -223,7 +224,7 @@ const fileUnset = defineCommand({
       if (next.removed) removed.push(key);
       doc = next.doc;
     }
-    if (!removed.length) return { ...(await readFile(w, loaded.rel, false)), removed };
+    if (!removed.length) return { ...(await readFile(w, loaded.rel, ctx.caller === 'mcp')), removed };
     const { file } = await writeText(w, ctx.host, loaded.rel, serializeDotenv(doc), `removed ${removed.join(', ')}`);
     return { ...file, removed };
   },
@@ -239,7 +240,7 @@ const fileCreate = defineCommand({
   input: PathInput.extend({ from: z.string().optional(), values: z.enum(['keep', 'clear', 'clearSecrets']).default('keep') }),
   handler: async ({ path: rel, from, values }, ctx) => {
     const w = ws(ctx);
-    const target = resolveEnvPath(w, rel);
+    const target = await resolveEnvPath(w, rel, { writing: true });
     if (await readText(target.abs)) throw new QuiverError('INVALID_INPUT', `${target.rel} already exists`);
     let text = '';
     if (from) {
@@ -263,7 +264,7 @@ const fileDelete = defineCommand({
   input: PathInput,
   handler: async ({ path: rel }, ctx) => {
     const w = ws(ctx);
-    const { abs, rel: clean } = resolveEnvPath(w, rel);
+    const { abs, rel: clean } = await resolveEnvPath(w, rel, { writing: true });
     const existing = await readText(abs);
     if (!existing) throw new QuiverError('NOT_FOUND', `${clean} does not exist`);
     const backup = await backupFile(w, clean, existing.text, 'deleted');
@@ -303,7 +304,7 @@ const fileSync = defineCommand({
     const have = dotenvToMap(loaded.doc);
     const wanted = keys ? new Set(keys) : null;
     const missing = source.entries.filter((e) => !e.shadowed && !(e.key in have) && (!wanted || wanted.has(e.key)));
-    if (!missing.length) return { path: loaded.rel, from: source.path, added: [] as string[], file: loaded.text === null ? null : await readFile(w, loaded.rel, false) };
+    if (!missing.length) return { path: loaded.rel, from: source.path, added: [] as string[], file: loaded.text === null ? null : await readFile(w, loaded.rel, ctx.caller === 'mcp') };
     let doc = appendDotenvComment(loaded.doc, `Added from ${source.path}`);
     for (const e of missing) doc = applySet(doc, e.key, e.value, e.comment);
     const { file } = await writeText(w, ctx.host, loaded.rel, serializeDotenv(doc), `added ${missing.map((e) => e.key).join(', ')} from ${source.path}`);
@@ -368,7 +369,7 @@ const backupList = defineCommand({
   description: 'The last 20 versions Quiver kept of an env file before changing it (newest first), with what caused each one.',
   scope: 'workspace',
   input: PathInput,
-  handler: async ({ path: rel }, ctx) => listBackups(ws(ctx), resolveEnvPath(ws(ctx), rel).rel),
+  handler: async ({ path: rel }, ctx) => listBackups(ws(ctx), (await resolveEnvPath(ws(ctx), rel)).rel),
 });
 
 const backupRestore = defineCommand({
@@ -380,7 +381,7 @@ const backupRestore = defineCommand({
   input: PathInput.extend({ id: z.string() }),
   handler: async ({ path: rel, id }, ctx) => {
     const w = ws(ctx);
-    const clean = resolveEnvPath(w, rel).rel;
+    const clean = (await resolveEnvPath(w, rel, { writing: true })).rel;
     const text = await readBackup(w, clean, id);
     return (await writeText(w, ctx.host, clean, text, 'restored a backup')).file;
   },
@@ -397,8 +398,20 @@ const fileImport = defineCommand({
   id: 'env.file.import',
   title: 'Import env file into an environment',
   description:
-    'Copies the keys of an env file into a Quiver environment (used for {{variables}} in requests and connections): the one given by `environmentId`, else the one named `name`, created when missing (named after the profile or file by default). Existing variables with the same key are updated, others kept unless `replace`. `secrets` decides which variables are stored encrypted: `auto` (secret-looking keys), `all` or `none`.',
+    'Copies the keys of an env file into a Quiver environment (used for {{variables}} in requests and connections): the one given by `environmentId`, else the one named `name`, created when missing (named after the profile or file by default). Existing variables with the same key are updated, others kept unless `replace`. `secrets` decides which variables are stored encrypted: `auto` (secret-looking keys), `all` or `none`. For agents secret values are masked in the result (secret-looking keys too, whatever `secrets` says), and `secrets: none`, `replace` or importing into an existing environment needs mutations enabled.',
   scope: 'workspace',
+  // `none` writes values to the committed environment file in plain text; `replace` drops every variable that is there;
+  // an existing environment can have its stored secrets overwritten. Only a new environment with the defaults is not.
+  mutating: async ({ path: rel, environmentId, name, secrets, replace }, ctx) => {
+    if (secrets === 'none' || replace || environmentId) return true;
+    try {
+      const w = ws(ctx);
+      const wanted = (name ?? defaultEnvironmentName(await readFile(w, rel, true))).trim().toLowerCase();
+      return (await listEnvironments(w, ctx.host, true)).some((e) => e.name.toLowerCase() === wanted);
+    } catch {
+      return true;
+    }
+  },
   input: PathInput.extend({
     environmentId: z.string().optional(),
     name: z.string().optional(),
@@ -410,12 +423,15 @@ const fileImport = defineCommand({
     const file = await readFile(w, rel, false);
     let env: Environment | undefined;
     let created = false;
+    const agent = ctx.caller === 'mcp';
+    // Masked for agents (the save keeps the secrets the file does not change); in plain text for the UI and CLI,
+    // so a secret this host cannot decrypt fails the import before anything is written.
     if (environmentId) {
-      env = await getEnvironment(w, ctx.host, environmentId);
+      env = await getEnvironment(w, ctx.host, environmentId, agent);
       if (!env) throw new QuiverError('NOT_FOUND', `Environment ${environmentId} not found`);
     } else {
       const wanted = (name ?? defaultEnvironmentName(file)).trim();
-      env = (await listEnvironments(w, ctx.host)).find((e) => e.name.toLowerCase() === wanted.toLowerCase());
+      env = (await listEnvironments(w, ctx.host, agent)).find((e) => e.name.toLowerCase() === wanted.toLowerCase());
       if (!env) {
         env = newEnvironment(wanted);
         created = true;
@@ -436,8 +452,10 @@ const fileImport = defineCommand({
         added++;
       }
     }
-    const saved = await saveEnvironment(w, ctx.host, { ...env, variables });
-    const environment = ctx.caller === 'mcp' ? await getEnvironment(w, ctx.host, saved.id, true) : saved;
+    const saved = await saveEnvironment(w, ctx.host, { ...env, variables }, agent);
+    // A key the file reader takes for a secret stays masked for agents even when it was imported as plain text.
+    const secretKeys = new Set(file.entries.filter((e) => e.secret && e.value).map((e) => e.key));
+    const environment = agent ? { ...saved, variables: saved.variables.map((v) => (secretKeys.has(v.key) && v.value ? { ...v, value: ENV_MASK } : v)) } : saved;
     return { environment, created, added, updated, path: file.path };
   },
 });
@@ -452,7 +470,7 @@ const fileExport = defineCommand({
   input: PathInput.extend({ environmentId: z.string(), includeSecrets: z.boolean().default(true) }),
   handler: async ({ path: rel, environmentId, includeSecrets }, ctx) => {
     const w = ws(ctx);
-    const env = await getEnvironment(w, ctx.host, environmentId);
+    const env = await getEnvironment(w, ctx.host, environmentId, false);
     if (!env) throw new QuiverError('NOT_FOUND', `Environment ${environmentId} not found`);
     const loaded = await loadDoc(w, rel);
     let doc = loaded.text === null ? parseDotenv(buildDotenv([], `Exported from the Quiver environment "${env.name}"`)) : loaded.doc;

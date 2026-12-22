@@ -1,6 +1,7 @@
 import { maskArguments, type AgentCallDecision } from './approvals';
 import { QuiverError } from './errors';
 import { decideAgentPermission, workspaceRulesFor } from './permissions';
+import { scrubDeep, scrubText } from './redact';
 import type { AnyZodObject, CommandActionsInfo, CommandContext, CommandDefinition, CommandMeta, ModuleMain } from './types';
 
 /** Filled in by `execute` for an `mcp` call: how the call got past the permissions, or why it did not. */
@@ -90,6 +91,11 @@ export class CommandRegistry {
     const entry = this.commands.get(id);
     if (!entry) throw new QuiverError('UNKNOWN_COMMAND', `Unknown command "${id}"`);
     const { command } = entry;
+    // Hidden commands are the window's own (pickers, settings, approvals): never a tool, also when an agent names one.
+    if (ctx.caller === 'mcp' && command.hidden) {
+      trace.decision = 'refused';
+      throw new QuiverError('INVALID_INPUT', `Command "${id}" is only available in the Quiver window, not to agents`, { reason: 'hidden' });
+    }
 
     if (command.scope === 'workspace' && !ctx.workspace) {
       throw new QuiverError('NO_WORKSPACE', `Command "${id}" needs an open workspace`);
@@ -101,12 +107,39 @@ export class CommandRegistry {
     }
 
     // Agents only: the UI is the user, and the CLI is the user's own process.
-    if (ctx.caller === 'mcp') await this.authorize(command, parsed.data, ctx, trace);
-    return (await command.handler(parsed.data, ctx)) as O;
+    if (ctx.caller !== 'mcp') return (await command.handler(parsed.data, ctx)) as O;
+    const mutatingAuthorized = await this.authorize(command, parsed.data, ctx, trace);
+    const callCtx: CommandContext = { ...ctx, mutatingAuthorized };
+    let result: unknown;
+    try {
+      result = await command.handler(parsed.data, callCtx);
+    } catch (err) {
+      // A scrubber that fails itself never lets the error through as it was: the default scrub still applies.
+      let scrubbed: unknown = err;
+      if (command.scrubError) {
+        try {
+          scrubbed = await command.scrubError(err, parsed.data, callCtx);
+        } catch {
+          scrubbed = err;
+        }
+      }
+      throw scrubAgentError(scrubbed);
+    }
+    // Secrets are masked for agents: what the command returns of a saved definition, by its own redactor.
+    if (!command.redact) return result as O;
+    try {
+      return (await command.redact(result, parsed.data, callCtx)) as O;
+    } catch {
+      // Fails closed: a result its redactor could not mask is never handed over, nor what the redactor's error quotes.
+      throw new QuiverError('INTERNAL', `The result of ${id} could not be masked for an agent, so it is not returned`);
+    }
   }
 
-  /** Lets an agent's call through, asks the user about it, or refuses it, as the permissions say. */
-  private async authorize(command: CommandDefinition, input: unknown, ctx: CommandContext, trace: ExecuteTrace): Promise<void> {
+  /**
+   * Lets an agent's call through, asks the user about it, or refuses it, as the permissions say. Resolves to whether
+   * the call counted as one that changes data.
+   */
+  private async authorize(command: CommandDefinition, input: unknown, ctx: CommandContext, trace: ExecuteTrace): Promise<boolean> {
     const { id } = command;
     const mcp = ctx.host.config.get().mcp;
     const refuse = (decision: AgentCallDecision, reason: string, message: string, extra: Record<string, unknown> = {}): never => {
@@ -122,13 +155,13 @@ export class CommandRegistry {
     const unknownAction = command.actions !== undefined && action === undefined;
     const mutates = unknownAction || (typeof command.mutating === 'function' ? await command.mutating(input as never, ctx) : Boolean(command.mutating));
     const agentName = ctx.agent?.name;
-    const decide = (config: typeof mcp) =>
+    const decide = (config: typeof mcp, mutating = mutates, withAction = true) =>
       decideAgentPermission({
         commandId: id,
-        mutating: mutates,
+        mutating,
         permissions: config.permissions ?? { mode: config.allowMutating ? 'allow' : 'read-only', rules: [] },
         workspaceRules: workspaceRulesFor(config, ctx.workspace?.id, command.scope),
-        action,
+        action: withAction ? action : undefined,
         agent: agentName,
       });
     const what = action ? `"${id}" (${action})` : `"${id}"`;
@@ -144,7 +177,11 @@ export class CommandRegistry {
     const decision = decide(mcp);
     if (decision.action === 'allow') {
       trace.decision = 'allowed';
-      return;
+      // Let through as changing data when the permissions would have let it through as such too (allow mode, an allow
+      // rule): what the handler finds only as it sends (a redirect, a capture over a secret) is then allowed as well.
+      // Never after a prompt: the user approved what the prompt showed, not a later surprise. Probed without the call's
+      // action: a rule allowing one read action (`db.query.run#select`) says nothing about changing data.
+      return mutates || decide(mcp, true, false).action === 'allow';
     }
     refuseDenied(decision);
 
@@ -166,13 +203,32 @@ export class CommandRegistry {
       if (now.paused) refuse('paused', 'paused', `Command "${id}" was waiting for the user's approval when agents were paused.`);
       refuseDenied(decide(now));
       trace.decision = 'approved';
-      return;
+      return mutates;
     }
     if (outcome.reason === 'approval-timeout') refuse('approval-timeout', 'approval-timeout', `Command ${what} waited for the user's approval and got no answer in time.`, actionDetails);
     if (outcome.reason === 'paused') refuse('paused', 'paused', `Command ${what} was waiting for the user's approval when agents were paused.`, actionDetails);
     if (outcome.reason === 'cancelled') refuse('cancelled', 'cancelled', `Command ${what} stopped waiting for the user's approval because the call was cancelled.`, actionDetails);
-    refuse('denied', 'denied', `The user denied ${what}.`, actionDetails);
+    return refuse('denied', 'denied', `The user denied ${what}.`, actionDetails);
   }
+}
+
+/**
+ * An error as an agent gets it: the credentials of every URL in its message and in the strings of its details masked
+ * (a password before `@`, credential query parameters), and `values` scrubbed. Its code (and for a plain Error its
+ * name) stays, so the agent still learns what went wrong.
+ */
+export function scrubAgentError(err: unknown, values: string[] = []): unknown {
+  if (err instanceof QuiverError) {
+    return new QuiverError(err.code, scrubText(err.message, values), err.details === undefined ? undefined : scrubDeep(err.details, values));
+  }
+  if (err instanceof Error) {
+    const message = scrubText(err.message, values);
+    if (message === err.message) return err;
+    const scrubbed = new Error(message);
+    scrubbed.name = err.name;
+    return scrubbed;
+  }
+  return typeof err === 'string' ? scrubText(err, values) : err;
 }
 
 /** Typed helper so module authors get inference on `handler` from `input`. */

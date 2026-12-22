@@ -1,4 +1,4 @@
-import { QuiverError, grafanaPartition, normalizeGrafanaUrl, nowIso, type HostApi, type LogsSession, type LogsUser, type WebSessionsApi } from '@quiver/core';
+import { QuiverError, grafanaPartition, isSignInUrl, signInUrlRefused, normalizeGrafanaUrl, nowIso, type HostApi, type LogsSession, type LogsUser, type WebSessionsApi } from '@quiver/core';
 
 /** Seconds before Grafana's rotation deadline at which the session is renewed ahead of a request. */
 const ROTATE_EARLY_S = 30;
@@ -44,6 +44,10 @@ export class GrafanaSessions {
   async signIn(host: HostApi, grafanaUrl: string): Promise<LogsSession> {
     const web = requireWeb(host);
     const base = requireBase(grafanaUrl);
+    // A sign-in page over http on the network can be read and replaced on the way: refused before anything is sent.
+    if (!isSignInUrl(`${base}/login`)) {
+      throw new QuiverError('INVALID_INPUT', signInUrlRefused(`Grafana at ${new URL(base).host}`), { reason: 'sign-in-not-https' });
+    }
     const already = await this.whoami(host, base).catch(() => null);
     if (already) return this.set(host, base, { state: 'signed-in', user: already, error: null, checkedAt: nowIso() });
 

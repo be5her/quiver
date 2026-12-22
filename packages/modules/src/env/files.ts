@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { promises as fs, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
-import { QuiverError, envPathDir, envPathName, isEnvFileName, newId, normalizeEnvPath, nowIso, type EnvBackup, type EnvGitStatus, type HostApi, type WorkspaceApi } from '@quiver/core';
+import { findGit, networkGitDirRefusal, resolveProjectPath } from '@quiver/core/node';
+import { GIT_BASE_ARGS, QuiverError, envPathDir, envPathName, isEnvFileName, newId, normalizeEnvPath, nowIso, type EnvBackup, type EnvGitStatus, type HostApi, type WorkspaceApi } from '@quiver/core';
 
 /** Folders never entered while looking for env files. */
 const SKIP_DIRS = new Set([
@@ -63,15 +64,33 @@ export async function scanEnvFiles(root: string): Promise<string[]> {
   return found;
 }
 
-/** Resolve a project-relative env file path and refuse anything outside the folder or not named like an env file. */
-export function resolveEnvPath(w: WorkspaceApi, rel: string): { abs: string; rel: string } {
+/**
+ * Resolve a project-relative env file path and refuse anything outside the folder or not named like an env file, for
+ * every caller: also where a link leads (a committed `.env` linking to `~/.aws/credentials`, a dangling one by its
+ * target), anything under `.git` or `.quiver`, and with `writing` (write, create, delete) a link as the file itself,
+ * dangling or not. `abs` is the real path to read or write; `rel` the path as the project names it.
+ */
+export async function resolveEnvPath(w: WorkspaceApi, rel: string, options: { writing?: boolean } = {}): Promise<{ abs: string; rel: string }> {
   const normalized = normalizeEnvPath(rel);
   if (!normalized) throw new QuiverError('INVALID_INPUT', 'A file path is required');
   const abs = path.resolve(w.path, normalized);
   const back = path.relative(w.path, abs);
   if (!back || back.startsWith('..') || path.isAbsolute(back)) throw new QuiverError('INVALID_INPUT', 'The file must be inside the project folder');
   if (!isEnvFileName(path.basename(abs))) throw new QuiverError('INVALID_INPUT', `"${normalized}" is not an env file name (.env, .env.<name> or <name>.env)`);
-  return { abs, rel: normalizeEnvPath(back) };
+  const placed = await resolveProjectPath(w.path, back, options);
+  if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `The file must be inside the project folder: ${placed.refused}`, { reason: 'path-refused' });
+  return { abs: placed.abs, rel: normalizeEnvPath(back) };
+}
+
+/** An env file's text through `resolveEnvPath` (links checked), null when it does not exist. For readers outside the env module (db `{{variables}}`, the runner's profile). */
+export async function readEnvFile(w: WorkspaceApi, rel: string): Promise<string | null> {
+  const { abs } = await resolveEnvPath(w, rel);
+  try {
+    return await fs.readFile(abs, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
 }
 
 /**
@@ -100,10 +119,7 @@ export async function findProfileFile(w: WorkspaceApi, profile: string, fromDir 
     }
     for (const file of names) {
       const entry = entries.find((e) => (e.isFile() || e.isSymbolicLink()) && fold(e.name) === file);
-      if (entry) {
-        const rel = dir ? `${dir}/${entry.name}` : entry.name;
-        return { abs: path.join(w.path, rel), rel };
-      }
+      if (entry) return resolveEnvPath(w, dir ? `${dir}/${entry.name}` : entry.name);
     }
     if (!dir) break;
   }
@@ -118,11 +134,21 @@ interface GitResult {
   stderr: string;
 }
 
+/**
+ * Git by its absolute path with the hardening settings every git call of Quiver's has (see the git module), never a
+ * `git` the folder holds, and never in a folder whose `.git` points at a network share. These three commands run no
+ * filter or hook. Null when git cannot run.
+ */
 function runGit(cwd: string, args: string[], stdin?: string): Promise<GitResult | null> {
   return new Promise((resolve) => {
+    const program = findGit();
+    if (!program || networkGitDirRefusal(cwd)) {
+      resolve(null);
+      return;
+    }
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn('git', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: process.env });
+      child = spawn(program, [...GIT_BASE_ARGS, ...args], { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_EDITOR: ':', GIT_SEQUENCE_EDITOR: ':' } });
     } catch {
       resolve(null);
       return;
@@ -145,7 +171,7 @@ let gitMissing = false;
  * Null when git is not installed or the folder is not inside a repository.
  */
 export async function gitStatus(root: string, files: string[]): Promise<Map<string, EnvGitStatus> | null> {
-  if (gitMissing || files.length === 0) return null;
+  if (gitMissing || files.length === 0 || networkGitDirRefusal(root)) return null;
   const inside = await runGit(root, ['rev-parse', '--is-inside-work-tree']);
   if (!inside) {
     gitMissing = true;

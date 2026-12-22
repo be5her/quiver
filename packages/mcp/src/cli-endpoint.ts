@@ -2,6 +2,8 @@ import { timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { CLI_TOKEN_HEADER, type ErrorPayload } from '@quiver/core';
 import { z } from 'zod';
+import { readBody, replyJson as reply, replyTooLarge } from './guard';
+
 /** A command's input can carry a file's content; anything bigger is not a command line's. */
 const MAX_BODY = 64 * 1024 * 1024;
 
@@ -22,26 +24,11 @@ export interface CliEndpoint {
   run(request: CliRequest, signal?: AbortSignal): Promise<CliOutcome>;
 }
 
-function reply(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
-  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers }).end(JSON.stringify(body));
-}
-
 function sameToken(given: string | string[] | undefined, expected: string): boolean {
   if (typeof given !== 'string' || !expected) return false;
   const a = Buffer.from(given);
   const b = Buffer.from(expected);
   return a.length === b.length && timingSafeEqual(a, b);
-}
-
-async function readBody(req: IncomingMessage): Promise<string | null> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += (chunk as Buffer).length;
-    if (size > MAX_BODY) return null;
-    chunks.push(chunk as Buffer);
-  }
-  return Buffer.concat(chunks).toString('utf8');
 }
 
 /**
@@ -56,17 +43,17 @@ export async function handleCliRequest(req: IncomingMessage, res: ServerResponse
   if (req.headers.origin !== undefined) return reply(res, 403, { error: { code: 'FORBIDDEN', message: 'Browser requests are refused' } });
   if (req.method !== 'POST') return reply(res, 405, { error: { code: 'METHOD_NOT_ALLOWED', message: 'Send POST requests' } }, { allow: 'POST' });
   if (!sameToken(req.headers[CLI_TOKEN_HEADER], endpoint.token())) return reply(res, 401, { error: { code: 'UNAUTHORIZED', message: 'Wrong or missing CLI token' } });
-  let raw: string | null;
+  let raw: Buffer | null;
   try {
-    raw = await readBody(req);
+    raw = await readBody(req, MAX_BODY);
   } catch {
     // The connection went away while the body was arriving; nobody is left to answer.
     return;
   }
-  if (raw === null) return reply(res, 413, { error: { code: 'TOO_LARGE', message: 'The request is over 64 MB' } });
+  if (raw === null) return replyTooLarge(req, res, { error: { code: 'TOO_LARGE', message: 'The request is over 64 MB' } });
   let parsed: ReturnType<typeof CliRequestSchema.safeParse>;
   try {
-    parsed = CliRequestSchema.safeParse(JSON.parse(raw));
+    parsed = CliRequestSchema.safeParse(JSON.parse(raw.toString('utf8')));
   } catch {
     return reply(res, 400, { error: { code: 'INVALID_INPUT', message: 'The body is not JSON' } });
   }

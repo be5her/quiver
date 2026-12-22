@@ -1,5 +1,6 @@
 import type { QuiverErrorCode } from './errors';
 import type { QueueDestination, QueueMessage } from './models/queues';
+import { originOf } from './origin';
 
 // Shaping for the SQS driver, kept apart from the AWS SDK so it can be tested without a queue. SQS hands
 // everything back as strings: attributes by name, message attributes as typed values, timestamps in epoch ms.
@@ -102,24 +103,14 @@ export function sqsQueueOrigins(endpoint: string, region: string): string[] {
 }
 
 /**
- * Not a secret a user stores: the name under which the commands hand the driver what a stored access key was saved
- * for (`sqsSecretBinding`), so a committed change of endpoint or region does not take the key along. Secret names are
- * letters and digits, so it cannot clash with one.
+ * Where a stored access key is sent, readably: the endpoint's origin (or AWS) and the region, `http://localhost:4566
+ * (us-east-1)`; null for an endpoint that is no http(s) URL. Part of `queueSecretTarget`, what the key is bound to on this machine.
  */
-export const SQS_SECRET_BINDING = 'sqs:boundTo';
-
-/** What a stored access key is bound to, readably: the endpoint's origin (or AWS) and the region, `http://localhost:4566 (us-east-1)`. */
-export function sqsSecretBinding(c: { endpoint: string; region: string }): string {
+export function sqsSecretBinding(c: { endpoint: string; region: string }): string | null {
   const e = c.endpoint.trim();
-  let where = 'AWS';
-  if (e) {
-    try {
-      where = new URL(e).origin;
-    } catch {
-      where = e;
-    }
-  }
-  return `${where} (${sqsRegion(c.region, c.endpoint)})`;
+  // An endpoint that is no http(s) URL has no origin a key could be bound to: null, so it matches no binding.
+  const where = e ? originOf(e) : 'AWS';
+  return where ? `${where} (${sqsRegion(c.region, c.endpoint)})` : null;
 }
 
 const SQS_ERRORS: [QuiverErrorCode, string[]][] = [

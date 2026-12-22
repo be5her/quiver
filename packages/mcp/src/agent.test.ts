@@ -20,6 +20,17 @@ describe('agent sessions', () => {
     expect(decodeAgentSession('quiver.not-json.abc')).toBeNull();
     expect(decodeAgentSession(`quiver.${Buffer.from('[42]').toString('base64url')}.abc`)).toBeNull();
   });
+
+  it('reject malformed ids rather than read part of them, and cut overlong names a client made up', () => {
+    const who = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    expect(decodeAgentSession(`quiver.${who(['a', '1'])}`)).toBeNull();
+    expect(decodeAgentSession(`quiver.${who(['a', '1'])}.abc.extra`)).toBeNull();
+    expect(decodeAgentSession(`quiver.${who(['a', '1', 'more'])}.abc`)).toBeNull();
+    expect(decodeAgentSession(`quiver.${who(['a', 42])}.abc`)).toBeNull();
+    expect(decodeAgentSession(`quiver.${who({ name: 'a' })}.abc`)).toBeNull();
+    expect(decodeAgentSession(`quiver.${who(['a', '1'])}!.abc`)).toBeNull();
+    expect(decodeAgentSession(`quiver.${who(['x'.repeat(5000), 'y'.repeat(5000)])}.abc`)).toEqual({ name: 'x'.repeat(100), version: 'y'.repeat(100) });
+  });
 });
 
 describe('agentFromUserAgent', () => {
@@ -27,6 +38,11 @@ describe('agentFromUserAgent', () => {
     expect(agentFromUserAgent('claude-code/2.1.0 (cli)')).toEqual({ name: 'claude-code', version: '2.1.0', userAgent: 'claude-code/2.1.0 (cli)' });
     expect(agentFromUserAgent('node')).toEqual({ name: 'node', version: null, userAgent: 'node' });
     expect(agentFromUserAgent(undefined)).toEqual({ name: 'unknown', version: null, userAgent: null });
+  });
+
+  it('cuts an overlong User-Agent', () => {
+    const agent = agentFromUserAgent(`${'n'.repeat(500)}/${'v'.repeat(500)} ${'c'.repeat(500)}`);
+    expect([agent.name.length, agent.version?.length, agent.userAgent?.length]).toEqual([100, 100, 100]);
   });
 });
 
@@ -38,6 +54,13 @@ describe('identifyAgent', () => {
     const { agent, sessionId } = identifyAgent({ 'user-agent': 'node' }, rpcMessages(init));
     expect(agent).toEqual({ name: 'cursor', version: '3.0', userAgent: 'node' });
     expect(decodeAgentSession(sessionId!)).toEqual({ name: 'cursor', version: '3.0' });
+  });
+
+  it('cuts an overlong client name and version', () => {
+    const long = { ...init, params: { clientInfo: { name: 'n'.repeat(5000), version: 'v'.repeat(5000) } } };
+    const { agent, sessionId } = identifyAgent({}, rpcMessages(long));
+    expect(agent).toEqual({ name: 'n'.repeat(100), version: 'v'.repeat(100), userAgent: null });
+    expect(decodeAgentSession(sessionId!)).toEqual({ name: 'n'.repeat(100), version: 'v'.repeat(100) });
   });
 
   it('recognises the session on later requests, in a batch too', () => {

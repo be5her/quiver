@@ -210,7 +210,7 @@ export const SQL_ACTION_DESCRIPTIONS: Record<SqlAction, string> = {
   update: 'UPDATE or MERGE rows, or an INSERT that updates on conflict (also through WITH)',
   delete: 'DELETE rows (also through WITH, or a MERGE that deletes)',
   ddl: 'Changes the schema or privileges: CREATE, ALTER, DROP, TRUNCATE, RENAME, COMMENT, GRANT, REVOKE, SELECT INTO a new table',
-  other: 'Anything else that is not a read: SET, CALL, COPY, transactions, VACUUM, SELECT INTO OUTFILE, a writing PRAGMA or function',
+  other: 'Anything else that is not a read: SET, CALL, COPY, transactions, VACUUM, SELECT INTO OUTFILE, a writing PRAGMA or function, a row lock (FOR UPDATE)',
 };
 
 const DDL_VERBS = new Set(['CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'COMMENT', 'GRANT', 'REVOKE']);
@@ -219,6 +219,10 @@ const DML_ACTIONS: Record<string, SqlAction> = { INSERT: 'insert', REPLACE: 'ins
 const NESTED_DML = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE']);
 /** How severe each action is, when a script mixes them: `other` is ranked with `ddl` below it, as it may be anything. */
 const SQL_SEVERITY: Record<SqlAction, number> = { select: 0, insert: 1, update: 2, delete: 3, other: 4, ddl: 5 };
+/** The verbs that explain a statement: one verb to MySQL, which runs the statement with ANALYZE under any of them. */
+const EXPLAIN_VERBS = new Set(['EXPLAIN', 'DESCRIBE', 'DESC']);
+/** SQLite pragmas that write although they take no value. */
+const WRITING_PRAGMAS = new Set(['OPTIMIZE', 'WAL_CHECKPOINT', 'INCREMENTAL_VACUUM', 'SHRINK_MEMORY']);
 /** Where the statement an `EXPLAIN ANALYZE` runs starts. */
 const EXPLAINED_STARTS = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'MERGE', 'VALUES', 'WITH', 'TABLE', 'CREATE', 'EXECUTE', 'DECLARE']);
 /**
@@ -233,6 +237,26 @@ const WRITE_FUNCTIONS = new Set([
   'PG_STAT_STATEMENTS_RESET', 'PG_FILE_WRITE', 'PG_FILE_UNLINK', 'PG_FILE_RENAME', 'PG_IMPORT_SYSTEM_COLLATIONS', 'LO_IMPORT', 'LO_EXPORT',
   'LO_UNLINK', 'LO_CREATE', 'LO_CREAT', 'LO_FROM_BYTEA', 'LO_PUT', 'LO_TRUNCATE', 'DBLINK', 'DBLINK_EXEC', 'DBLINK_CONNECT', 'DBLINK_SEND_QUERY',
   'QUERY_TO_XML', 'QUERY_TO_XMLSCHEMA', 'QUERY_TO_XML_AND_XMLSCHEMA', 'LOAD_EXTENSION',
+  // PostgreSQL: the server's files, large objects, dblink sessions, locks, sleeping, replication and backup state.
+  'PG_READ_FILE', 'PG_READ_BINARY_FILE', 'PG_LS_DIR', 'PG_LS_LOGDIR', 'PG_LS_WALDIR', 'PG_LS_TMPDIR', 'PG_LS_ARCHIVE_STATUSDIR', 'PG_STAT_FILE',
+  'LO_GET', 'LOREAD', 'LO_OPEN', 'LO_WRITE', 'LOWRITE', 'LO_CLOSE',
+  'DBLINK_CONNECT_U', 'DBLINK_OPEN', 'DBLINK_FETCH', 'DBLINK_CLOSE', 'DBLINK_DISCONNECT', 'DBLINK_GET_RESULT', 'DBLINK_CANCEL_QUERY',
+  'PG_ADVISORY_LOCK', 'PG_ADVISORY_XACT_LOCK', 'PG_TRY_ADVISORY_LOCK', 'PG_ADVISORY_UNLOCK', 'PG_ADVISORY_UNLOCK_ALL',
+  'PG_SLEEP', 'PG_SLEEP_FOR', 'PG_SLEEP_UNTIL',
+  'PG_LOGICAL_SLOT_GET_CHANGES', 'PG_LOGICAL_SLOT_GET_BINARY_CHANGES', 'PG_REPLICATION_SLOT_ADVANCE', 'PG_EXPORT_SNAPSHOT', 'PG_BACKUP_START', 'PG_BACKUP_STOP',
+  'PG_STAT_RESET_SINGLE_TABLE_COUNTERS', 'PG_STAT_RESET_SINGLE_FUNCTION_COUNTERS', 'PG_STAT_RESET_SLRU', 'PG_STAT_RESET_REPLICATION_SLOT', 'PG_FILE_SYNC', 'SETSEED',
+  'PG_ADVISORY_LOCK_SHARED', 'PG_ADVISORY_XACT_LOCK_SHARED', 'PG_TRY_ADVISORY_LOCK_SHARED', 'PG_TRY_ADVISORY_XACT_LOCK', 'PG_TRY_ADVISORY_XACT_LOCK_SHARED', 'PG_ADVISORY_UNLOCK_SHARED',
+  'PG_START_BACKUP', 'PG_STOP_BACKUP', 'LO_TRUNCATE64', 'PG_LS_LOGICALMAPDIR', 'PG_LS_LOGICALSNAPDIR', 'PG_LS_REPLSLOTDIR',
+  'PG_REPLICATION_ORIGIN_SESSION_SETUP', 'PG_REPLICATION_ORIGIN_SESSION_RESET', 'PG_REPLICATION_ORIGIN_ADVANCE', 'PG_REPLICATION_ORIGIN_XACT_SETUP', 'PG_REPLICATION_ORIGIN_XACT_RESET',
+  'PG_LOG_BACKEND_MEMORY_CONTEXTS',
+  // MySQL: the server's files, named locks, sleeping and busy loops, UDFs that run commands, waiting on replication.
+  'LOAD_FILE', 'GET_LOCK', 'RELEASE_LOCK', 'RELEASE_ALL_LOCKS', 'SLEEP', 'BENCHMARK', 'SYS_EXEC', 'SYS_EVAL', 'WAIT_FOR_EXECUTED_GTID_SET', 'MASTER_POS_WAIT', 'SOURCE_POS_WAIT',
+  'WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS', 'SERVICE_GET_WRITE_LOCKS', 'SERVICE_GET_READ_LOCKS', 'SERVICE_RELEASE_LOCKS', 'MASTER_GTID_WAIT',
+  'PG_WAL_REPLAY_PAUSE', 'PG_WAL_REPLAY_RESUME', 'PG_COPY_PHYSICAL_REPLICATION_SLOT', 'PG_COPY_LOGICAL_REPLICATION_SLOT', 'PG_SYNC_REPLICATION_SLOTS',
+  'PG_STAT_RESET_SUBSCRIPTION_STATS', 'PG_STAT_RESET_BACKEND_STATS', 'PG_LS_SUMMARIESDIR',
+  'BRIN_SUMMARIZE_NEW_VALUES', 'BRIN_SUMMARIZE_RANGE', 'BRIN_DESUMMARIZE_RANGE', 'GIN_CLEAN_PENDING_LIST',
+  // SQLite's fileio extension (the sqlite3 shell's): files on this machine.
+  'WRITEFILE', 'READFILE',
 ]);
 
 /**
@@ -241,7 +265,7 @@ const WRITE_FUNCTIONS = new Set([
  * that MySQL takes for a comment, a backslash before a quote, a `$$` string or a nested comment cannot hide a write
  * from the classification.
  */
-interface SqlLexing {
+export interface SqlLexing {
   /** `#` starts a comment to the end of the line. */
   hashComments: boolean;
   /** A backslash escapes the next character in '…' and "…". */
@@ -252,30 +276,88 @@ interface SqlLexing {
   brackets: boolean;
   /** Dollar-quoted strings, nested block comments, and backslash escapes in E'…'. */
   postgres: boolean;
+  /** MySQL: `--` starts a comment only before whitespace or the end. */
+  mysql: boolean;
+  /**
+   * MySQL: an executable comment (`/*!` … `*` `/`) holds code. Whether it does depends on the server (its version
+   * against the number in the comment, MySQL or MariaDB for `/*M!`), so both readings are tried.
+   */
+  executable?: boolean;
 }
 
-const LEXINGS: readonly SqlLexing[] = [
-  { hashComments: true, backslashEscapes: true, backticks: true, brackets: false, postgres: false }, // MySQL
-  { hashComments: true, backslashEscapes: false, backticks: true, brackets: false, postgres: false }, // MySQL with NO_BACKSLASH_ESCAPES
-  { hashComments: false, backslashEscapes: false, backticks: false, brackets: false, postgres: true }, // PostgreSQL
-  { hashComments: false, backslashEscapes: true, backticks: false, brackets: false, postgres: true }, // PostgreSQL without standard_conforming_strings
-  { hashComments: false, backslashEscapes: false, backticks: true, brackets: true, postgres: false }, // SQLite
+export const LEXINGS: readonly SqlLexing[] = [
+  { hashComments: true, backslashEscapes: true, backticks: true, brackets: false, postgres: false, mysql: true, executable: true }, // MySQL
+  { hashComments: true, backslashEscapes: false, backticks: true, brackets: false, postgres: false, mysql: true, executable: true }, // MySQL with NO_BACKSLASH_ESCAPES
+  { hashComments: false, backslashEscapes: false, backticks: false, brackets: false, postgres: true, mysql: false }, // PostgreSQL
+  { hashComments: false, backslashEscapes: true, backticks: false, brackets: false, postgres: true, mysql: false }, // PostgreSQL without standard_conforming_strings
+  { hashComments: false, backslashEscapes: false, backticks: true, brackets: true, postgres: false, mysql: false }, // SQLite
+  // MySQL where the server leaves an executable comment out (its version number too high for it, or MariaDB's on MySQL).
+  { hashComments: true, backslashEscapes: true, backticks: true, brackets: false, postgres: false, mysql: true, executable: false },
+  { hashComments: true, backslashEscapes: false, backticks: true, brackets: false, postgres: false, mysql: true, executable: false },
 ];
 
-interface SqlToken {
-  kind: 'word' | 'string' | 'punct';
-  /** Uppercase for a word; the character for punctuation; empty for a string. */
+/** The lexings the server of each kind may read a statement with (its settings decide which). */
+export const ENGINE_LEXINGS: Record<SqlKind, readonly SqlLexing[]> = { mysql: [LEXINGS[0], LEXINGS[1], LEXINGS[5], LEXINGS[6]], postgres: [LEXINGS[2], LEXINGS[3]], sqlite: [LEXINGS[4]] };
+
+/** How each server reads a statement out of the box: MySQL with backslash escapes, PostgreSQL with standard-conforming strings. */
+export const DEFAULT_LEXING: Record<SqlKind, SqlLexing> = { mysql: LEXINGS[0], postgres: LEXINGS[2], sqlite: LEXINGS[4] };
+
+export interface SqlToken {
+  /** `ident` is a quoted identifier ("…", `…`, […]), which may name a function as well as a word does. */
+  kind: 'word' | 'string' | 'ident' | 'punct';
+  /** Uppercase for a word or a quoted identifier (its quotes taken off); the character for punctuation; empty for a string. */
   text: string;
   /** Parenthesis depth. */
   depth: number;
+  /** A PostgreSQL U&"…" identifier, whose escapes can spell any name: never taken for a harmless one. */
+  unicode?: boolean;
+}
+
+/** What `tokenizeSql` skipped over, for a check that the text is one well-formed piece (`tableFilterProblem`). */
+export interface SqlTokenNotes {
+  /** Comments of any kind. */
+  comments: number;
+  /** A string, quoted identifier or block comment that runs to the end of the text. */
+  unterminated: boolean;
 }
 
 const WORD_START = /[A-Za-z_\u0080-￿]/;
 const WORD_CHAR = /[A-Za-z0-9_$\u0080-￿]/;
-const DOLLAR_TAG = /^\$(?:[A-Za-z_\u0080-￿][A-Za-z0-9_\u0080-￿]*)?\$/;
+const TAG_START = /[A-Za-z_\u0080-￿]/;
+const TAG_CHAR = /[A-Za-z0-9_\u0080-￿]/;
 
-/** The tokens of a script as one engine reads it: words, strings (and quoted identifiers) and punctuation, without comments. */
-function tokenizeSql(sql: string, lex: SqlLexing): SqlToken[] {
+/** The dollar-quote tag that starts at `at` (`$$`, or `$tag$` of any length), or null. */
+function dollarTagAt(sql: string, at: number): string | null {
+  let j = at + 1;
+  if (sql[j] !== '$') {
+    if (!TAG_START.test(sql[j] ?? '')) return null;
+    j++;
+    while (j < sql.length && TAG_CHAR.test(sql[j])) j++;
+    if (sql[j] !== '$') return null;
+  }
+  return sql.slice(at, j + 1);
+}
+
+/** The index just past the number at `at`: decimal (with fraction and exponent), 0x… hex or 0b… binary. A word right after it is a word. */
+function numberEnd(sql: string, at: number): number {
+  const run = (from: number, re: RegExp): number => {
+    let j = from;
+    while (j < sql.length && re.test(sql[j])) j++;
+    return j;
+  };
+  if (sql[at] === '0' && /[xX]/.test(sql[at + 1] ?? '') && /[0-9A-Fa-f]/.test(sql[at + 2] ?? '')) return run(at + 2, /[0-9A-Fa-f]/);
+  if (sql[at] === '0' && /[bB]/.test(sql[at + 1] ?? '') && /[01]/.test(sql[at + 2] ?? '')) return run(at + 2, /[01]/);
+  let j = run(at, /[0-9]/);
+  if (sql[j] === '.') j = run(j + 1, /[0-9]/);
+  if (/[eE]/.test(sql[j] ?? '')) {
+    const sign = /[+-]/.test(sql[j + 1] ?? '') ? 1 : 0;
+    if (/[0-9]/.test(sql[j + 1 + sign] ?? '')) j = run(j + 1 + sign, /[0-9]/);
+  }
+  return j;
+}
+
+/** The tokens of a script as one engine reads it: words, strings, quoted identifiers and punctuation, without comments. */
+export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes): SqlToken[] {
   const out: SqlToken[] = [];
   const n = sql.length;
   let depth = 0;
@@ -295,18 +377,44 @@ function tokenizeSql(sql: string, lex: SqlLexing): SqlToken[] {
         return j + 1;
       }
     }
+    if (notes) notes.unterminated = true;
     return n;
   };
+  /** A quoted identifier from `at` to `end`, its quotes taken off and doubled ones (and escapes) undone, uppercase. */
+  const ident = (at: number, end: number, close: string, backslash: boolean): SqlToken => {
+    let text = '';
+    const stop = sql[end - 1] === close && end - 1 > at ? end - 1 : end;
+    for (let j = at + 1; j < stop; j++) {
+      if (backslash && sql[j] === '\\' && j + 1 < stop) j++;
+      else if (sql[j] === close && sql[j + 1] === close) j++;
+      text += sql[j];
+    }
+    return { kind: 'ident', text: text.toUpperCase(), depth };
+  };
+  // Inside a MySQL executable comment, /*! … */, whose content is code: the */ closing it is skipped.
+  let executable = false;
   let i = 0;
   while (i < n) {
     const ch = sql[i];
     const next = sql[i + 1];
     if (/\s/.test(ch)) {
       i++;
-    } else if ((ch === '-' && next === '-') || (lex.hashComments && ch === '#')) {
+    } else if (executable && ch === '*' && next === '/') {
+      executable = false;
+      i += 2;
+    } else if (lex.executable && ch === '/' && next === '*' && (sql[i + 2] === '!' || (/[mM]/.test(sql[i + 2] ?? '') && sql[i + 3] === '!'))) {
+      // MySQL runs what an executable comment holds (MariaDB's /*M! … */ too), after an optional version number.
+      if (notes) notes.comments++;
+      i += sql[i + 2] === '!' ? 3 : 4;
+      while (i < n && /[0-9]/.test(sql[i])) i++;
+      executable = true;
+    } else if ((ch === '-' && next === '-' && (!lex.mysql || i + 2 >= n || /[\s\x00-\x1f]/.test(sql[i + 2]))) || (lex.hashComments && ch === '#')) {
+      // MySQL takes `--` for a comment only before whitespace (or a control character) or the end: `1--1` is arithmetic.
+      if (notes) notes.comments++;
       const end = sql.indexOf('\n', i);
       i = end < 0 ? n : end + 1;
     } else if (ch === '/' && next === '*') {
+      if (notes) notes.comments++;
       let nested = 1;
       let j = i + 2;
       while (j < n && nested > 0) {
@@ -318,6 +426,7 @@ function tokenizeSql(sql: string, lex: SqlLexing): SqlToken[] {
           j += 2;
         } else j++;
       }
+      if (nested > 0 && notes) notes.unterminated = true;
       i = j;
     } else if (ch === "'") {
       // PostgreSQL's E'…' takes backslash escapes, its other strings do not.
@@ -325,17 +434,24 @@ function tokenizeSql(sql: string, lex: SqlLexing): SqlToken[] {
       i = quoted(i, "'", lex.backslashEscapes || eString, true);
       out.push({ kind: 'string', text: '', depth });
     } else if (ch === '"') {
-      i = quoted(i, '"', lex.backslashEscapes, true);
-      out.push({ kind: 'string', text: '', depth });
+      // A string to MySQL (without ANSI_QUOTES), a name elsewhere: kept as a name, so a function it calls is seen either way.
+      const end = quoted(i, '"', lex.backslashEscapes, true);
+      const token = ident(i, end, '"', lex.backslashEscapes);
+      if (lex.postgres && sql[i - 1] === '&' && /[uU]/.test(sql[i - 2] ?? '') && !WORD_CHAR.test(sql[i - 3] ?? '')) token.unicode = true;
+      out.push(token);
+      i = end;
     } else if (ch === '`' && lex.backticks) {
-      i = quoted(i, '`', false, true);
-      out.push({ kind: 'string', text: '', depth });
+      const end = quoted(i, '`', false, true);
+      out.push(ident(i, end, '`', false));
+      i = end;
     } else if (ch === '[' && lex.brackets) {
-      i = quoted(i, ']', false, false);
-      out.push({ kind: 'string', text: '', depth });
-    } else if (ch === '$' && lex.postgres && !WORD_CHAR.test(sql[i - 1] ?? '') && DOLLAR_TAG.test(sql.slice(i, i + 64))) {
-      const tag = DOLLAR_TAG.exec(sql.slice(i, i + 64))![0];
+      const end = quoted(i, ']', false, false);
+      out.push(ident(i, end, ']', false));
+      i = end;
+    } else if (ch === '$' && lex.postgres && !WORD_CHAR.test(sql[i - 1] ?? '') && dollarTagAt(sql, i) !== null) {
+      const tag = dollarTagAt(sql, i)!;
       const end = sql.indexOf(tag, i + tag.length);
+      if (end < 0 && notes) notes.unterminated = true;
       i = end < 0 ? n : end + tag.length;
       out.push({ kind: 'string', text: '', depth });
     } else if (WORD_START.test(ch)) {
@@ -344,10 +460,9 @@ function tokenizeSql(sql: string, lex: SqlLexing): SqlToken[] {
       out.push({ kind: 'word', text: sql.slice(i, j).toUpperCase(), depth });
       i = j;
     } else if (/[0-9]/.test(ch)) {
-      let j = i + 1;
-      while (j < n && /[0-9A-Za-z_.]/.test(sql[j])) j++;
+      // `1INTO` is the number 1 and the word INTO.
       out.push({ kind: 'punct', text: '0', depth });
-      i = j;
+      i = numberEnd(sql, i);
     } else {
       if (ch === ')') depth = Math.max(0, depth - 1);
       out.push({ kind: 'punct', text: ch, depth });
@@ -355,11 +470,12 @@ function tokenizeSql(sql: string, lex: SqlLexing): SqlToken[] {
       i++;
     }
   }
+  if (executable && notes) notes.unterminated = true;
   return out;
 }
 
 /** The tokens of each statement, cut at the semicolons outside strings and comments. */
-function tokenStatements(tokens: SqlToken[]): SqlToken[][] {
+export function tokenStatements(tokens: SqlToken[]): SqlToken[][] {
   const out: SqlToken[][] = [[]];
   for (const t of tokens) {
     if (t.kind === 'punct' && t.text === ';') out.push([]);
@@ -388,8 +504,53 @@ function nestedDml(tokens: SqlToken[]): SqlAction | undefined {
   return found;
 }
 
-/** The action of one statement's tokens. */
+/** Whether the tokens from `at` are the words `words`, in order. */
+function wordsAt(tokens: SqlToken[], at: number, words: string[]): boolean {
+  return words.every((w, k) => tokens[at + k]?.kind === 'word' && tokens[at + k].text === w);
+}
+
+/** A row lock a read takes at `at`: FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE, MySQL's LOCK IN SHARE MODE. */
+function locksRows(tokens: SqlToken[], at: number): boolean {
+  if (wordsAt(tokens, at, ['LOCK', 'IN', 'SHARE', 'MODE'])) return true;
+  if (!wordsAt(tokens, at, ['FOR'])) return false;
+  return wordsAt(tokens, at + 1, ['UPDATE']) || wordsAt(tokens, at + 1, ['SHARE']) || wordsAt(tokens, at + 1, ['NO', 'KEY', 'UPDATE']) || wordsAt(tokens, at + 1, ['KEY', 'SHARE']);
+}
+
+/**
+ * Whether a read does more than read: calls a function of `WRITE_FUNCTIONS`, by its name as a word or a quoted
+ * identifier, schema-qualified or not, in any case; holds a U&"…" identifier anywhere (its escapes, and a UESCAPE after
+ * it, can spell any name); assigns with `:=` (anything but a PostgreSQL named argument `f(name := …)`, so a MySQL user
+ * variable however spelled, `@a.b` and `@`x`` included); or locks rows, anywhere (a subquery too).
+ */
+function writesInRead(tokens: SqlToken[]): boolean {
+  return tokens.some((t, i) => {
+    const next = tokens[i + 1];
+    if (t.unicode) return true;
+    if (t.kind === 'punct' && t.text === ':' && next?.kind === 'punct' && next.text === '=') {
+      const name = tokens[i - 1];
+      const before = tokens[i - 2];
+      return !(name?.kind === 'word' && before?.kind === 'punct' && (before.text === '(' || before.text === ','));
+    }
+    if (locksRows(tokens, i)) return true;
+    if ((t.kind !== 'word' && t.kind !== 'ident') || next?.kind !== 'punct' || next.text !== '(') return false;
+    return WRITE_FUNCTIONS.has(t.text) || (t.kind === 'ident' && WRITE_FUNCTIONS.has(t.text.slice(t.text.lastIndexOf('.') + 1).trim()));
+  });
+}
+
+/**
+ * The action of one statement's tokens. A read (whatever its verb) that calls a writing function, assigns a variable or
+ * locks rows is `other`, and so is a CTE's change that also does. A plain EXPLAIN runs nothing, so what it explains
+ * does not count; an EXPLAIN ANALYZE is judged by the statement it runs (`verbAction`).
+ */
 function tokensAction(tokens: SqlToken[]): SqlAction {
+  const action = verbAction(tokens);
+  const verb = topLevel(tokens)[0]?.text;
+  if (action === 'ddl' || action === 'other' || !verb || DML_ACTIONS[verb] || EXPLAIN_VERBS.has(verb)) return action;
+  return writesInRead(tokens) ? worse(action, 'other') : action;
+}
+
+/** The action of one statement's tokens by its verb and the changes it names. */
+function verbAction(tokens: SqlToken[]): SqlAction {
   const top = topLevel(tokens);
   const verb = top[0]?.text;
   if (!verb) return 'other';
@@ -397,12 +558,17 @@ function tokensAction(tokens: SqlToken[]): SqlAction {
   const dml = DML_ACTIONS[verb];
   if (dml) return worse(dml, nestedDml(tokens) ?? dml);
   if (verb === 'PRAGMA') {
-    // `PRAGMA x` reads, `PRAGMA x = y` and `PRAGMA x(y)` write.
+    // `PRAGMA x` reads, `PRAGMA x = y` and `PRAGMA x(y)` write, and so do a few that take nothing. A pragma named
+    // by a string ('optimize') could be any of them.
+    if (tokens.some((t) => t.kind === 'string' || (t.kind !== 'punct' && WRITING_PRAGMAS.has(t.text)))) return 'other';
     return tokens.some((t) => t.kind === 'punct' && (t.text === '=' || t.text === '(')) ? 'other' : 'select';
   }
-  if (verb === 'EXPLAIN') {
-    // EXPLAIN ANALYZE (also EXPLAIN (ANALYZE) and ANALYSE) runs the statement; a plain EXPLAIN does not.
-    if (!tokens.some((t) => t.kind === 'word' && (t.text === 'ANALYZE' || t.text === 'ANALYSE'))) return 'select';
+  if (EXPLAIN_VERBS.has(verb)) {
+    // EXPLAIN ANALYZE (also EXPLAIN (ANALYZE) and ANALYSE) runs the statement; a plain EXPLAIN does not. To MySQL
+    // DESCRIBE and DESC are the same verb, and `EXPLAIN … INTO @v` sets a variable.
+    if (!tokens.some((t) => t.kind === 'word' && (t.text === 'ANALYZE' || t.text === 'ANALYSE'))) {
+      return tokens.some((t) => t.kind === 'word' && t.depth === 0 && t.text === 'INTO') ? 'other' : 'select';
+    }
     const start = tokens.findIndex((t, i) => i > 0 && t.kind === 'word' && t.depth === 0 && EXPLAINED_STARTS.has(t.text));
     return start < 0 ? 'other' : tokensAction(tokens.slice(start));
   }
@@ -418,8 +584,7 @@ function tokensAction(tokens: SqlToken[]): SqlAction {
         action = (target?.kind === 'word' && (target.text === 'OUTFILE' || target.text === 'DUMPFILE')) || (target?.kind === 'punct' && target.text === '@') ? 'other' : 'ddl';
       }
     }
-    const calls = tokens.some((t, i) => t.kind === 'word' && WRITE_FUNCTIONS.has(t.text) && tokens[i + 1]?.kind === 'punct' && tokens[i + 1].text === '(');
-    return calls ? worse(action, 'other') : action;
+    return action;
   }
   return READ_VERBS.has(verb) ? 'select' : 'other';
 }
@@ -432,18 +597,128 @@ export function statementAction(statement: string): SqlAction {
   return scriptAction(statement);
 }
 
-/** The action of a script: its most severe statement's (`ddl` beats `other` beats `delete`, and so on); `select` when empty. */
-export function scriptAction(sql: string): SqlAction {
+/**
+ * The action of a script: its most severe statement's (`ddl` beats `other` beats `delete`, and so on); `select` when
+ * empty. Read with each of `lexings` (every engine's unless given one engine's); the most severe reading counts.
+ */
+export function scriptAction(sql: string, lexings: readonly SqlLexing[] = LEXINGS): SqlAction {
   // The whole text, as a server given all of it reads it, and each piece the drivers send, as the server reads that.
   const pieces = splitStatements(sql);
   const texts = pieces.length === 1 && pieces[0] === sql.trim() ? pieces : [sql, ...pieces];
   let worst: SqlAction = 'select';
-  for (const lex of LEXINGS) {
+  for (const lex of lexings) {
     for (const text of texts) {
       for (const statement of tokenStatements(tokenizeSql(text, lex))) worst = worse(worst, tokensAction(statement));
     }
   }
   return worst;
+}
+
+// ---------- the table browser's filter ----------
+
+export interface TableFilterOptions {
+  /**
+   * Every lexing the server of the kind may read with must accept the filter (for an agent's), not only its default one
+   * (`DEFAULT_LEXING`, for the user's, so a PostgreSQL `'a\'` or a MySQL `'it\'s'` works).
+   */
+  strict?: boolean;
+}
+
+/**
+ * Why `where` is not one balanced expression as the server of `kind` reads it, or null when it is: a statement
+ * separator, a comment (which could swallow the closing parenthesis, ORDER BY and LIMIT after it), an unclosed string,
+ * quoted name or comment, a parenthesis closed that it did not open or one left open, or a NUL character. Read with the
+ * server's default lexing, or with each of its lexings when `strict`. A stacked statement never runs either way: the
+ * drivers send a table read as one statement.
+ */
+export function tableFilterProblem(kind: SqlKind, where: string, options: TableFilterOptions = {}): string | null {
+  if (where.includes('\0')) return 'holds a NUL character';
+  for (const lex of options.strict ? ENGINE_LEXINGS[kind] : [DEFAULT_LEXING[kind]]) {
+    const notes: SqlTokenNotes = { comments: 0, unterminated: false };
+    const tokens = tokenizeSql(where, lex, notes);
+    if (notes.unterminated) return 'has a string, quoted name or comment that is not closed';
+    if (notes.comments) return 'has a comment';
+    let depth = 0;
+    for (const t of tokens) {
+      if (t.kind !== 'punct') continue;
+      if (t.text === ';') return 'has a ; (a filter is one condition, not statements)';
+      if (t.text === '(') depth++;
+      if (t.text === ')' && --depth < 0) return 'closes a parenthesis it did not open';
+    }
+    if (depth !== 0) return 'leaves a parenthesis open';
+  }
+  return null;
+}
+
+/**
+ * The WHERE clause of a table read: ` WHERE (<where>)`, or '' without a filter. A filter that is not one balanced
+ * expression (`tableFilterProblem`) is INVALID_INPUT, for every caller, so nothing it holds can end the parenthesis,
+ * comment out what follows or start another statement.
+ */
+export function tableFilterClause(kind: SqlKind, where: string | null | undefined, options: TableFilterOptions = {}): string {
+  const text = where?.trim();
+  if (!text) return '';
+  const problem = tableFilterProblem(kind, text, options);
+  if (problem) throw new QuiverError('INVALID_INPUT', `The filter ${problem}. Give one condition, as written after WHERE.`, { reason: 'filter-invalid' });
+  return ` WHERE (${text})`;
+}
+
+/**
+ * Whether a table filter only reads, as an agent may give one: `SELECT 1 FROM t WHERE (<where>)` is exactly one
+ * statement in every lexing of the server of `kind` (of every engine, without one) and its action there is `select`
+ * (no write, no writing function, no `@v :=`, no row lock).
+ */
+export function tableFilterIsRead(where: string, kind?: SqlKind): boolean {
+  const lexings = kind ? ENGINE_LEXINGS[kind] : LEXINGS;
+  const sql = `SELECT 1 FROM t WHERE (${where.trim()})`;
+  // As a whole: the drivers send a table read as it is, never cut by `splitStatements`.
+  return lexings.every((lex) => {
+    const statements = tokenStatements(tokenizeSql(sql, lex));
+    return statements.length === 1 && tokensAction(statements[0]) === 'select';
+  });
+}
+
+/**
+ * Throws INVALID_INPUT unless `sql` is exactly one statement as the server of `kind` reads it. For a statement Quiver
+ * composes: SQLite's `prepare` would compile the first and drop the rest without a word.
+ */
+export function assertOneStatement(kind: SqlKind, sql: string): void {
+  // By the server's default reading, like the filter's own check: a string the other reading ends early is not a
+  // second statement (the drivers cannot run one anyway, and an agent's filter is read every way before this).
+  if (tokenStatements(tokenizeSql(sql, DEFAULT_LEXING[kind])).length !== 1) {
+    throw new QuiverError('INVALID_INPUT', 'This would run more than one statement; nothing was run', { reason: 'not-one-statement' });
+  }
+}
+
+// ---------- SQLite statements that reach other files ----------
+
+/** A SQLite statement that reaches files other than the connection's (`sqliteFileStatement`). */
+export type SqliteFileStatement = 'attach' | 'vacuum-into' | 'temp-store-directory';
+
+/**
+ * The first kind of statement in a script that makes SQLite open another file or folder: `ATTACH` (also under EXPLAIN),
+ * `VACUUM … INTO`, or `PRAGMA temp_store_directory` (or `data_store_directory`: a process-wide folder, at any path), as
+ * any engine reads the script; null when there is none.
+ */
+export function sqliteFileStatement(sql: string): SqliteFileStatement | null {
+  const texts = [sql, ...splitStatements(sql)];
+  for (const lex of LEXINGS) {
+    for (const text of texts) {
+      for (const statement of tokenStatements(tokenizeSql(text, lex))) {
+        const words = topLevel(statement).map((t) => t.text);
+        let at = 0;
+        while (words[at] === 'EXPLAIN' || words[at] === 'QUERY' || words[at] === 'PLAN') at++;
+        if (words[at] === 'ATTACH') return 'attach';
+        if (words[at] === 'VACUUM' && statement.some((t) => t.kind === 'word' && t.text === 'INTO')) return 'vacuum-into';
+        // SQLite also takes the pragma's name as a string ('temp_store_directory'), whose text is not kept: any
+        // pragma named so counts.
+        const named = (t: SqlToken) => (t.kind === 'word' || t.kind === 'ident') && (t.text === 'TEMP_STORE_DIRECTORY' || t.text === 'DATA_STORE_DIRECTORY');
+        const pragmaAt = statement.findIndex((t) => t.kind === 'word' && t.text === 'PRAGMA');
+        if (words[at] === 'PRAGMA' && (statement.some(named) || statement.slice(pragmaAt + 1, pragmaAt + 4).some((t, i, rest) => t.kind === 'string' && rest.slice(0, i).every((b) => b.kind !== 'punct' || b.text === '.')))) return 'temp-store-directory';
+      }
+    }
+  }
+  return null;
 }
 
 /** What a batch of table edits does (`db.table.apply#delete`): the one kind they all have, or `mixed`. */

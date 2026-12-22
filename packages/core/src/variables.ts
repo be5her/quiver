@@ -36,6 +36,16 @@ export function buildVariableMap(layers: Variable[][]): Record<string, string> {
 }
 
 /**
+ * The names whose winning row (the one buildVariableMap resolves `{{name}}` to, later layers and later rows
+ * shadowing earlier ones) is secret and has a value: the variables that carry a secret when a request uses them.
+ */
+export function secretNamesIn(layers: Variable[][]): Set<string> {
+  const winner = new Map<string, Variable>();
+  for (const layer of layers) for (const v of layer) if (v.enabled && v.key.trim()) winner.set(v.key.trim(), v);
+  return new Set([...winner].filter(([, v]) => v.secret && v.value).map(([name]) => name));
+}
+
+/**
  * Set the value of the row that `{{name}}` resolves to in one layer: the last enabled row with
  * that key, as in buildVariableMap. Returns the new rows, or null when the layer has no such row.
  */
@@ -61,6 +71,27 @@ export function defineVariableIn(layer: Variable[], name: string, value: string,
     if (v.enabled && v.key.trim() === name) return layer.map((row, j) => (j === i ? { ...row, value, ...(secret || row.secret ? { secret: true } : {}) } : row));
   }
   return [...layer, { id, key: name, value, enabled: true, ...(secret ? { secret: true } : {}) }];
+}
+
+/**
+ * Whether saving `next` over the `stored` rows of an environment would change a secret kept
+ * encrypted on this machine (`withCipher`: the ids of the rows that have one): delete it,
+ * overwrite it, make it plain, give its id another key, enable it, or use its id twice. A row
+ * that carries its secret through untouched (secret, value `mask`, same key, not newly enabled)
+ * changes nothing.
+ */
+export function variableSaveTouchesSecrets(stored: Variable[], withCipher: ReadonlySet<string>, next: Variable[], mask: string): boolean {
+  if (!withCipher.size) return false;
+  const before = new Map(stored.map((v) => [v.id, v]));
+  const seen = new Set<string>();
+  for (const v of next) {
+    if (!withCipher.has(v.id)) continue;
+    if (seen.has(v.id)) return true;
+    seen.add(v.id);
+    const old = before.get(v.id);
+    if (!old || !v.secret || v.value !== mask || v.key !== old.key || (v.enabled && !old.enabled)) return true;
+  }
+  return [...withCipher].some((id) => !seen.has(id));
 }
 
 export function resolveTemplate(input: string, vars: Record<string, string>): string {
@@ -109,6 +140,14 @@ export interface VariableSpan {
 export function findVariableSpans(input: string): VariableSpan[] {
   if (!input || !input.includes('{{')) return [];
   return [...input.matchAll(PLACEHOLDER)].map((m) => ({ from: m.index, to: m.index + m[0].length, name: m[1] }));
+}
+
+/** The `{{variable}}` names referenced anywhere in a value: every string leaf of an object tree, keys left out. */
+export function usesVariables(value: unknown, into: Set<string> = new Set()): Set<string> {
+  if (typeof value === 'string') for (const span of findVariableSpans(value)) into.add(span.name);
+  else if (Array.isArray(value)) for (const v of value) usesVariables(v, into);
+  else if (value && typeof value === 'object') for (const v of Object.values(value)) usesVariables(v, into);
+  return into;
 }
 
 export function isDynamicVariable(name: string): boolean {

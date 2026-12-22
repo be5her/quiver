@@ -3,13 +3,18 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { QuiverError, authorizeUrl, oauthIdentity, parseTokenResponse, readCallback, tokenIsFresh, tokenRequest, type HostApi, type OAuth2Auth, type OAuthToken, type WorkspaceApi } from '@quiver/core';
 import { fetch as undiciFetch } from 'undici';
+import { fetchSameOrigin } from '../same-origin-fetch';
 import { dispatcherFor, type NetworkContext } from './network';
 
 /** How the token URL is reached: through the proxy and with the client certificate that apply to it, accepting invalid certificates when `insecure`. */
 export interface TokenNetwork {
   insecure: boolean;
   network?: NetworkContext;
+  /** Called with the token URL before anything is posted to it (the body always holds a secret); throws to stop it. */
+  beforePost?(url: string): void | Promise<void>;
 }
+
+type TokenOptions = { interactive: boolean; force?: boolean; insecure?: boolean; network?: NetworkContext; beforePost?: TokenNetwork['beforePost'] };
 
 /** Tokens per machine, under `.quiver/local`, each encrypted with the OS keychain. */
 export const OAUTH_TOKENS_DOC = 'oauth-tokens';
@@ -82,14 +87,18 @@ function check(auth: OAuth2Auth): void {
 async function postToken(auth: OAuth2Auth, grant: Record<string, string>, net: TokenNetwork): Promise<OAuthToken> {
   const { body, headers } = tokenRequest(auth, grant);
   const url = auth.tokenUrl.trim();
+  await net.beforePost?.(url);
+  await net.network?.prepare(url);
   let status: number;
   let text: string;
   try {
     // The same way out as the request itself: a token URL behind the proxy, or one asking for a client certificate, works too.
-    const res = await undiciFetch(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(30_000), dispatcher: dispatcherFor(url, net.insecure, net.network) });
+    // The body holds the client secret (or a code, or a refresh token): a redirect is followed only within the token URL's origin.
+    const res = await fetchSameOrigin(undiciFetch, url, { method: 'POST', headers, body, signal: AbortSignal.timeout(30_000), dispatcher: dispatcherFor(url, net.insecure, net.network) }, `The token URL ${url}`);
     status = res.status;
     text = await res.text();
   } catch (err) {
+    if (err instanceof QuiverError) throw err;
     const cause = (err as { cause?: Error }).cause;
     throw new QuiverError('REQUEST_FAILED', `Could not reach the token URL ${url}: ${cause?.message ?? (err as Error).message}`);
   }
@@ -165,7 +174,7 @@ async function signInForCode(host: HostApi, auth: OAuth2Auth, key: string): Prom
  * SIGN_IN_REQUIRED, to be got from the Quiver window. `insecure` and `network` say how the token
  * URL is reached (see TokenNetwork).
  */
-export async function getOAuthToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth, options: { interactive: boolean; force?: boolean; insecure?: boolean; network?: NetworkContext }): Promise<TokenResult> {
+export async function getOAuthToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth, options: TokenOptions): Promise<TokenResult> {
   check(auth);
   const key = tokenKey(auth);
   const lock = `${w.id}:${key}`;
@@ -185,8 +194,8 @@ export async function getOAuthToken(w: WorkspaceApi, host: HostApi, auth: OAuth2
   }
 }
 
-async function fetchToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth, key: string, options: { interactive: boolean; force?: boolean; insecure?: boolean; network?: NetworkContext }, signingIn: () => void): Promise<TokenResult> {
-  const net: TokenNetwork = { insecure: options.insecure ?? false, network: options.network };
+async function fetchToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth, key: string, options: TokenOptions, signingIn: () => void): Promise<TokenResult> {
+  const net: TokenNetwork = { insecure: options.insecure ?? false, network: options.network, beforePost: options.beforePost };
   const cached = options.force ? null : await readToken(w, host, key);
   if (cached && tokenIsFresh(cached, Date.now())) return { token: cached, source: 'cache' };
 
@@ -197,8 +206,9 @@ async function fetchToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth, key:
       const token = refreshed.refreshToken ? refreshed : { ...refreshed, refreshToken: cached.refreshToken };
       await writeToken(w, host, key, token);
       return { token, source: 'refresh' };
-    } catch {
-      // A refused refresh falls through to a new token.
+    } catch (err) {
+      // A refused refresh falls through to a new token; a refresh the caller stopped stops it all.
+      if (err instanceof QuiverError && err.code === 'MUTATION_BLOCKED') throw err;
     }
   }
 
@@ -218,6 +228,16 @@ async function fetchToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth, key:
   }
   await writeToken(w, host, key, token);
   return { token, source: 'new' };
+}
+
+/**
+ * The cached token of this auth while it is fresh, else null: no refresh and no new token, so nothing is sent to
+ * the token URL (an export, which copies a request, must never post the client secret anywhere).
+ */
+export async function cachedOAuthToken(w: WorkspaceApi, host: HostApi, auth: OAuth2Auth): Promise<OAuthToken | null> {
+  if (!auth.tokenUrl.trim() || !auth.clientId.trim()) return null;
+  const token = await readToken(w, host, tokenKey(auth));
+  return token && tokenIsFresh(token, Date.now()) ? token : null;
 }
 
 export interface OAuthStatus {

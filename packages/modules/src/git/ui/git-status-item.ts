@@ -1,7 +1,8 @@
 import { Component, computed, inject } from '@angular/core';
 import type { GitAccountInfo, GitStatus } from '@quiver/core';
 import { AppState, Icon, invokeResource } from '@quiver/ui';
-import { ArrowDown, ArrowUp, FolderGit2, GitBranch, UserRound } from 'lucide';
+import { ArrowDown, ArrowUp, FolderGit2, GitBranch, ShieldAlert, UserRound } from 'lucide';
+import { errorReason } from './git-format';
 import { injectGitChanged } from './git-events';
 
 /**
@@ -12,6 +13,11 @@ import { injectGitChanged } from './git-events';
   selector: 'q-git-status-item',
   imports: [Icon],
   template: `
+    @if (untrusted()) {
+      <button type="button" class="flex items-center gap-1 min-w-0 text-warning hover:text-fg" data-testid="git-status-untrusted" title="This repository's own git config defines commands git would run. Click to review them and trust the repository in Git." (click)="open()">
+        <svg [qIcon]="icons.ShieldAlert" class="size-3 shrink-0"></svg><span class="truncate">untrusted git config</span>
+      </button>
+    }
     @if (current(); as s) {
       <button type="button" class="flex items-center gap-1 min-w-0 hover:text-fg" data-testid="git-status-item" [attr.data-branch]="s.branch" [attr.data-worktree]="s.worktree?.linked ? s.worktree.mainPath : null" [attr.data-ahead]="s.ahead" [attr.data-behind]="s.behind" [title]="title()" (click)="open()">
         @if (s.worktree?.linked) {
@@ -39,11 +45,13 @@ import { injectGitChanged } from './git-events';
 })
 export class GitStatusItem {
   private readonly app = inject(AppState);
-  protected readonly icons = { ArrowDown, ArrowUp, FolderGit2, GitBranch, UserRound };
+  protected readonly icons = { ArrowDown, ArrowUp, FolderGit2, GitBranch, ShieldAlert, UserRound };
   // Only the branch: git leaves out the untracked files and submodules, the bulk of a status in a big repository.
   private readonly status = invokeResource<GitStatus>('git.status', () => ({ files: false }));
   /** The status of the workspace on screen; nothing while another's is the latest, or outside a repository. */
   protected readonly current = computed(() => (this.status.currentError() ? undefined : this.status.current()));
+  /** Git is not run here until the repository is trusted (the Git sidebar shows what and offers it). */
+  protected readonly untrusted = computed(() => errorReason(this.status.currentError()) === 'untrusted-git-config');
   // The chosen account only: listing gh's accounts would cost a network call per account.
   private readonly accountInfo = invokeResource<GitAccountInfo>('git.account.get', () => ({ accounts: false }), { refreshOnState: ['git.githubAccount'], enabled: () => Boolean(this.current()) });
   protected readonly account = computed(() => this.accountInfo.current()?.account ?? null);

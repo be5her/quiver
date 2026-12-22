@@ -6,6 +6,11 @@ export const SESSION_HEADER = 'mcp-session-id';
 const SESSION_PREFIX = 'quiver';
 const MAX_NAME = 100;
 
+/** A client's say about who it is, cut to a length that fits a log line and a session id. */
+function bounded(value: string): string {
+  return value.slice(0, MAX_NAME);
+}
+
 /** A JSON-RPC message, as far as the HTTP layer looks into it. */
 export interface RpcMessage {
   id?: string | number | null;
@@ -29,12 +34,15 @@ export function encodeAgentSession(agent: Pick<McpAgent, 'name' | 'version'>): s
 }
 
 export function decodeAgentSession(sessionId: string): Pick<McpAgent, 'name' | 'version'> | null {
-  const [prefix, who] = sessionId.split('.');
-  if (prefix !== SESSION_PREFIX || !who) return null;
+  const parts = sessionId.split('.');
+  const [prefix, who, random] = parts;
+  if (parts.length !== 3 || prefix !== SESSION_PREFIX || !who || !random || !/^[A-Za-z0-9_-]+$/.test(who)) return null;
   try {
-    const [name, version] = JSON.parse(Buffer.from(who, 'base64url').toString('utf8')) as unknown[];
-    if (typeof name !== 'string' || !name) return null;
-    return { name, version: typeof version === 'string' ? version : null };
+    const decoded: unknown = JSON.parse(Buffer.from(who, 'base64url').toString('utf8'));
+    if (!Array.isArray(decoded) || decoded.length !== 2) return null;
+    const [name, version] = decoded as unknown[];
+    if (typeof name !== 'string' || !name || (version !== null && typeof version !== 'string')) return null;
+    return { name: bounded(name), version: version === null ? null : bounded(version) };
   } catch {
     return null;
   }
@@ -43,7 +51,8 @@ export function decodeAgentSession(sessionId: string): Pick<McpAgent, 'name' | '
 /** The first product of a User-Agent, e.g. `claude-code/2.1.0 (cli)` gives claude-code 2.1.0. */
 export function agentFromUserAgent(userAgent: string | undefined): McpAgent {
   const [, name, version] = /^\s*([^\s/()]+)(?:\/(\S+))?/.exec(userAgent ?? '') ?? [];
-  return { name: name ?? 'unknown', version: version ?? null, userAgent: userAgent?.trim() || null };
+  const full = userAgent?.trim();
+  return { name: name ? bounded(name) : 'unknown', version: version ? bounded(version) : null, userAgent: full ? bounded(full) : null };
 }
 
 /**
@@ -54,7 +63,7 @@ export function identifyAgent(headers: IncomingHttpHeaders, messages: RpcMessage
   const fallback = agentFromUserAgent(headers['user-agent']);
   const info = messages.find((m) => m.method === 'initialize')?.params?.clientInfo;
   if (info && typeof info.name === 'string' && info.name) {
-    const agent: McpAgent = { name: info.name, version: typeof info.version === 'string' ? info.version : null, userAgent: fallback.userAgent };
+    const agent: McpAgent = { name: bounded(info.name), version: typeof info.version === 'string' ? bounded(info.version) : null, userAgent: fallback.userAgent };
     return { agent, sessionId: encodeAgentSession(agent) };
   }
   const header = headers[SESSION_HEADER];

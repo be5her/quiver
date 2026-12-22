@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isSafeExternalUrl, safeExternalUrl, urlScheme } from './external-url';
+import { isSafeExternalUrl, isSignInUrl, safeExternalUrl, urlScheme } from './external-url';
 
 describe('isSafeExternalUrl', () => {
   it('allows web pages and mail', () => {
@@ -41,5 +41,31 @@ describe('isSafeExternalUrl', () => {
     expect(urlScheme('VSCODE://file/x?token=secret')).toBe('vscode:');
     expect(urlScheme('  ms-settings:privacy')).toBe('ms-settings:');
     expect(urlScheme('/relative/path')).toBeNull();
+  });
+});
+
+describe('isSignInUrl', () => {
+  it('allows https anywhere and http only on this machine', () => {
+    for (const url of ['https://accounts.google.com/o/oauth2', 'https://10.0.0.5:8443/login', 'http://127.0.0.1:3000/cb', 'http://localhost/', 'http://LOCALHOST:8080/', 'http://[::1]:9000/x']) {
+      expect(isSignInUrl(url)).toBe(true);
+    }
+  });
+
+  it('refuses http on the network, look-alike hosts and every other scheme', () => {
+    for (const url of [
+      'http://grafana.example.com/login',
+      'http://10.0.0.5/',
+      'http://127.0.0.1.evil.example/',
+      'http://localhost.evil.example/',
+      'http://127.0.0.2/',
+      'about:blank',
+      'file:///C:/Windows/win.ini',
+      'data:text/html,<p>x',
+      'javascript:alert(1)',
+      'quiver://x',
+      'not a url',
+    ]) {
+      expect(isSignInUrl(url)).toBe(false);
+    }
   });
 });

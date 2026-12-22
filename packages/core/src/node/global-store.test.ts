@@ -84,6 +84,77 @@ describe('GlobalStore agent permissions', () => {
   });
 });
 
+describe('GlobalStore shared by two processes', () => {
+  it('keeps both changes when two stores on one file interleave updates', async () => {
+    const file = await tempFile();
+    const app = new GlobalStore(file);
+    const cli = new GlobalStore(file);
+    await app.load();
+    await cli.load();
+    await app.update({ theme: 'dark' });
+    await cli.update({ updates: { channel: 'beta' } });
+    // A section built from a stale read, passed as an updater, merges onto the other store's change.
+    await app.update((current) => ({ mcp: { ...current.mcp, permissions: { ...current.mcp.permissions, rules: [{ match: 'git.*', action: 'deny' }] } } }));
+    await cli.update((current) => ({ mcp: { ...current.mcp, paused: true } }));
+    // Within one store, concurrent updaters each see the other's change.
+    await Promise.all([
+      app.update((current) => ({ mock: { ports: [...current.mock.ports, { port: 4001, workspace: 'a', serverId: 'x', name: 'x' }] } })),
+      app.update((current) => ({ mock: { ports: [...current.mock.ports, { port: 4002, workspace: 'b', serverId: 'y', name: 'y' }] } })),
+    ]);
+    const reloaded = await new GlobalStore(file).load();
+    expect(reloaded.theme).toBe('dark');
+    expect(reloaded.updates.channel).toBe('beta');
+    expect(reloaded.mcp.paused).toBe(true);
+    expect(reloaded.mcp.permissions.rules).toEqual([{ match: 'git.*', action: 'deny' }]);
+    expect(reloaded.mock.ports.map((p) => p.port).sort()).toEqual([4001, 4002]);
+    expect((await fs.readdir(path.dirname(file))).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('merges a partial teleport patch field by field, and an updater that changes nothing writes nothing', async () => {
+    const file = await tempFile();
+    const app = new GlobalStore(file);
+    const cli = new GlobalStore(file);
+    await app.load();
+    await cli.load();
+    await cli.update({ teleport: { loginOnLaunch: true } as never });
+    // What the settings page sends: only the field it changed, onto the section the other process just wrote.
+    await app.update({ teleport: { tshPath: 'C:/tools/tsh.exe' } as never });
+    const reloaded = await new GlobalStore(file).load();
+    expect(reloaded.teleport.tshPath).toBe('C:/tools/tsh.exe');
+    expect(reloaded.teleport.loginOnLaunch).toBe(true);
+    const changes: unknown[] = [];
+    const quiet = new GlobalStore(file, (c) => changes.push(c));
+    await quiet.load();
+    const before = await fs.stat(file);
+    const same = await quiet.update(() => ({}));
+    expect(same.teleport.tshPath).toBe('C:/tools/tsh.exe');
+    expect((await fs.stat(file)).mtimeMs).toBe(before.mtimeMs);
+    expect(changes).toEqual([]);
+  });
+
+  it('rejects an update it cannot read the file for, leaves the file as it was, and keeps taking updates after', async () => {
+    const file = await tempFile({ mcp: { enabled: true, port: 7411, allowMutating: false, permissions: { mode: 'ask', rules: [{ match: 'git.*', action: 'deny' }] } } });
+    const store = new GlobalStore(file);
+    await store.load();
+    const before = await fs.readFile(file, 'utf8');
+    const readFile = fs.readFile;
+    let failures = 1;
+    (fs as { readFile: unknown }).readFile = async (...args: Parameters<typeof fs.readFile>) => {
+      if (failures-- > 0) throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+      return readFile(...args);
+    };
+    try {
+      await expect(store.update({ theme: 'dark' })).rejects.toThrow(/EIO/);
+      expect(await readFile(file, 'utf8')).toBe(before);
+      const next = await store.update({ theme: 'light' });
+      expect(next.theme).toBe('light');
+      expect(next.mcp.permissions).toEqual({ mode: 'ask', rules: [{ match: 'git.*', action: 'deny' }] });
+    } finally {
+      (fs as { readFile: unknown }).readFile = readFile;
+    }
+  });
+});
+
 describe('GlobalStore background', () => {
   it('reads an older config with the background settings off, and keeps one setting when the other changes', async () => {
     const file = await tempFile({ theme: 'dark' });

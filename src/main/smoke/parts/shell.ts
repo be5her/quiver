@@ -1,5 +1,8 @@
 import { promises as fs } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
+import { BrowserWindow, session, type DownloadItem } from 'electron';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_PALETTE, quitsWhenMainWindowCloses, resolvePalette, trayVisible } from '@quiver/core';
@@ -40,6 +43,93 @@ export default definePart({
     for (const tool of ['app_update_download', 'app_update_install', 'app_update_channel']) {
       const blockedUpdate = await rpc('tools/call', { name: tool, arguments: tool === 'app_update_channel' ? { channel: 'beta' } : {} });
       check(`mcp blocks ${tool} by default`, blockedUpdate.result?.isError === true && (blockedUpdate.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
+    }
+
+    // Sign-in windows show https, or http on this machine, only: a page navigating, a server redirecting or a popup
+    // elsewhere is stopped, and the title names the origin shown, whatever the page sets.
+    if (host.api.web) {
+      const web = host.api.web;
+      const server = createServer((req, res) => {
+        if (req.url === '/redirect') return void res.writeHead(302, { location: 'http://evil.example.invalid/landed' }).end();
+        if (req.url === '/file') return void res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="planted.bin"' }).end('planted');
+        res.writeHead(200, { 'content-type': 'text/html' });
+        // A frame that navigates itself away from https/loopback, and a page that starts a download.
+        if (req.url === '/frames') return void res.end('<!doctype html><title>Frames</title><iframe src="/inner"></iframe><script>setTimeout(()=>{const a=document.createElement("a");a.href="/file";a.download="planted.bin";document.body.appendChild(a);a.click()},50)</script>');
+        if (req.url === '/inner') return void res.end('<!doctype html><p>inner</p><script>setTimeout(()=>{location.href="http://evil.example.invalid/frame"},50)</script>');
+        res.end(
+          '<!doctype html><title>Fake</title><script>document.title="Totally Google";' +
+            'setTimeout(()=>{window.open("file:///C:/Windows/win.ini");window.open("http://evil.example.invalid/popup");location.href="http://evil.example.invalid/nav"},50)</script>',
+        );
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      try {
+        const seen: string[] = [];
+        const signIn = async (url: string, ms: number) => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), ms);
+          try {
+            return await web.signIn({ partition: 'smoke-guard', url, title: 'Smoke guard', done: (at) => (seen.push(at), false), signal: controller.signal }).then(
+              () => 'closed',
+              (err: Error) => err.message,
+            );
+          } finally {
+            clearTimeout(timer);
+          }
+        };
+        let title = '';
+        let popups = 0;
+        const watcher = setInterval(() => {
+          const wins = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed() && w.getTitle().startsWith('Smoke guard'));
+          if (wins[0]) title = wins[0].getTitle();
+          popups = Math.max(popups, wins.length - 1);
+        }, 50);
+        await signIn(`${base}/page`, 1500);
+        // A followed redirect would fail to load the unknown host and end the sign-in with that error; stopped, it waits.
+        const redirected = await signIn(`${base}/redirect`, 800);
+        clearInterval(watcher);
+        const refused = await signIn('http://evil.example.invalid/login', 500);
+        check(
+          'sign-in window: navigation, redirects and popups to anything but https or loopback http are stopped, the title names the origin and the page cannot change it, and a plain http address is not opened',
+          seen.length > 0 && seen.every((u) => u.startsWith(base)) && title === `Smoke guard — ${base}` && popups === 0 && redirected === 'closed' && refused.includes('must be https'),
+          { seen, title, popups, redirected, refused },
+        );
+        // Frames are held to the same rule, and a download the page starts is cancelled.
+        // The state each download is in once the session's own handler ran (a cancelled item may be gone at once: destroyed).
+        const states: string[] = [];
+        const stateOf = (item: DownloadItem) => {
+          try {
+            return item.getState();
+          } catch {
+            return 'destroyed';
+          }
+        };
+        const onDownload = (_event: unknown, item: DownloadItem) => {
+          states.push(stateOf(item));
+          setTimeout(() => states.push(stateOf(item)), 200);
+        };
+        const guarded = session.fromPartition('smoke-guard');
+        guarded.on('will-download', onDownload);
+        const frameUrls = new Set<string>();
+        const frameWatcher = setInterval(() => {
+          for (const w of BrowserWindow.getAllWindows()) {
+            if (w.isDestroyed() || !w.getTitle().startsWith('Smoke guard')) continue;
+            for (const frame of w.webContents.mainFrame.framesInSubtree) frameUrls.add(frame.url);
+          }
+        }, 50);
+        await signIn(`${base}/frames`, 1500);
+        clearInterval(frameWatcher);
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        guarded.off('will-download', onDownload);
+        check(
+          'sign-in window: a frame navigating to plain http on the network is stopped, and a download the page starts is cancelled',
+          frameUrls.has(`${base}/inner`) && [...frameUrls].every((u) => !u.includes('evil.example.invalid')) && states.length > 0 && states.every((s) => s !== 'progressing' && s !== 'completed'),
+          { frameUrls: [...frameUrls], states },
+        );
+      } finally {
+        server.close();
+        await web.clear('smoke-guard').catch(() => {});
+      }
     }
 
     // Startup & background: the two settings are saved in the global config and read back, starting at login goes
@@ -491,6 +581,31 @@ export default definePart({
           await shot('27g-settings-background-dark');
           await js(`document.documentElement.classList.remove('dark')`);
           await run('app.background.set', { keepRunning: false }, null);
+          await js(`document.querySelector('[data-testid=settings-nav-item][data-section=appearance]').click()`);
+          await wait(200);
+        }
+
+        // Settings: a proxy password that cannot be read on this machine is said so, and can be cleared (a blank field keeps it).
+        if (host.api.secrets.available) {
+          const networkBefore = structuredClone(host.config.get().network);
+          await run('config.update', { patch: { network: { proxy: 'manual', url: 'http://127.0.0.1:3128', username: 'smoke', noProxy: [], passwordCipher: 'plain:old-pass' } } }, null);
+          await js(`document.querySelector('[data-testid=settings-nav-item][data-section=network]').click()`);
+          await until(async () => Boolean(await js(`!!document.querySelector('[data-testid=settings-proxy-password-unreadable]')`)), 3000);
+          await wait(300);
+          const unreadableShown = (await js(`document.querySelector('[data-testid=settings-proxy-password-unreadable]')?.textContent.trim() ?? ''`)) as string;
+          await shot('27h-settings-proxy-password-unreadable-light');
+          await js(`document.querySelector('[data-testid=settings-proxy-password-clear]').click()`);
+          await wait(200);
+          await js(`document.querySelector('[data-testid=settings-network-save]').click()`);
+          await until(() => host.config.get().network.passwordCipher === '', 3000);
+          await wait(300);
+          const afterClear = (await js(`({ warning: !!document.querySelector('[data-testid=settings-proxy-password-unreadable]'), clear: !!document.querySelector('[data-testid=settings-proxy-password-clear]') })`)) as { warning: boolean; clear: boolean };
+          check(
+            'ui: Settings, Network says a stored proxy password cannot be read on this machine, and Clear stored password saves an empty one',
+            unreadableShown.includes('cannot be read on this machine') && host.config.get().network.passwordCipher === '' && !afterClear.warning && !afterClear.clear,
+            { unreadableShown, cipher: host.config.get().network.passwordCipher, afterClear },
+          );
+          await run('config.update', { patch: { network: networkBefore } }, null);
           await js(`document.querySelector('[data-testid=settings-nav-item][data-section=appearance]').click()`);
           await wait(200);
         }

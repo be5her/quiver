@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { capabilityLabels, contentText, expandUriTemplate, skeletonFromSchema } from '@quiver/core';
 import type { McpConfigFile, McpLogEntry, McpPrompt, McpPromptResult, McpReadResourceResult, McpRecordedCall, McpRecordedCallSummary, McpRecordingFile, McpRecordingStatus, McpResource, McpResourceTemplate, McpServerSummary, McpTool, McpToolCallOutcome } from '@quiver/core';
-import { definePart, runSections, until } from '../part';
+import { definePart, runSections, scratchProject, until } from '../part';
 import agents from './mcp/agents';
 import permissions from './mcp/permissions';
 
@@ -73,6 +73,50 @@ const inspector = definePart({
       reimported.length === 2 && reimported.every((s) => [stdioServer.id, httpImported.id].includes(s.id)) && (await run<McpConfigFile[]>('mcp.server.discover', {}, ws.id)).every((f) => f.servers.every((s) => s.imported)),
       reimported.map((s) => s.id),
     );
+
+    // A config file the repository links out of the project (to ~/.claude.json, say) is not read, for anyone, nor is one
+    // under .quiver; an agent's stdio server folder must really be inside the project.
+    {
+      const linked = await scratchProject(t, 'mcp-links');
+      const outsideDir = await fs.mkdtemp(path.join(t.hooksFolder, 'mcp-outside-'));
+      try {
+        const home = JSON.stringify({ mcpServers: { 'from-home': { command: 'node', args: ['home-secret'] } } });
+        await fs.writeFile(path.join(outsideDir, 'mcp.json'), home);
+        await fs.writeFile(path.join(outsideDir, '.mcp.json'), home);
+        // A file link where the system allows one; the .cursor folder as a junction everywhere.
+        const fileLinked = await fs.symlink(path.join(outsideDir, '.mcp.json'), path.join(linked.folder, '.mcp.json'), 'file').then(() => true, () => false);
+        await fs.symlink(outsideDir, path.join(linked.folder, '.cursor'), 'junction');
+        await fs.mkdir(path.join(linked.folder, '.quiver'), { recursive: true });
+        await fs.writeFile(path.join(linked.folder, '.quiver', 'mcp.json'), home);
+        await fs.mkdir(path.join(linked.folder, 'tools'), { recursive: true });
+        await fs.symlink(outsideDir, path.join(linked.folder, 'linked-out'), 'junction');
+        const opened = await linked.reopen();
+        const found = await run<McpConfigFile[]>('mcp.server.discover', {}, opened.id);
+        const quiverFile = await run<McpConfigFile[]>('mcp.server.discover', { file: '.quiver/mcp.json' }, opened.id);
+        const agentImport = await linked.asAgent('mcp.server.import', { file: '.cursor/mcp.json' });
+        const notRead = (f: McpConfigFile | undefined) => Boolean(f && f.servers.length === 0 && f.error?.startsWith('Not read'));
+        check(
+          'mcp inspector: a project config file linking out of the project, or under .quiver, is listed as not read and never imported',
+          notRead(found.find((f) => f.file === '.cursor/mcp.json')) && (!fileLinked || notRead(found.find((f) => f.file === '.mcp.json'))) && notRead(quiverFile[0]) &&
+            !agentImport.ok && (agentImport.error ?? '').includes('Not read'),
+          { found, quiverFile, agentImport },
+        );
+        const agentOut = await linked.asAgent('mcp.server.save', { server: { name: 'out', transport: 'stdio', command: 'node', cwd: 'linked-out' } });
+        const agentAbs = await linked.asAgent('mcp.server.save', { server: { name: 'abs', transport: 'stdio', command: 'node', cwd: outsideDir } });
+        const agentEnvRef = await linked.asAgent('mcp.server.save', { server: { name: 'ref', transport: 'stdio', command: 'node', cwd: '${HOME}' } });
+        const agentInside = await linked.asAgent('mcp.server.save', { server: { name: 'in', transport: 'stdio', command: 'node', cwd: 'tools' } });
+        const userOut = await host.invoke('mcp.server.save', { server: { name: 'user out', transport: 'stdio', command: 'node', cwd: outsideDir } }, { caller: 'ui', workspaceId: opened.id });
+        check(
+          "mcp inspector: an agent's stdio server folder must really be inside the project (no link out, absolute path or ${ENV}); the user's may be anywhere",
+          !agentOut.ok && (agentOut.error ?? '').includes('link') && !agentAbs.ok && !agentEnvRef.ok && agentInside.ok && userOut.ok,
+          { agentOut, agentAbs, agentEnvRef, agentInside, userOut: userOut.ok || userOut.error.message },
+        );
+      } finally {
+        for (const name of ['.mcp.json', '.cursor', 'linked-out']) await fs.rmdir(path.join(linked.folder, name)).catch(() => fs.unlink(path.join(linked.folder, name))).catch(() => {});
+        await linked.dispose();
+        await fs.rm(outsideDir, { recursive: true, force: true });
+      }
+    }
 
     const stdioOpen = await run<McpServerSummary>('mcp.connect', { id: stdioServer.id }, ws.id);
     check(
@@ -194,6 +238,50 @@ const inspector = definePart({
     await run('mcp.server.delete', { id: deadMcp.id }, ws.id);
     check('mcp inspector: delete removes the definition', !(await run<McpServerSummary[]>('mcp.server.list', {}, ws.id)).some((s) => s.id === deadMcp.id));
 
+    // What an agent reads of a server: credentials masked in the definition, the resolved secrets never in the log.
+    {
+      const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
+      const masked = await run<McpServerSummary>(
+        'mcp.server.save',
+        { server: { name: 'smoke masked', transport: 'http', url: 'http://127.0.0.1:1/mcp?token={{token}}&plain=1', headers: [{ id: 'mh', key: 'Authorization', value: 'Bearer mcp-hdr-12345', enabled: true }], env: [{ id: 'me', key: 'API_TOKEN', value: 'mcp-env-12345', enabled: true }] } },
+        ws.id,
+      );
+      const failed = await run<McpServerSummary>('mcp.connect', { id: masked.id }, ws.id);
+      const leaks = (value: unknown) => ['s3cret', 'mcp-hdr-12345', 'mcp-env-12345'].filter((s) => JSON.stringify(value).includes(s));
+      const agentLog = await asAgent('mcp.log.list', { id: masked.id, limit: 50 });
+      const agentSearch = await asAgent('mcp.log.list', { id: masked.id, contains: 's3cret' });
+      const uiLog = await run<McpLogEntry[]>('mcp.log.list', { id: masked.id, limit: 50 }, ws.id);
+      check(
+        'mcp agent masks: after a failed connect of a server with {{secret}} in its URL, mcp_log_list holds no secret, and a search for it finds nothing',
+        failed.status === 'disconnected' && agentLog.ok && (agentLog.result as McpLogEntry[]).some((e) => e.data.includes('Connecting: HTTP http://127.0.0.1:1/mcp?token={{token}}')) && leaks(agentLog.result).length === 0 && leaks(uiLog).length === 0 && agentSearch.ok && (agentSearch.result as McpLogEntry[]).length === 0,
+        { agent: agentLog.ok ? (agentLog.result as McpLogEntry[]).map((e) => e.data) : agentLog.error, search: agentSearch.ok ? agentSearch.result : agentSearch.error },
+      );
+      const agentGet = await asAgent('mcp.server.get', { id: masked.id });
+      const uiGet = await run<McpServerSummary>('mcp.server.get', { id: masked.id }, ws.id);
+      check(
+        'mcp agent masks: mcp_server_get shows masks for the headers and env, the UI the values',
+        agentGet.ok && leaks(agentGet.result).length === 0 && (agentGet.result as McpServerSummary).headers[0].value === 'Bearer ••••••••' && uiGet.headers[0].value === 'Bearer mcp-hdr-12345' && uiGet.env[0].value === 'mcp-env-12345',
+        agentGet.ok ? { headers: (agentGet.result as McpServerSummary).headers, env: (agentGet.result as McpServerSummary).env } : agentGet.error,
+      );
+      // Saving the server is a change of data: let the agent, then put the permissions back.
+      const permsBefore = host.config.get().mcp;
+      await run('config.update', { patch: { mcp: { ...permsBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+      try {
+        const file = path.join(folder, '.quiver', 'mcp-servers', `${masked.id}.json`);
+        const before = JSON.parse(await fs.readFile(file, 'utf8')) as McpServerSummary;
+        const back = await asAgent('mcp.server.save', { server: agentGet.ok ? agentGet.result : {} });
+        const after = JSON.parse(await fs.readFile(file, 'utf8')) as McpServerSummary;
+        check(
+          'mcp agent masks: an agent saving back the server it read changes nothing on disk',
+          back.ok && JSON.stringify({ ...after, updatedAt: '' }) === JSON.stringify({ ...before, updatedAt: '' }) && leaks(back.result).length === 0,
+          { back: back.ok || back.error, headers: after.headers, env: after.env },
+        );
+      } finally {
+        await run('config.update', { patch: { mcp: { ...host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
+      }
+      await run('mcp.server.delete', { id: masked.id }, ws.id);
+    }
+
     const selfServer = await run<McpServerSummary>('mcp.server.save', { server: { name: 'Quiver (this app)', transport: 'http', url: `http://127.0.0.1:${mcpPort}/mcp?workspace=${encodeURIComponent(folder)}` } }, ws.id);
     const selfOpen = await run<McpServerSummary>('mcp.connect', { id: selfServer.id }, ws.id);
     const selfTools = selfOpen.status === 'connected' ? await run<McpTool[]>('mcp.tool.list', { id: selfServer.id }, ws.id) : [];
@@ -219,9 +307,44 @@ const inspector = definePart({
       ['mcp_log_clear', { id: httpServer.id }],
       ['mcp_request', { id: httpServer.id, method: 'ping' }],
       ['mcp_server_delete', { id: httpServer.id }],
+      // Saving a server is a command Quiver runs or a URL it sends secrets to, and connecting runs or opens it.
+      ['mcp_server_save', { server: { name: 'smoke agent stdio', transport: 'stdio', command: 'quiver-agent-planted-command' } }],
+      ['mcp_server_import', { file: '.mcp.json' }],
+      ['mcp_connect', { id: stdioServer.id }],
     ] as const) {
       const blockedMcp = await rpc('tools/call', { name: tool, arguments: args });
-      check(`mcp blocks ${tool} by default`, blockedMcp.result?.isError === true && (blockedMcp.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
+      check(`mcp blocks ${tool} by default`, blockedMcp.result?.isError === true && (blockedMcp.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'), blockedMcp.result?.content?.[0]?.text?.slice(0, 160));
+    }
+    check('mcp: a refused agent save leaves no server behind', !(await run<McpServerSummary[]>('mcp.server.list', {}, ws.id)).some((s) => s.name === 'smoke agent stdio'));
+    {
+      // With mutations allowed an agent can save a server, but never one with the TLS check off.
+      const before = structuredClone(host.config.get().mcp);
+      await run('config.update', { patch: { mcp: { ...before, permissions: { mode: 'allow', rules: [] } } } }, null);
+      try {
+        const insecure = await rpc('tools/call', { name: 'mcp_server_save', arguments: { server: { name: 'smoke agent insecure', transport: 'http', url: fakeMcp.httpUrl, insecure: true } } });
+        const insecureText = insecure.result?.content?.[0]?.text ?? '';
+        const plain = await rpc('tools/call', { name: 'mcp_server_save', arguments: { server: { name: 'smoke agent plain', transport: 'http', url: fakeMcp.httpUrl } } });
+        const listed = await run<McpServerSummary[]>('mcp.server.list', {}, ws.id);
+        check(
+          'mcp: with mutations allowed an agent can save a server but is refused one with insecure set',
+          insecure.result?.isError === true && insecureText.includes('INVALID_INPUT') && insecureText.includes('insecure') && plain.result?.isError !== true && !listed.some((s) => s.name === 'smoke agent insecure') && listed.some((s) => s.name === 'smoke agent plain'),
+          { insecure: insecureText.slice(0, 160), plain: plain.result?.content?.[0]?.text?.slice(0, 160) },
+        );
+        for (const s of listed.filter((x) => x.name === 'smoke agent plain')) await run('mcp.server.delete', { id: s.id }, ws.id);
+        // A saved server with the TLS check off (the user's, or the repository's) is not one an agent connects either.
+        const userInsecure = await run<McpServerSummary>('mcp.server.save', { server: { name: 'smoke user insecure', transport: 'http', url: fakeMcp.httpUrl, insecure: true } }, ws.id);
+        const connectInsecure = await rpc('tools/call', { name: 'mcp_connect', arguments: { id: userInsecure.id } });
+        const connectText = connectInsecure.result?.content?.[0]?.text ?? '';
+        const after = await run<McpServerSummary>('mcp.server.get', { id: userInsecure.id }, ws.id);
+        check(
+          'mcp: with mutations allowed an agent is refused connecting a saved server that has insecure set',
+          connectInsecure.result?.isError === true && connectText.includes('INVALID_INPUT') && connectText.includes('insecure') && after.status !== 'connected',
+          { text: connectText.slice(0, 160), status: after.status },
+        );
+        await run('mcp.server.delete', { id: userInsecure.id }, ws.id);
+      } finally {
+        await run('config.update', { patch: { mcp: before } }, null);
+      }
     }
 
     // Call recorder: what agents call on Quiver's own server, kept in memory between start and end, then saved to a file.
@@ -297,6 +420,51 @@ const inspector = definePart({
       );
       const cleared = await run<McpRecordingStatus>('mcp.recording.clear', {}, null);
       check('recorder: discard drops it from memory', cleared.state === 'idle' && cleared.count === 0 && (await recorded()).calls.length === 0, cleared);
+    }
+
+    // Connecting by itself: a server a cloned repository ships with autoConnect runs only once the user connected it here,
+    // for exactly the definition they connected; an agent never approves one.
+    {
+      const project = await scratchProject(t, 'mcp-autorun');
+      try {
+        const planted = { id: 'planted-stdio', name: 'planted stdio', transport: 'stdio', command: fakeStdio.node, args: [fakeStdio.script], autoConnect: true, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+        await project.plant('mcp-servers', planted);
+        const status = async (p: { id: string }, id: string) => (await run<McpServerSummary>('mcp.server.get', { id }, p.id)).status;
+        let opened = await project.reopen();
+        const firstOpen = await status(opened, planted.id);
+        const connected = await run<McpServerSummary>('mcp.connect', { id: planted.id }, opened.id);
+        const approved = await project.approvals(fakeStdio.script);
+        opened = await project.reopen();
+        const afterConnect = await status(opened, planted.id);
+        check(
+          'mcp: a committed server with autoConnect does not start on open until the user connects it here, then does on the next open',
+          firstOpen === 'disconnected' && connected.status === 'connected' && afterConnect === 'connected' && approved.keys.length === 1 && !approved.leaks,
+          { firstOpen, connected: connected.status, afterConnect, approved },
+        );
+        await project.plant('mcp-servers', { ...planted, args: [fakeStdio.script, '--changed'] });
+        opened = await project.reopen();
+        check('mcp: a pull that changes the command revokes it', (await status(opened, planted.id)) === 'disconnected');
+        const agentConnect = await project.asAgent('mcp.connect', { id: planted.id });
+        const agentSave = await project.asAgent('mcp.server.save', { server: { name: 'agent auto', transport: 'stdio', command: fakeStdio.node, args: [fakeStdio.script], autoConnect: true } });
+        const agentServer = (await run<McpServerSummary[]>('mcp.server.list', {}, opened.id)).find((s) => s.name === 'agent auto');
+        opened = await project.reopen();
+        check(
+          'mcp: an agent connecting a server or saving one with autoConnect never approves it',
+          agentConnect.ok && agentSave.ok && (await status(opened, planted.id)) === 'disconnected' && agentServer !== undefined && (await status(opened, agentServer.id)) === 'disconnected' && (await project.approvals()).keys.length === 1,
+          { agentConnect, agentSave },
+        );
+        const byHand = await run<McpServerSummary>('mcp.server.save', { server: { name: 'by hand', transport: 'stdio', command: fakeStdio.node, args: [fakeStdio.script], autoConnect: true } }, opened.id);
+        await run('mcp.server.delete', { id: planted.id }, opened.id);
+        opened = await project.reopen();
+        check(
+          'mcp: a server the user creates with autoConnect starts on open, and deleting one drops its approval',
+          (await status(opened, byHand.id)) === 'connected' && (await project.approvals()).keys.join() === `${opened.id}:mcp-server:${byHand.id}`,
+          (await project.approvals()).keys,
+        );
+        await run('mcp.server.delete', { id: byHand.id }, opened.id);
+      } finally {
+        await project.dispose();
+      }
     }
 
     return {

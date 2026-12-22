@@ -7,8 +7,21 @@ import {
   McpServerSchema,
   QuiverError,
   applyAuth,
+  basicAuthForms,
   compact,
   defineCommand,
+  isSecretName,
+  redactMcpServer,
+  restoreMaskedMcpServer,
+  scrubAgentError,
+  scrubDeep,
+  scrubText,
+  secretMatcher,
+  textUrlScrubValues,
+  urlScrubValues,
+  withSecretsDropped,
+  type McpLogEntry,
+  type SecretValues,
   defineModule,
   expandEnvRefs,
   findUnresolved,
@@ -16,8 +29,10 @@ import {
   newMcpServer,
   nowIso,
   parseMcpConfig,
+  refuseInsecureForAgent,
   resolveDeep,
   transportLabel,
+  withStableDynamics,
   type CommandContext,
   type HostApi,
   type McpConfigEntry,
@@ -27,8 +42,10 @@ import {
   type McpServerSummary,
   type WorkspaceApi,
 } from '@quiver/core';
+import { resolveProjectPath } from '@quiver/core/node';
 import { z } from 'zod';
-import { resolveVariableMap } from '../api/env';
+import { agentSecretValues, resolveVariableMap, secretVariableValues } from '../api/env';
+import { approveAutoRun, autoRunEnabled, forgetAutoRun, mayAutoRun } from '../auto-run';
 import { McpRuntime, type ResolvedMcpTarget } from './runtime';
 
 export const MCP_COLLECTION = 'mcp-servers';
@@ -54,7 +71,23 @@ async function getServer(w: WorkspaceApi, id: string): Promise<McpServer> {
   return McpServerSchema.parse(item);
 }
 
-async function saveServer(ctx: CommandContext, draft: McpServerDraft): Promise<McpServerSummary> {
+/** `byHand` is a save of the server's own form; an import never approves the server to connect by itself. */
+/**
+ * A stdio server's folder an agent sets (one the definition did not have already) must really be inside the project
+ * folder, links followed, and not under .git or .quiver. A `{{variable}}` or `${ENV}` in it is refused: what it
+ * expands to is only known when the server starts.
+ */
+async function refuseAgentCwd(ctx: CommandContext, cwd: string, before: string | undefined): Promise<void> {
+  const given = cwd.trim();
+  if (ctx.caller !== 'mcp' || !given || given === '.' || cwd === before) return;
+  if (/\{\{|\$\{/.test(given)) throw new QuiverError('INVALID_INPUT', `Agents may not give a server folder with variables or environment references (${given}); give a folder inside the project`);
+  // The project folder itself, however it is written (`./`, `sub/..`, its own path), is the default.
+  if (path.resolve(ws(ctx).path, given) === path.resolve(ws(ctx).path)) return;
+  const placed = await resolveProjectPath(ws(ctx).path, given);
+  if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only run servers inside the project folder: ${placed.refused}`);
+}
+
+async function saveServer(ctx: CommandContext, draft: McpServerDraft, byHand = false): Promise<McpServerSummary> {
   const w = ws(ctx);
   const existing = draft.id ? await w.store.get<McpServer>(MCP_COLLECTION, draft.id) : undefined;
   const merged: McpServer = McpServerSchema.parse({
@@ -65,14 +98,23 @@ async function saveServer(ctx: CommandContext, draft: McpServerDraft): Promise<M
     updatedAt: nowIso(),
   });
   if (!merged.name.trim()) merged.name = 'Server';
+  // An agent must never turn the TLS check off, even with mutations allowed: that is the user's call, made in Quiver.
+  refuseInsecureForAgent(ctx.caller, merged.insecure);
+  await refuseAgentCwd(ctx, merged.cwd, existing?.cwd);
   await w.store.put(MCP_COLLECTION, merged);
+  // Turning on "connect when the workspace opens" (or creating a server with it) by hand approves it as it is now.
+  if (byHand && merged.autoConnect && !existing?.autoConnect) await approveAutoRun(ctx, 'mcp-server', merged.id, () => autoRunSpec(w, ctx.host, merged));
   await runtime.apply(w, ctx.host, merged);
   return runtime.summary(w, merged);
 }
 
-/** Resolve `{{variables}}` then `${ENV}` references, fold the auth in, and check nothing is left unresolved. */
-async function resolveTarget(w: WorkspaceApi, host: HostApi, server: McpServer, environmentId?: string | null): Promise<ResolvedMcpTarget> {
-  const vars = await resolveVariableMap(w, host, environmentId);
+/**
+ * Resolve `{{variables}}` then `${ENV}` references, fold the auth in, and check nothing is left unresolved. `stable`
+ * keeps dynamic variables (`{{$uuid}}`) as they are, for the spec an auto-run approval is taken over.
+ */
+async function resolveTarget(w: WorkspaceApi, host: HostApi, server: McpServer, environmentId?: string | null, stable = false): Promise<ResolvedMcpTarget> {
+  const found = await resolveVariableMap(w, host, environmentId);
+  const vars = stable ? withStableDynamics(found) : found;
   const resolved = resolveDeep(server, vars);
   const env = process.env;
   const expand = (text: string) => expandEnvRefs(text, env);
@@ -99,15 +141,86 @@ async function resolveTarget(w: WorkspaceApi, host: HostApi, server: McpServer, 
   return { transport: server.transport, url: withAuth.url, headers: withAuth.headers };
 }
 
+/** What connecting runs: the resolved command line, environment and folder, or the resolved address, headers and TLS check. */
+async function autoRunSpec(w: WorkspaceApi, host: HostApi, server: McpServer, environmentId?: string | null): Promise<unknown> {
+  const target = await resolveTarget(w, host, server, environmentId, true);
+  return target.transport === 'stdio' ? target : { ...target, insecure: server.insecure };
+}
+
+/**
+ * The secret values a server definition resolves to, `{{variables}}` then `${ENV}` references expanded as
+ * `resolveTarget` does: its credential env entries and headers (without a scheme), its auth's token, password or key,
+ * the credentials in its URL and in its command line, and every secret variable of the environment.
+ */
+async function resolvedSecretValues(w: WorkspaceApi, host: HostApi, server: McpServer, environmentId?: string | null): Promise<string[]> {
+  const resolved = resolveDeep(server, await resolveVariableMap(w, host, environmentId));
+  const expand = (text: string) => expandEnvRefs(text ?? '', process.env);
+  const out = await secretVariableValues(w, host, environmentId);
+  for (const row of [...resolved.env, ...resolved.headers]) if (isSecretName(row.key)) out.push(expand(row.value).replace(/^\s*(bearer|basic|token)[ \t]+/i, ''));
+  const auth = resolved.auth;
+  if (auth.type === 'bearer') out.push(expand(auth.token));
+  if (auth.type === 'basic') out.push(expand(auth.password), ...basicAuthForms(expand(auth.username), expand(auth.password)));
+  if (auth.type === 'apikey') out.push(expand(auth.value));
+  // In any text, not only a bare URL: `--dsn=postgres://u:pw@db/app` is one argument.
+  for (const text of [resolved.url, resolved.command, ...resolved.args]) out.push(...urlScrubValues(expand(text)), ...textUrlScrubValues(expand(text)));
+  // A URL in any env entry or header (`GIT_REMOTE=https://ghp_x@github.com/...`) holds credentials the child can print.
+  for (const row of [...resolved.env, ...resolved.headers]) out.push(...textUrlScrubValues(expand(row.value)));
+  return [...new Set(out.map((v) => v.trim()).filter(Boolean))];
+}
+
+/**
+ * What an agent's reads of a server are scrubbed with: the secrets it was connected with, and the workspace's secret
+ * variables now. Those are remembered in memory only: after a restart (a log read from disk, a server not connected
+ * since) they are worked out from the stored definition instead.
+ */
+async function agentSecrets(ctx: CommandContext, serverId: string): Promise<string[]> {
+  const w = ws(ctx);
+  let remembered = runtime.secretsOf(w, serverId);
+  if (!remembered.length) {
+    const stored = await w.store.get<McpServer>(MCP_COLLECTION, serverId).catch(() => undefined);
+    const parsed = stored ? McpServerSchema.safeParse(stored) : null;
+    remembered = parsed?.success ? await resolvedSecretValues(w, ctx.host, parsed.data).catch(() => []) : [];
+  }
+  return [...remembered, ...(await agentSecretValues(w, ctx.host))];
+}
+
+/** A server summary as an agent reads it (`redactMcpServer`), its error scrubbed with the secrets it was connected with. */
+async function summaryForAgent(ctx: CommandContext, summary: McpServerSummary): Promise<McpServerSummary> {
+  return redactMcpServer(summary, await agentSecrets(ctx, summary.id));
+}
+
+/** What a server returned (a tool result, a resource, a prompt, a raw result), as an agent reads it: the server's secrets scrubbed from every string. */
+async function scrubForAgent<T>(result: T, input: { id: string }, ctx: CommandContext): Promise<T> {
+  return scrubDeep(result, await agentSecrets(ctx, input.id));
+}
+
+/** An error, as an agent gets it: the server's secrets scrubbed (the registry masks URL credentials on top). */
+async function scrubErrorForAgent(err: unknown, input: object, ctx: CommandContext): Promise<unknown> {
+  const id = (input as { id?: unknown; server?: { id?: unknown } }).id ?? (input as { server?: { id?: unknown } }).server?.id;
+  return scrubAgentError(err, typeof id === 'string' ? await agentSecrets(ctx, id) : await agentSecretValues(ws(ctx), ctx.host));
+}
+
+function scrubLogEntry(entry: McpLogEntry, values: SecretValues): McpLogEntry {
+  const data = scrubText(entry.data, values);
+  return data === entry.data ? entry : { ...entry, data };
+}
+
 // ---------- project config files ----------
 
 async function readConfigFile(w: WorkspaceApi, file: string): Promise<{ entries: McpConfigEntry[]; error: string | null } | null> {
   const full = path.resolve(w.path, file);
   const relative = path.relative(w.path, full);
   if (relative.startsWith('..') || path.isAbsolute(relative)) throw new QuiverError('INVALID_INPUT', 'The config file must be inside the project folder');
+  // The files are the repository's: a committed `.mcp.json` linking to `~/.claude.json` is not read, for anyone, and
+  // neither is a file under .git or .quiver. Read by the real path checked.
+  // Judged before the file is looked at, so the answer does not tell whether a file is there under .git, .quiver or
+  // behind a link out of the project.
+  const placed = await resolveProjectPath(w.path, relative);
+  if (placed.refused !== undefined) return { entries: [], error: `Not read: ${placed.refused}` };
+  if (!(await fs.lstat(placed.abs).catch(() => null))) return null;
   let text: string;
   try {
-    text = await fs.readFile(full, 'utf8');
+    text = await fs.readFile(placed.abs, 'utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     return { entries: [], error: (err as Error).message };
@@ -154,6 +267,8 @@ const serverList = defineCommand({
     const w = ws(ctx);
     return Promise.all((await listServers(w)).map((s) => runtime.summary(w, s)));
   },
+  redact: (summaries, _input, ctx) => Promise.all(summaries.map((s) => summaryForAgent(ctx, s))),
+  scrubError: scrubErrorForAgent,
 });
 
 const serverGet = defineCommand({
@@ -163,16 +278,32 @@ const serverGet = defineCommand({
   scope: 'workspace',
   input: ServerIdInput,
   handler: async ({ id }, ctx) => runtime.summary(ws(ctx), await getServer(ws(ctx), id)),
+  redact: (summary, _input, ctx) => summaryForAgent(ctx, summary),
+  scrubError: scrubErrorForAgent,
 });
 
 const serverSave = defineCommand({
   id: 'mcp.server.save',
   title: 'Save MCP server',
   description:
-    'Creates or updates an MCP server definition; omit id to create. `transport` is `stdio` (command, args, env, cwd), `http` (Streamable HTTP: url, headers, auth) or `sse` (legacy SSE). Strings accept {{variables}} and ${ENV} references. Only the fields given are changed; a connected server keeps running until reconnected.',
+    'Creates or updates an MCP server definition; omit id to create. `transport` is `stdio` (command, args, env, cwd), `http` (Streamable HTTP: url, headers, auth) or `sse` (legacy SSE). Strings accept {{variables}} and ${ENV} references. Only the fields given are changed; a connected server keeps running until reconnected. For agents, credentials shown masked (••••••••) keep their stored values only while `transport`, `command`, `args`, `cwd`, `url` (exactly as shown), the kind of auth and the whole `env` list (no row added, removed, reordered or changed) are unchanged; otherwise the masks are saved as written, the user has to enter those credentials again, and `secretsDropped` in the answer names the fields (`env.API_KEY`, `headers.Authorization`, `auth.token`, `url`) whose stored secret was replaced: tell the user.',
   scope: 'workspace',
+  mutating: true,
+  // Refused before the user is asked: an approval (or an Always allow) for a call that can never run would mislead.
+  beforeApproval: async ({ server }, ctx) => refuseInsecureForAgent(ctx.caller, server.insecure),
   input: z.object({ server: McpServerDraftSchema }),
-  handler: async ({ server }, ctx) => saveServer(ctx, server),
+  handler: async ({ server }, ctx) => {
+    // What an agent read had its credentials masked: saving it back keeps the stored ones.
+    const existing = ctx.caller === 'mcp' && server.id ? await ws(ctx).store.get<McpServer>(MCP_COLLECTION, server.id) : undefined;
+    const parsed = existing ? McpServerSchema.safeParse(existing) : null;
+    // Compared with what the agent was shown: the definition redacted with the same values its reads are scrubbed with.
+    const restored = parsed?.success ? restoreMaskedMcpServer(parsed.data, server, await agentSecrets(ctx, parsed.data.id)) : server;
+    const summary = await saveServer(ctx, restored, true);
+    // The stored secrets a save that restored nothing replaced with masks, named for the agent to pass on to the user.
+    return parsed?.success ? withSecretsDropped(summary, parsed.data, restored) : summary;
+  },
+  redact: (summary, _input, ctx) => summaryForAgent(ctx, summary),
+  scrubError: scrubErrorForAgent,
 });
 
 const serverDelete = defineCommand({
@@ -185,6 +316,7 @@ const serverDelete = defineCommand({
   handler: async ({ id }, ctx) => {
     const w = ws(ctx);
     await runtime.remove(w, id);
+    await forgetAutoRun(ctx, 'mcp-server', id);
     return { deleted: await w.store.remove(MCP_COLLECTION, id) };
   },
 });
@@ -196,6 +328,8 @@ const serverDiscover = defineCommand({
   scope: 'workspace',
   input: z.object({ file: z.string().optional().describe('One file, relative to the project folder; default: every known file') }),
   handler: async ({ file }, ctx) => discover(ws(ctx), file ? [file] : MCP_CONFIG_FILES),
+  // A config file's URL can carry a token in its query or a password before `@`.
+  redact: (files) => scrubDeep(files),
 });
 
 const serverImport = defineCommand({
@@ -203,6 +337,7 @@ const serverImport = defineCommand({
   title: 'Import MCP servers from project files',
   description: 'Saves the servers declared in a project config file (`.mcp.json` by default) as inspector servers. Re-importing updates the servers imported earlier from the same file. Returns the saved servers.',
   scope: 'workspace',
+  mutating: true,
   input: z.object({
     file: z.string().optional().describe('Config file relative to the project folder; default: every known file that exists'),
     names: z.array(z.string()).optional().describe('Only these server names'),
@@ -227,6 +362,8 @@ const serverImport = defineCommand({
     if (file && found === 0 && !(await readConfigFile(w, file))) throw new QuiverError('NOT_FOUND', `${file} not found in the project`);
     return out;
   },
+  redact: (summaries, _input, ctx) => Promise.all(summaries.map((s) => summaryForAgent(ctx, s))),
+  scrubError: scrubErrorForAgent,
 });
 
 // ---------- session ----------
@@ -237,13 +374,21 @@ const connect = defineCommand({
   description:
     'Starts (stdio) or opens (http, sse) an MCP server with variables resolved from the active (or given) environment, runs the initialize handshake and lists its tools, resources and prompts. Returns the server with its status; a failure is reported in `error`.',
   scope: 'workspace',
+  mutating: true,
+  // A saved server with the TLS check off comes from the repository: an agent never connects it (refused before the user is asked, and again here).
+  beforeApproval: async ({ id }, ctx) => refuseInsecureForAgent(ctx.caller, (await ws(ctx).store.get<McpServer>(MCP_COLLECTION, id))?.insecure),
   input: ServerIdInput.extend({ environmentId: z.string().nullable().optional() }),
   handler: async ({ id, environmentId }, ctx) => {
     const w = ws(ctx);
     const server = await getServer(w, id);
+    refuseInsecureForAgent(ctx.caller, server.insecure);
     const target = await resolveTarget(w, ctx.host, server, environmentId);
-    return runtime.connect(w, ctx.host, server, target);
+    // The user connecting it here approves it, as it is now, to connect by itself when the workspace opens.
+    await approveAutoRun(ctx, 'mcp-server', server.id, () => autoRunSpec(w, ctx.host, server, environmentId));
+    return runtime.connect(w, ctx.host, server, target, await resolvedSecretValues(w, ctx.host, server, environmentId));
   },
+  redact: (summary, _input, ctx) => summaryForAgent(ctx, summary),
+  scrubError: scrubErrorForAgent,
 });
 
 const disconnect = defineCommand({
@@ -259,6 +404,8 @@ const disconnect = defineCommand({
     await runtime.disconnect(w, id);
     return runtime.summary(w, server);
   },
+  redact: (summary, _input, ctx) => summaryForAgent(ctx, summary),
+  scrubError: scrubErrorForAgent,
 });
 
 const ping = defineCommand({
@@ -268,6 +415,7 @@ const ping = defineCommand({
   scope: 'workspace',
   input: ServerIdInput.extend({ timeoutMs: z.number().int().min(100).max(60_000).default(10_000) }),
   handler: async ({ id, timeoutMs }, ctx) => runtime.ping(ws(ctx), await getServer(ws(ctx), id), timeoutMs),
+  scrubError: scrubErrorForAgent,
 });
 
 // ---------- tools, resources, prompts ----------
@@ -279,6 +427,8 @@ const toolList = defineCommand({
   scope: 'workspace',
   input: ServerIdInput.extend({ refresh: z.boolean().optional() }),
   handler: async ({ id, refresh }, ctx) => runtime.tools(ws(ctx), await getServer(ws(ctx), id), refresh === true),
+  redact: scrubForAgent,
+  scrubError: scrubErrorForAgent,
 });
 
 const toolCall = defineCommand({
@@ -294,6 +444,8 @@ const toolCall = defineCommand({
     ...TimeoutInput,
   }),
   handler: async ({ id, name, arguments: args, timeoutMs }, ctx) => runtime.callTool(ws(ctx), await getServer(ws(ctx), id), name, args, timeoutMs),
+  redact: scrubForAgent,
+  scrubError: scrubErrorForAgent,
 });
 
 const resourceList = defineCommand({
@@ -303,6 +455,8 @@ const resourceList = defineCommand({
   scope: 'workspace',
   input: ServerIdInput.extend({ refresh: z.boolean().optional() }),
   handler: async ({ id, refresh }, ctx) => runtime.resources(ws(ctx), await getServer(ws(ctx), id), refresh === true),
+  redact: scrubForAgent,
+  scrubError: scrubErrorForAgent,
 });
 
 const resourceRead = defineCommand({
@@ -312,6 +466,8 @@ const resourceRead = defineCommand({
   scope: 'workspace',
   input: ServerIdInput.extend({ uri: z.string(), ...TimeoutInput }),
   handler: async ({ id, uri, timeoutMs }, ctx) => runtime.readResource(ws(ctx), await getServer(ws(ctx), id), uri, timeoutMs),
+  redact: scrubForAgent,
+  scrubError: scrubErrorForAgent,
 });
 
 const promptList = defineCommand({
@@ -321,6 +477,8 @@ const promptList = defineCommand({
   scope: 'workspace',
   input: ServerIdInput.extend({ refresh: z.boolean().optional() }),
   handler: async ({ id, refresh }, ctx) => runtime.prompts(ws(ctx), await getServer(ws(ctx), id), refresh === true),
+  redact: scrubForAgent,
+  scrubError: scrubErrorForAgent,
 });
 
 const promptGet = defineCommand({
@@ -330,6 +488,8 @@ const promptGet = defineCommand({
   scope: 'workspace',
   input: ServerIdInput.extend({ name: z.string(), arguments: z.record(z.string(), z.string()).default({}), ...TimeoutInput }),
   handler: async ({ id, name, arguments: args, timeoutMs }, ctx) => runtime.getPrompt(ws(ctx), await getServer(ws(ctx), id), name, args, timeoutMs),
+  redact: scrubForAgent,
+  scrubError: scrubErrorForAgent,
 });
 
 const rawRequest = defineCommand({
@@ -340,6 +500,8 @@ const rawRequest = defineCommand({
   mutating: true,
   input: ServerIdInput.extend({ method: z.string(), params: z.record(z.string(), z.unknown()).optional(), ...TimeoutInput }),
   handler: async ({ id, method, params, timeoutMs }, ctx) => runtime.request(ws(ctx), await getServer(ws(ctx), id), method, params, timeoutMs),
+  redact: scrubForAgent,
+  scrubError: scrubErrorForAgent,
 });
 
 const loggingLevel = defineCommand({
@@ -352,6 +514,7 @@ const loggingLevel = defineCommand({
     await runtime.setLoggingLevel(ws(ctx), await getServer(ws(ctx), id), level);
     return { level };
   },
+  scrubError: scrubErrorForAgent,
 });
 
 // ---------- log ----------
@@ -370,7 +533,15 @@ const logList = defineCommand({
     method: z.string().optional(),
     contains: z.string().optional(),
   }),
-  handler: async ({ id, ...opts }, ctx) => runtime.logEntries(ws(ctx), await getServer(ws(ctx), id), opts),
+  handler: async ({ id, ...opts }, ctx) => {
+    const w = ws(ctx);
+    const server = await getServer(w, id);
+    // For an agent the entries are scrubbed with the server's secrets (and the workspace's) before `contains` looks at
+    // them; a log read from disk after a restart with those worked out from the stored definition.
+    const matcher = ctx.caller === 'mcp' ? secretMatcher(await agentSecrets(ctx, id)) : null;
+    return runtime.logEntries(w, server, { ...opts, ...(matcher ? { scrub: (entry: McpLogEntry) => scrubLogEntry(entry, matcher) } : {}) });
+  },
+  scrubError: scrubErrorForAgent,
 });
 
 const logClear = defineCommand({
@@ -388,11 +559,13 @@ export const mcpModule = defineModule({
   collections: { [MCP_COLLECTION]: McpServerSchema },
   commands: [serverList, serverGet, serverSave, serverDelete, serverDiscover, serverImport, connect, disconnect, ping, toolList, toolCall, resourceList, resourceRead, promptList, promptGet, rawRequest, loggingLevel, logList, logClear],
   onWorkspaceOpen: async (workspace, host) => {
+    if (!autoRunEnabled(host)) return;
     for (const server of await listServers(workspace)) {
       if (!server.autoConnect) continue;
+      if (!(await mayAutoRun(workspace, host, 'mcp-server', server.id, `MCP server "${server.name}"`, () => autoRunSpec(workspace, host, server)))) continue;
       try {
         const target = await resolveTarget(workspace, host, server);
-        await runtime.connect(workspace, host, server, target);
+        await runtime.connect(workspace, host, server, target, await resolvedSecretValues(workspace, host, server));
       } catch (err) {
         console.warn(`[quiver] MCP server "${server.name}" did not connect: ${(err as Error).message}`);
       }

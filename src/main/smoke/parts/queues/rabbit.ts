@@ -3,7 +3,7 @@ import path from 'node:path';
 import { connect } from 'amqplib';
 import type { QueueConnection, QueueDestination, QueueMessage } from '@quiver/core';
 import { startFakeRabbitMgmt } from '../../fake-rabbit-mgmt';
-import { freePort, type SmokeContext, type SmokeSection } from '../../part';
+import { freePort, outcomeOf, pullChange, type SmokeContext, type SmokeSection } from '../../part';
 
 type Summary = QueueConnection & { secrets: string[] };
 type Consumer = { id: string; status: string; error: string | null };
@@ -18,7 +18,8 @@ const section: SmokeSection = async (t) => {
   await live(t);
 };
 
-async function management({ host, check, run, ws, folder, rpc }: SmokeContext): Promise<void> {
+async function management(t: SmokeContext): Promise<void> {
+  const { host, check, run, ws, folder, rpc } = t;
   const code = async (id: string, input: unknown): Promise<string> => {
     const out = await host.invoke(id, input, { caller: 'ui', workspaceId: ws.id });
     return out.ok ? 'ok' : out.error.code;
@@ -32,6 +33,40 @@ async function management({ host, check, run, ws, folder, rpc }: SmokeContext): 
   try {
     const tested = await run<{ ok: boolean; message: string }>('queues.connection.test', { id: conn.id }, ws.id);
     check('rabbit: test reports the management API and the AMQP failure apart', !tested.ok && tested.message.includes('management API reachable (RabbitMQ 4.2.0-fake)') && tested.message.includes('AMQP failed'), tested);
+
+    // The stored password is bound to the AMQP host and port and the management origin it was saved for: a pulled
+    // management URL on another origin (localhost, the same fake) gets nothing until the password is typed again.
+    {
+      const bound = await run<Summary>('queues.connection.save', { connection: { name: 'smoke rabbit bound', ...fields }, secrets: { password: fake.password } }, ws.id);
+      const pulledUrl = fake.url.replace('127.0.0.1', 'localhost');
+      const pulled = await pullChange(t, 'queues', bound.id, { managementUrl: pulledUrl }, async () => (await run<Summary>('queues.connection.get', { id: bound.id }, ws.id)).managementUrl === pulledUrl);
+      const askedBefore = fake.seen.length + fake.refused;
+      const refused = await outcomeOf(t, 'queues.destination.list', { connectionId: bound.id });
+      const askedElsewhere = fake.seen.length + fake.refused - askedBefore;
+      await run('queues.connection.save', { connection: { id: bound.id }, secrets: { password: fake.password } }, ws.id);
+      const reentered = await outcomeOf(t, 'queues.destination.list', { connectionId: bound.id });
+      await run('queues.connection.delete', { id: bound.id }, ws.id);
+      check(
+        'rabbit: a stored password is not sent to a pulled management URL on another origin (secret-unbound), and works once typed again',
+        pulled && !refused.ok && refused.reason === 'secret-unbound' && askedElsewhere === 0 && reentered.ok,
+        { pulled, refused, askedElsewhere, reentered: reentered.ok ? 'ok' : reentered },
+      );
+    }
+
+    // A password left stored after a pull removed the user is still one the driver would send (with an empty user
+    // name), so it stays bound: pointed elsewhere, it is refused and not sent.
+    {
+      const leftover = await run<Summary>('queues.connection.save', { connection: { name: 'smoke rabbit leftover', ...fields }, secrets: { password: fake.password } }, ws.id);
+      const pulledUrl = fake.url.replace('127.0.0.1', 'localhost');
+      const pulled = await pullChange(t, 'queues', leftover.id, { username: '', managementUrl: pulledUrl }, async () => (await run<Summary>('queues.connection.get', { id: leftover.id }, ws.id)).username === '');
+      const listed = await outcomeOf(t, 'queues.destination.list', { connectionId: leftover.id });
+      await run('queues.connection.delete', { id: leftover.id }, ws.id);
+      check(
+        'rabbit: a stored password is not sent to a pulled address either when the pull also removed the user (secret-unbound)',
+        pulled && !listed.ok && listed.reason === 'secret-unbound',
+        { pulled, listed },
+      );
+    }
 
     // The schema refuses it before the driver sees it; the driver refuses it too (unit tested).
     const pasted = await code('queues.connection.test', { connection: { ...fields, host: `amqp://${fake.username}:${fake.password}@127.0.0.1` }, secrets: { password: fake.password } });

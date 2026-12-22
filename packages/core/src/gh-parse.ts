@@ -1,4 +1,5 @@
 import type { GitDiffFile, GitPrCheck, GitPrCheckState, GitPullRequest, GitPullRequestDetail } from './models/git';
+import { gitConfigEnv } from './git-config';
 import { splitPatch } from './git-parse';
 
 // Parsers for the GitHub CLI's --json output, its sign-in status, remote URLs and failed job logs. Pure functions
@@ -83,9 +84,7 @@ export const GITHUB_CREDENTIAL_USERNAME = 'credential.https://github.com.usernam
  * nothing else that runs git is affected. Git Credential Manager then signs in as that account without asking.
  */
 export function githubAccountGitEnv(account: string, env: Record<string, string | undefined> = {}): Record<string, string> {
-  const given = Number(env.GIT_CONFIG_COUNT);
-  const n = Number.isInteger(given) && given > 0 ? given : 0;
-  return { GIT_CONFIG_COUNT: String(n + 1), [`GIT_CONFIG_KEY_${n}`]: GITHUB_CREDENTIAL_USERNAME, [`GIT_CONFIG_VALUE_${n}`]: account };
+  return gitConfigEnv([[GITHUB_CREDENTIAL_USERNAME, account]], env);
 }
 
 // ---------- remotes ----------

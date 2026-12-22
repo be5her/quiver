@@ -4,17 +4,57 @@ import {
   RunnerTaskRefInputSchema,
   RunnerWaitInputSchema,
   defineCommand,
+  scrubText,
+  secretMatcher,
   type CommandContext,
+  type RunnerOutputLine,
   type CommandDefinition,
   type WorkspaceApi,
 } from '@quiver/core';
 import { z } from 'zod';
-import { listProcs, readOutput, restartTask, startTask, stopTask, waitFor, writeInput } from './supervisor';
+import { agentSecretValues } from '../api/env';
+import { listProcs, readOutput, restartTask, runAgentSecrets, startTask, stopTask, waitFor, writeInput } from './supervisor';
 
 // Lane R2: the process supervisor's commands. Processes and their output live in memory on this machine.
 
 function ws(ctx: CommandContext): WorkspaceApi {
   return ctx.workspace!;
+}
+
+/**
+ * Output lines as an agent reads them: the values of the credential-named variables the run was started with, and the
+ * credentials of every URL (the command line Quiver echoes as `$ <command>` among them), masked. Only what an agent
+ * reads: the output itself, which the user's terminal shows and ready patterns look at, stays as printed.
+ */
+function linesForAgent(lines: RunnerOutputLine[], values: string[]): RunnerOutputLine[] {
+  const matcher = secretMatcher(values);
+  return lines.map((line) => {
+    const text = scrubText(line.text, matcher);
+    return text === line.text ? line : { ...line, text };
+  });
+}
+
+/** What an agent's reads of a run are scrubbed with: the run's credential-named variables and every secret variable of the workspace. */
+async function agentValues(ctx: CommandContext, taskId: string, runId?: string): Promise<string[]> {
+  return [...runAgentSecrets(ws(ctx), taskId, runId), ...(await agentSecretValues(ws(ctx), ctx.host).catch(() => [] as string[]))];
+}
+
+/**
+ * A line's text as an agent reads it, for `runner.proc.wait`: the agent's pattern is matched against this, never the
+ * raw line, or matched / timed out would let it binary-search a printed secret. The run's own variables are read at
+ * each line (they are known once the process starts, which may be after the wait began).
+ */
+function agentLineScrub(ctx: CommandContext, taskId: string, workspaceValues: string[]): (text: string) => string {
+  let seen: string[] | undefined;
+  let matcher = secretMatcher(workspaceValues);
+  return (text) => {
+    const own = runAgentSecrets(ws(ctx), taskId);
+    if (own !== seen) {
+      seen = own;
+      matcher = secretMatcher([...own, ...workspaceValues]);
+    }
+    return scrubText(text, matcher);
+  };
 }
 
 const procList = defineCommand({
@@ -66,6 +106,7 @@ const procOutput = defineCommand({
   scope: 'workspace',
   input: RunnerOutputInputSchema,
   handler: async ({ taskId, ...opts }, ctx) => readOutput(ws(ctx), taskId, opts),
+  redact: async (chunk, { taskId }, ctx) => ({ ...chunk, lines: linesForAgent(chunk.lines, await agentValues(ctx, taskId, chunk.runId)) }),
 });
 
 const procWait = defineCommand({
@@ -75,7 +116,11 @@ const procWait = defineCommand({
     'Waits until the task\'s current run is ready (its ready pattern printed or its port opened; a task with neither counts once started), or, with `pattern`, until a line of the run matches that regular expression (case-insensitive; lines printed before the call count). Answers `matched`, `timedOut`, the matching `line` and the run. Ends early with `matched: false` when the run exits without a restart pending.',
   scope: 'workspace',
   input: RunnerWaitInputSchema,
-  handler: async ({ taskId, ...opts }, ctx) => waitFor(ws(ctx), taskId, opts),
+  // The user's pattern is matched against the line as printed; an agent's against the line as it reads it (scrubbed),
+  // and the line returned is scrubbed.
+  handler: async ({ taskId, ...opts }, ctx) =>
+    waitFor(ws(ctx), taskId, { ...opts, scrub: ctx.caller === 'mcp' ? agentLineScrub(ctx, taskId, await agentSecretValues(ws(ctx), ctx.host).catch(() => [])) : undefined }),
+  redact: async (result, { taskId }, ctx) => (result.line ? { ...result, line: linesForAgent([result.line], await agentValues(ctx, taskId, result.proc?.runId))[0] } : result),
 });
 
 const procInput = defineCommand({

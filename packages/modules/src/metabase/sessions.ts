@@ -1,4 +1,4 @@
-import { QuiverError, metabasePartition, normalizeMetabaseUrl, nowIso, type HostApi, type MetabaseSession, type MetabaseUser, type WebResponse, type WebSessionsApi } from '@quiver/core';
+import { QuiverError, isSignInUrl, signInUrlRefused, metabasePartition, normalizeMetabaseUrl, nowIso, type HostApi, type MetabaseSession, type MetabaseUser, type WebResponse, type WebSessionsApi } from '@quiver/core';
 
 const SIGNED_OUT: MetabaseSession = { state: 'signed-out', user: null, error: null, checkedAt: null };
 const UNKNOWN: MetabaseSession = { state: 'unknown', user: null, error: null, checkedAt: null };
@@ -66,6 +66,10 @@ export class MetabaseSessions {
   async signIn(host: HostApi, metabaseUrl: string): Promise<MetabaseSession> {
     const web = requireWeb(host);
     const base = requireBase(metabaseUrl);
+    // A sign-in page over http on the network can be read and replaced on the way: refused before anything is sent.
+    if (!isSignInUrl(`${base}/auth/login`)) {
+      throw new QuiverError('INVALID_INPUT', signInUrlRefused(`Metabase at ${new URL(base).host}`), { reason: 'sign-in-not-https' });
+    }
     const already = await this.whoami(host, base).catch(() => null);
     if (already) await web.keepCookie(metabasePartition(base), base, SESSION_COOKIE, KEEP_SESSION_S).catch(() => false);
     if (already) return this.set(host, base, { state: 'signed-in', user: already, error: null, checkedAt: nowIso() });

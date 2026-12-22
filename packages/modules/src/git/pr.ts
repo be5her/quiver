@@ -1,9 +1,11 @@
 import path from 'node:path';
 import {
   GH_CHECK_FIELDS,
+  GH_GIT_HARDENING,
   GH_PR_DETAIL_FIELDS,
   GH_PR_FIELDS,
   QuiverError,
+  gitConfigEnv,
   githubAccountGitEnv,
   failedLogExcerpt,
   jobIdFromCheckUrl,
@@ -28,7 +30,7 @@ import {
   type GitPullRequestDetail,
   type WorkspaceApi,
 } from '@quiver/core';
-import { runToEnd, whichSync, type RunToEndResult } from '@quiver/core/node';
+import { runToEnd, whichProgram, whichSync, type RunToEndResult } from '@quiver/core/node';
 import { accountOf, currentAccount, setAccountTokenSource } from './account';
 import * as local from './local';
 
@@ -69,23 +71,6 @@ const INSTALL_HINT = 'Install the GitHub CLI (https://cli.github.com) and run "g
 
 const BATCH_FILE = /\.(?:cmd|bat)$/i;
 
-/**
- * A program on PATH that can be spawned without a shell. On Windows whichSync tries PATHEXT folder by folder, so a
- * gh.cmd shim in an earlier folder would win over gh.exe and then fail to start (EINVAL); .exe and .com are looked for
- * in every folder first, and a batch file is never the answer, since running it would take a shell.
- */
-function findProgram(program: string): string | null {
-  if (process.platform !== 'win32') return whichSync(program);
-  if (!path.extname(program)) {
-    for (const ext of ['.exe', '.com']) {
-      const found = whichSync(program + ext);
-      if (found) return found;
-    }
-  }
-  const found = whichSync(program);
-  return found && !BATCH_FILE.test(found) ? found : null;
-}
-
 /** The program QUIVER_GH_PATH names: the whole value as a path, else the first word of it as a command line. */
 function overrideProgram(override: string): { program: string; rest: string[] } {
   if (whichSync(override)) return { program: override, rest: [] };
@@ -101,10 +86,10 @@ export function ghCommand(): string[] | null {
   const override = process.env.QUIVER_GH_PATH?.trim();
   if (override) {
     const { program, rest } = overrideProgram(override);
-    const resolved = program ? findProgram(program) : null;
+    const resolved = program ? whichProgram(program) : null;
     return resolved ? [resolved, ...rest] : null;
   }
-  const found = findProgram('gh');
+  const found = whichProgram('gh');
   if (found) return [found];
   return process.platform === 'win32' && whichSync(WINDOWS_DEFAULT) ? [WINDOWS_DEFAULT] : null;
 }
@@ -150,8 +135,11 @@ export async function gh(cwd: string, args: string[], options: GhRunOptions = {}
   const [program, ...fixed] = argv;
   const timeoutMs = options.timeoutMs ?? READ_TIMEOUT_MS;
   const account = options.ownSignIn ? null : currentAccount();
-  const accountEnv = account ? { ...githubAccountGitEnv(account, process.env), GH_TOKEN: await accountToken(cwd, account) } : {};
-  const result = await runToEnd(program, [...fixed, ...args], { cwd, env: { ...ENV, ...accountEnv, ...options.env }, input: options.input, timeoutMs, maxBytes: options.maxBytes ?? MAX_OUTPUT_BYTES });
+  // The git gh starts (`pr checkout`) gets the hardening Quiver's own git calls have, after the pairs the user's
+  // environment already carries; the account's username follows those.
+  const hardening = gitConfigEnv(GH_GIT_HARDENING, process.env);
+  const accountEnv = account ? { ...githubAccountGitEnv(account, { ...process.env, ...hardening }), GH_TOKEN: await accountToken(cwd, account) } : {};
+  const result = await runToEnd(program, [...fixed, ...args], { cwd, env: { ...ENV, ...hardening, ...accountEnv, ...options.env }, input: options.input, timeoutMs, maxBytes: options.maxBytes ?? MAX_OUTPUT_BYTES });
   if (result.error) throw new QuiverError('NOT_FOUND', `gh could not be started: ${result.error}. ${INSTALL_HINT}`, { reason: 'no-gh' });
   if (result.timedOut) throw new QuiverError('REQUEST_FAILED', `gh ${args.slice(0, 2).join(' ')} took longer than ${Math.round(timeoutMs / 1000)}s and was stopped`);
   // A token gh refused (signed out since, or revoked) is read again next time.

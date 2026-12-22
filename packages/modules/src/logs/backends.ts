@@ -8,6 +8,7 @@ import {
   parseVictoriaLogsHits,
   parseVictoriaLogsLines,
   parseVictoriaLogsValues,
+  scrubText,
   victoriaLogsHeaders,
   type GrafanaFrame,
   type HostApi,
@@ -18,6 +19,7 @@ import {
 } from '@quiver/core';
 import { fetch as undiciFetch } from 'undici';
 import { grafanaSessions as sessions } from '../grafana/sessions';
+import { fetchSameOrigin } from '../same-origin-fetch';
 
 export interface LogsRange {
   fromMs: number;
@@ -149,7 +151,8 @@ export class VictoriaLogsBackend implements LogsBackend {
       await this.fieldNames('*', { fromMs: now - 60_000, toMs: now });
     } catch (err) {
       const code = err instanceof QuiverError ? err.code : 'INTERNAL';
-      return { ok: false, code, error: (err as Error).message, tookMs: Date.now() - started };
+      // Returned inside a normal result (logs.connection.test, logs.session, the list): never quoting the credentials.
+      return { ok: false, code, error: this.scrub((err as Error).message), tookMs: Date.now() - started };
     }
     const version = options.version ? await this.version() : undefined;
     return { ok: true, ...(version ? { version } : {}), tookMs: Date.now() - started };
@@ -158,7 +161,7 @@ export class VictoriaLogsBackend implements LogsBackend {
   /** From `/metrics`, when the server serves it to these credentials within a few seconds; otherwise none. */
   private async version(): Promise<string | undefined> {
     try {
-      const res = await undiciFetch(`${this.base}/metrics`, { headers: this.headers(), signal: AbortSignal.timeout(3000) });
+      const res = await fetchSameOrigin(undiciFetch, `${this.base}/metrics`, { headers: this.headers(), signal: AbortSignal.timeout(3000) }, `VictoriaLogs at ${this.where()}`);
       if (!res.ok) return undefined;
       return VERSION_RE.exec(await res.text())?.[1];
     } catch {
@@ -182,13 +185,20 @@ export class VictoriaLogsBackend implements LogsBackend {
   private async select(path: string, args: Record<string, string>): Promise<string> {
     let res: Awaited<ReturnType<typeof undiciFetch>>;
     try {
-      res = await undiciFetch(`${this.base}${path}`, {
-        method: 'POST',
-        headers: { ...this.headers(), 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-        body: new URLSearchParams(args).toString(),
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
+      // The credentials go to this server only: a redirect is followed within its origin, never to another.
+      res = await fetchSameOrigin(
+        undiciFetch,
+        `${this.base}${path}`,
+        {
+          method: 'POST',
+          headers: { ...this.headers(), 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+          body: new URLSearchParams(args).toString(),
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+        },
+        `VictoriaLogs at ${this.where()}`,
+      );
     } catch (err) {
+      if (err instanceof QuiverError) throw err;
       const cause = (err as { cause?: { code?: string; message?: string } }).cause;
       const why = cause?.code ?? cause?.message ?? (err as Error).message;
       throw new QuiverError('LOGS_UNREACHABLE', `VictoriaLogs at ${this.where()} did not answer: ${this.scrub(why)}`, { url: this.base });
@@ -227,16 +237,24 @@ export class VictoriaLogsBackend implements LogsBackend {
     return text + decoder.decode();
   }
 
-  /** A message with the stored password or token taken out, should a library ever quote a header back. */
+  /**
+   * A message with the stored password or token taken out, as it is and in the Basic auth header's base64
+   * `user:password` form, and URL credentials masked: should a library or the server ever quote them back.
+   */
   private scrub(message: string): string {
-    return this.secret.length >= 4 ? message.split(this.secret).join('•••') : message;
+    const values = [this.secret];
+    for (const header of Object.values(victoriaLogsHeaders(this.conn, this.secret))) {
+      const credential = /^\s*(?:basic|bearer)\s+(\S+)/i.exec(header)?.[1];
+      if (credential) values.push(credential);
+    }
+    return scrubText(message, values);
   }
 
   private json(text: string, expr: string): unknown {
     try {
       return JSON.parse(text);
     } catch {
-      throw new QuiverError('REQUEST_FAILED', `VictoriaLogs answered something other than JSON: ${text.slice(0, 200)}`, { query: expr });
+      throw new QuiverError('REQUEST_FAILED', `VictoriaLogs answered something other than JSON: ${this.scrub(text.slice(0, 200))}`, { query: expr });
     }
   }
 }

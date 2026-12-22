@@ -1,4 +1,4 @@
-import { defineCommand, type CommandContext, type CommandDefinition, type WorkspaceApi } from '@quiver/core';
+import { defineCommand, redactRunnerTask, restoreMaskedRunnerTask, withSecretsDropped, type CommandContext, type CommandDefinition, type WorkspaceApi } from '@quiver/core';
 import { z } from 'zod';
 import { discoverTasks } from './discover';
 import { RunnerTaskDraftSchema, TaskIdSchema, deleteTask, discoveredRows, getTask, listTasks, saveTask } from './tasks';
@@ -16,6 +16,7 @@ const taskList = defineCommand({
   scope: 'workspace',
   input: z.object({}),
   handler: async (_input, ctx) => listTasks(ws(ctx)),
+  redact: (tasks) => tasks.map(redactRunnerTask),
 });
 
 const taskDiscover = defineCommand({
@@ -35,17 +36,26 @@ const taskGet = defineCommand({
   scope: 'workspace',
   input: z.object({ id: TaskIdSchema.describe('Id of a saved task (see runner.task.list)') }),
   handler: async ({ id }, ctx) => getTask(ws(ctx), id),
+  redact: redactRunnerTask,
 });
 
 const taskSave = defineCommand({
   id: 'runner.task.save',
   title: 'Save task',
   description:
-    'Creates a task (omit id) or updates one (the fields given replace the saved ones; an empty readyPattern or envProfile, or a null port, clears it). A task runs `command` through the shell in `cwd` (relative to the workspace). `readyPattern` is a case-insensitive regular expression on the output that marks it ready; `port` marks it ready once it accepts connections. `env` entries are committed with the project in plain text, like the rest of the task: put secrets in an env file and name it with `envProfile` instead. A task without a name is named after its command. A discovered task (runner.task.discover) can be passed as it is; saving the same discovered script again updates its task and keeps its name.',
+    'Creates a task (omit id) or updates one (the fields given replace the saved ones; an empty readyPattern or envProfile, or a null port, clears it). A task runs `command` through the shell in `cwd` (relative to the workspace). `readyPattern` is a case-insensitive regular expression on the output that marks it ready; `port` marks it ready once it accepts connections. `env` entries are committed with the project in plain text, like the rest of the task: put secrets in an env file and name it with `envProfile` instead. A task without a name is named after its command. A discovered task (runner.task.discover) can be passed as it is; saving the same discovered script again updates its task and keeps its name. For agents, values shown masked (••••••••) keep their stored values only while `command` (exactly as shown), `cwd`, `envProfile` and the whole `env` list (no entry added, removed, reordered or changed) are unchanged; otherwise the masks are saved as written (`secretsDropped` in the answer names the fields whose stored secret they replaced, for the user to enter again) and the user has to enter those values again.',
   scope: 'workspace',
   mutating: true,
   input: z.object({ task: RunnerTaskDraftSchema }),
-  handler: async ({ task }, ctx) => saveTask(ctx, task),
+  handler: async ({ task }, ctx) => {
+    // What an agent read had the values of its credential env entries masked: saving it back keeps the stored ones.
+    const existing = ctx.caller === 'mcp' && task.id ? await getTask(ws(ctx), task.id).catch(() => undefined) : undefined;
+    const restored = restoreMaskedRunnerTask(existing, task);
+    const saved = await saveTask(ctx, restored);
+    // The stored values a save that restored nothing replaced with masks, named for the agent to pass on to the user.
+    return existing ? withSecretsDropped(saved, existing, restored) : saved;
+  },
+  redact: redactRunnerTask,
 });
 
 const taskDelete = defineCommand({

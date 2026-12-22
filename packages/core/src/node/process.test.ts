@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { killTree, runToEnd, spawnTree, whichSync } from './process';
+import { killTree, pathDirs, runToEnd, spawnTree, userExeSearchEnv, whichProgram, whichSync } from './process';
 
 const node = process.execPath;
 
@@ -55,7 +55,8 @@ describe('process helpers', () => {
     expect(out.stdout).toBe('started');
     // Killed, so no ordinary exit code: a signal on macOS and Linux, taskkill's exit code on Windows.
     expect(out.code === null || process.platform === 'win32').toBe(true);
-  });
+    // Stopping a process tree on Windows (taskkill) takes seconds when the whole suite runs beside it.
+  }, 20_000);
 
   it('stops a program whose output exceeds the limit and keeps what fits', async () => {
     const out = await runToEnd(node, ['-e', 'const line = "y".repeat(1024); setInterval(() => process.stdout.write(line), 1)'], { maxBytes: 10_000, timeoutMs: 10_000 });
@@ -103,5 +104,97 @@ describe('process helpers', () => {
     expect(whichSync('quiver-which-missing', env)).toBeNull();
     expect(whichSync(node)).toBe(node);
     expect(whichSync(path.join(tmp, 'no-such-file'))).toBeNull();
+  });
+
+  it('never finds a program through the current folder: relative PATH entries are skipped, relative names refused', () => {
+    const windows = process.platform === 'win32';
+    const name = windows ? 'quiver-which-cwd.exe' : 'quiver-which-cwd';
+    const here = path.join(tmp, 'here');
+    mkdirSync(path.join(here, 'bin'), { recursive: true });
+    writeFileSync(path.join(here, name), '', { mode: 0o755 });
+    writeFileSync(path.join(here, 'bin', name), '', { mode: 0o755 });
+    const cwd = process.cwd();
+    process.chdir(here);
+    try {
+      for (const PATH of ['.', `.${path.sep}`, 'bin', '', `.${path.delimiter}bin`]) {
+        expect(whichSync('quiver-which-cwd', { PATH, PATHEXT: '.EXE' })).toBeNull();
+        expect(whichProgram('quiver-which-cwd', { PATH, PATHEXT: '.EXE' })).toBeNull();
+      }
+      expect(whichSync(`.${path.sep}${name}`, { PATH: here })).toBeNull();
+      expect(whichSync(`bin${path.sep}${name}`, { PATH: here })).toBeNull();
+      const found = whichSync('quiver-which-cwd', { PATH: `.${path.delimiter}${path.join(here, 'bin')}`, PATHEXT: '.EXE' });
+      expect(found?.toLowerCase()).toBe(path.join(here, 'bin', name).toLowerCase());
+      expect(path.isAbsolute(found ?? '')).toBe(true);
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
+  it.runIf(process.platform === 'win32')('takes quoted Windows PATH entries and prefers an .exe over an earlier .cmd', () => {
+    const first = path.join(tmp, 'first dir');
+    const second = path.join(tmp, 'second');
+    mkdirSync(first);
+    mkdirSync(second);
+    writeFileSync(path.join(first, 'quiver-which-both.cmd'), '');
+    writeFileSync(path.join(second, 'quiver-which-both.exe'), '');
+    const env = { PATH: `"${first}";${second}`, PATHEXT: '.CMD;.EXE' };
+    expect(whichSync('quiver-which-both', env)?.toLowerCase()).toBe(path.join(first, 'quiver-which-both.cmd').toLowerCase());
+    expect(whichProgram('quiver-which-both', env)?.toLowerCase()).toBe(path.join(second, 'quiver-which-both.exe').toLowerCase());
+    expect(whichProgram('quiver-which-both', { PATH: first, PATHEXT: '.CMD' })).toBeNull();
+  });
+
+  it('reads a Windows PATH: quoted entries may hold the separator, drive-relative and network entries are skipped', () => {
+    expect(pathDirs('"C:\\a;b";C:\\c', 'win32')).toEqual(['C:\\a;b', 'C:\\c']);
+    expect(pathDirs('\\bin;/bin;C:bin;\\\\server\\share\\bin;//server/share;"\\\\server\\x";.;;D:/ok', 'win32')).toEqual(['D:/ok']);
+    expect(pathDirs('/usr/bin:bin::/opt/x', 'linux')).toEqual(['/usr/bin', '/opt/x']);
+  });
+
+  it.runIf(process.platform === 'win32')('takes only a fully qualified absolute name on Windows', () => {
+    const drive = node.slice(0, 2);
+    const rest = node.slice(2);
+    expect(whichSync(node)).toBe(node);
+    expect(whichSync(rest)).toBeNull();
+    expect(whichSync(rest.replace(/\\/g, '/'))).toBeNull();
+    expect(whichSync(`${drive}${rest.slice(1)}`)).toBeNull();
+    expect(whichProgram(rest)).toBeNull();
+  });
+
+  it.runIf(process.platform === 'win32')('looks a name with an extension up as given, and only ever answers an .exe or .com', () => {
+    const dir = path.join(tmp, 'ext');
+    mkdirSync(dir);
+    writeFileSync(path.join(dir, 'quiver-ext.exe.CMD'), '');
+    writeFileSync(path.join(dir, 'quiver-bat.cmd'), '');
+    const env = { PATH: dir, PATHEXT: '.CMD;.EXE' };
+    expect(whichSync('quiver-ext.exe', env)).toBeNull();
+    expect(whichProgram('quiver-ext.exe', env)).toBeNull();
+    expect(whichProgram('quiver-ext', env)).toBeNull();
+    expect(whichProgram('quiver-bat.cmd', env)).toBeNull();
+    writeFileSync(path.join(dir, 'quiver-ext.exe'), '');
+    expect(whichProgram('quiver-ext.exe', env)?.toLowerCase()).toBe(path.join(dir, 'quiver-ext.exe').toLowerCase());
+    expect(whichProgram('quiver-ext', env)?.toLowerCase()).toBe(path.join(dir, 'quiver-ext.exe').toLowerCase());
+  });
+
+  it.runIf(process.platform === 'win32')("keeps a shell command's own NoDefaultCurrentDirectoryInExePath", async () => {
+    const saved = { a: process.env.NoDefaultCurrentDirectoryInExePath, b: process.env.QUIVER_SET_NO_CWD_EXE };
+    process.env.NoDefaultCurrentDirectoryInExePath = '1';
+    process.env.QUIVER_SET_NO_CWD_EXE = '1';
+    try {
+      const probe = ['-p', '"process.env.NoDefaultCurrentDirectoryInExePath"'];
+      const quiverSet = await runToEnd(`"${node}"`, probe, { shell: true });
+      const taskSet = await runToEnd(`"${node}"`, probe, { shell: true, env: { NoDefaultCurrentDirectoryInExePath: 'task' } });
+      expect(quiverSet.stdout.trim()).toBe('undefined');
+      expect(taskSet.stdout.trim()).toBe('task');
+    } finally {
+      for (const [key, value] of [['NoDefaultCurrentDirectoryInExePath', saved.a], ['QUIVER_SET_NO_CWD_EXE', saved.b]] as const) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it("gives a shell back the user's own program search", () => {
+    const env = { NoDefaultCurrentDirectoryInExePath: '1', QUIVER_SET_NO_CWD_EXE: '1', A: 'b' };
+    expect(userExeSearchEnv(env)).toEqual({ A: 'b' });
+    expect(userExeSearchEnv({ NoDefaultCurrentDirectoryInExePath: '1' })).toEqual({ NoDefaultCurrentDirectoryInExePath: '1' });
   });
 });

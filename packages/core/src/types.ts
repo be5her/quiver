@@ -4,6 +4,7 @@ import type { ActivityBarLayout } from './activity-bar';
 import type { BackgroundConfig } from './background';
 import type { McpAgent, McpRecordingStatus } from './models/mcp-recording';
 import type { AgentCallDecision, ApprovalOutcome, ApprovalRequest, PendingApproval } from './approvals';
+import type { AutoRunApi } from './auto-run';
 import type { AgentPermissionRule, AgentPermissions } from './permissions';
 import type { LogsSession } from './models/logs';
 import type { z } from 'zod';
@@ -222,6 +223,13 @@ export interface SecretsApi {
   lookup?(name: string): string | undefined;
 }
 
+/**
+ * A change to the global config: a patch, or a function returning one from the config as it is on disk when the write
+ * happens. Use the function when the patch carries a whole nested section built from what was read, so a concurrent
+ * change to that section (the other process, another call) is not overwritten with a stale copy.
+ */
+export type ConfigUpdate = Partial<GlobalConfig> | ((current: GlobalConfig) => Partial<GlobalConfig>);
+
 /** What the host (Electron main process, or a CLI) gives to commands. */
 export interface HostApi {
   readonly version: string;
@@ -235,7 +243,8 @@ export interface HostApi {
   revealFolder?(folder: string): Promise<void>;
   config: {
     get(): GlobalConfig;
-    update(patch: Partial<GlobalConfig>): Promise<GlobalConfig>;
+    /** A patch, or a function of the config as it is on disk at the moment of the write returning one (see `ConfigUpdate`). */
+    update(patch: ConfigUpdate): Promise<GlobalConfig>;
   };
   workspaces: {
     list(): WorkspaceInfo[];
@@ -253,6 +262,11 @@ export interface HostApi {
     /** `signal` aborts when the agent goes away, which refuses the call instead of leaving it waiting. */
     request(request: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalOutcome>;
   };
+  /**
+   * What may start by itself on this machine: the approvals of committed items the user ran here (see `AutoRunApi`).
+   * Absent in hosts without one; nothing then starts by itself and no tunnel command runs.
+   */
+  autoRun?: AutoRunApi;
   /** Broadcast an event to every UI surface. */
   emit<E extends HostEventName>(event: E, payload: HostEvents[E]): void;
 }
@@ -265,6 +279,14 @@ export interface CommandContext {
   agent?: McpAgent;
   /** Aborts when the caller goes away: an MCP client's connection closed or it cancelled the call. */
   signal?: AbortSignal;
+  /**
+   * Set by the registry for an `mcp` call: whether the call was let through as one that changes data: its `mutating`
+   * said so and the permissions allowed it or the user approved it, or the permissions allow it even as one that
+   * changes data (allow mode, an allow rule), whatever `mutating` said. A call the user approved in a prompt that
+   * showed it as not changing data gets false. A handler that finds, when it comes to write, more than `mutating` saw
+   * (the data changed in between, a redirect) refuses that write unless this is true.
+   */
+  mutatingAuthorized?: boolean;
 }
 
 export type AnyZodObject = z.ZodObject<z.ZodRawShape>;
@@ -296,6 +318,19 @@ export interface CommandDefinition<S extends AnyZodObject = AnyZodObject, O = un
   hidden?: boolean;
   input: S;
   handler(input: z.infer<S>, ctx: CommandContext): Promise<O>;
+  /**
+   * The result as an agent (`mcp` caller) gets it: the credentials of what it returns masked. Applied by the registry
+   * to every agent's call, never to the UI's or the CLI's. A command that returns a saved definition (a request, a
+   * server, a connection) declares it; `packages/mcp/src/redact-coverage.test.ts` fails for a visible command that neither declares it
+   * nor says why it needs none.
+   */
+  redact?: (result: O, input: z.infer<S>, ctx: CommandContext) => O | Promise<O>;
+  /**
+   * An error the handler threw, as an agent gets it: the secret values this command knows of scrubbed from it. The
+   * registry then masks the credentials of the URLs in its message and details (`scrubAgentError`) for every
+   * agent's call, this hook or not. Must keep the error's code.
+   */
+  scrubError?: (err: unknown, input: z.infer<S>, ctx: CommandContext) => unknown | Promise<unknown>;
 }
 
 /** The actions a command declares, for agent rules (`CommandDefinition.actions`). */
@@ -410,6 +445,11 @@ export interface HostEvents {
    * ended (`streamId`; read api.request.stream.read), or a download of a send given a `sendId` got further (`received` bytes).
    */
   'api.changed': { workspaceId: string; reason: 'run' | 'stream' | 'progress'; runId?: string; streamId?: string; sendId?: string; received?: number };
+  /**
+   * The user's send, run, introspection, token request or realtime connect carried a secret to an origin for the first
+   * time, so it is trusted: agents may now send this workspace's secrets there. The window says so once.
+   */
+  'secrets.originTrusted': { workspaceId: string; origin: string };
   /** A mock server started or stopped, its definition changed, or it captured requests. */
   'mock.changed': { workspaceId: string; serverId: string; reason: 'status' | 'requests' | 'servers' };
   /** A WebSocket or SSE connection changed state, its definition changed, or messages arrived. */

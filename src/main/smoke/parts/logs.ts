@@ -1,9 +1,11 @@
 import { sign } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { maskArguments, type LogsConnectionSummary, type LogsConnectionTest, type LogsDatasource, type LogsFieldCount, type LogsHistoryEntry, type LogsHits, type LogsQueryResult, type LogsSession } from '@quiver/core';
 import { FAKE_VICTORIALOGS_VERSION, startFakeVictoriaLogs, type FakeVictoriaLogs } from '../fake-victorialogs';
-import { definePart, freePort, until, type SmokeContext, type UiContext } from '../part';
+import { definePart, freePort, outcomeOf, pullChange, secretBindings, until, type Outcome, type SmokeContext, type UiContext } from '../part';
 
 export default definePart({
   name: 'logs',
@@ -31,6 +33,19 @@ export default definePart({
       const badUrl = await fail('logs.connection.save', { connection: { id: created.id, grafanaUrl: 'ftp://nowhere' } });
       const noSource = await fail('logs.query', { id: created.id });
       check('logs: a bad address is refused and a connection without a data source cannot query', badUrl.startsWith('INVALID_INPUT') && noSource.startsWith('INVALID_INPUT') && noSource.includes('no data source'), { badUrl, noSource });
+      // An agent pointing a Grafana connection at another Grafana would have the user sign in there: that needs mutations.
+      {
+        const agentMove = await fail('logs.connection.save', { connection: { id: created.id, grafanaUrl: 'https://grafana.example.invalid' } }, 'mcp');
+        const agentSame = await fail('logs.connection.save', { connection: { id: created.id, grafanaUrl: fakeGrafana.url } }, 'mcp');
+        const plain = await run<LogsConnectionSummary>('logs.connection.save', { connection: { name: 'Smoke plain http', grafanaUrl: 'http://grafana.example.invalid' } }, ws.id);
+        const plainSignIn = await fail('logs.signin', { id: plain.id });
+        await run('logs.connection.delete', { id: plain.id }, ws.id);
+        check(
+          'logs: an agent moving a Grafana connection to another address needs mutations (the same address does not), and a sign-in over plain http on the network is refused',
+          agentMove.startsWith('MUTATION_BLOCKED') && agentSame === 'ok' && plainSignIn.startsWith('INVALID_INPUT') && plainSignIn.includes('plain http'),
+          { agentMove, agentSame, plainSignIn },
+        );
+      }
 
       const signedOut = await run<LogsSession>('logs.session', { id: created.id }, ws.id);
       const sourcesSignedOut = await fail('logs.datasources', { id: created.id });
@@ -308,6 +323,27 @@ async function directChecks(t: SmokeContext, vl: FakeVictoriaLogs): Promise<{ ui
   );
   await run('logs.connection.save', { connection: { id: saved.id }, secret: TOKEN }, ws.id);
 
+  // The token goes to the connection's own origin only: a server that redirects elsewhere is not followed.
+  {
+    const hits: string[] = [];
+    const trap = createServer((req, res) => {
+      hits.push(`${req.headers.host}${req.url}`);
+      req.resume();
+      res.writeHead(307, { location: `http://localhost:${(trap.address() as AddressInfo).port}/select/logsql/field_names` }).end();
+    });
+    await new Promise<void>((resolve) => trap.listen(0, '127.0.0.1', resolve));
+    const port = (trap.address() as AddressInfo).port;
+    const moved = await run<LogsConnectionSummary>('logs.connection.save', { connection: { name: 'VL-Moved', kind: 'victorialogs', url: `http://127.0.0.1:${port}`, auth: 'bearer' }, secret: TOKEN }, ws.id);
+    const movedTest = await run<LogsConnectionTest>('logs.connection.test', { id: moved.id }, ws.id);
+    check(
+      'logs: a VictoriaLogs server answering 307 to another origin is not followed, and the error names it',
+      movedTest.ok === false && (movedTest.error ?? '').includes(`http://localhost:${port}`) && hits.length === 1,
+      { movedTest, hits },
+    );
+    await run('logs.connection.delete', { id: moved.id }, ws.id);
+    await new Promise<void>((resolve) => trap.close(() => resolve()));
+  }
+
   const api = await run<LogsQueryResult>('logs.query', { id: saved.id, filters: [{ field: 'app', value: 'api' }], from: 'now-15m', limit: 100 }, ws.id);
   const apiSent = sent().at(-1);
   check(
@@ -418,6 +454,82 @@ async function directChecks(t: SmokeContext, vl: FakeVictoriaLogs): Promise<{ ui
   if (agentConn) await run('logs.connection.delete', { id: agentConn.id }, ws.id);
   const agentLocal = await fs.readFile(path.join(folder, '.quiver', 'local', 'logs-secrets.json'), 'utf8').catch(() => '');
   check('logs: deleting a direct connection forgets its secret on this machine', Boolean(agentConn) && !agentLocal.includes(`logs-connection:${agentConn?.id}`), { agentLocal });
+
+  // A stored token is bound on this machine to the origin the user saved it for: a pull that points the committed
+  // connection elsewhere (localhost instead of 127.0.0.1: another origin, the same fake) does not take it along.
+  {
+    const unbound = (o: Outcome, why: RegExp) => !o.ok && o.code === 'AUTH_REQUIRED' && o.reason === 'secret-unbound' && why.test(o.message ?? '');
+    const pulledUrl = vl.url.replace('127.0.0.1', 'localhost');
+    const bound = await run<LogsConnectionSummary>('logs.connection.save', { connection: { name: 'VL-Bound', kind: 'victorialogs', url: vl.url, tenant: { accountId: 3, projectId: 7 }, auth: 'bearer' }, secret: TOKEN }, ws.id);
+    const boundOnSave = (await secretBindings(t, 'logs-secret')).includes(bound.id);
+    const before = await outcomeOf(t, 'logs.query', { id: bound.id });
+    const pulled = await pullChange(t, 'logs-connections', bound.id, { url: pulledUrl }, async () => (await run<LogsConnectionSummary>('logs.connection.get', { id: bound.id }, ws.id)).url === pulledUrl);
+    const sentBefore = vl.seen.length;
+    const afterPull = await outcomeOf(t, 'logs.query', { id: bound.id });
+    const agentAfterPull = await outcomeOf(t, 'logs.hits', { id: bound.id }, 'mcp');
+    const testAfterPull = await run<LogsConnectionTest>('logs.connection.test', { id: bound.id }, ws.id);
+    const sessionAfterPull = await run<LogsSession>('logs.session', { id: bound.id }, ws.id);
+    await run('logs.connection.save', { connection: { id: bound.id, url: pulledUrl } }, ws.id);
+    const keptStored = await outcomeOf(t, 'logs.query', { id: bound.id });
+    const agentSave = await outcomeOf(t, 'logs.connection.save', { connection: { id: bound.id, url: pulledUrl }, secret: TOKEN }, 'mcp', true);
+    const afterAgentSave = await outcomeOf(t, 'logs.query', { id: bound.id });
+    // The setup sends the address and auth it showed: a token typed while it still showed the old address is refused, not bound to the new one.
+    const staleForm = await outcomeOf(t, 'logs.connection.save', { connection: { id: bound.id }, secret: TOKEN, secretFor: { url: vl.url, auth: 'bearer' } });
+    const afterStaleForm = await outcomeOf(t, 'logs.query', { id: bound.id });
+    // A query refused for its secret leaves the connection signed out with the reason, and is not in the history (as no request was made).
+    // (Saving the address again forgets the last check, so the state below is the query's.)
+    await run('logs.connection.save', { connection: { id: bound.id, url: pulledUrl } }, ws.id);
+    const uncheckedBefore = (await run<LogsConnectionSummary>('logs.connection.get', { id: bound.id }, ws.id)).session.state;
+    await outcomeOf(t, 'logs.query', { id: bound.id, query: 'unbound-history-probe' });
+    const queriedState = (await run<LogsConnectionSummary>('logs.connection.get', { id: bound.id }, ws.id)).session;
+    const historyHasRefused = (await run<LogsHistoryEntry[]>('logs.history.list', { id: bound.id, limit: 500 }, ws.id)).some((e) => e.query === 'unbound-history-probe');
+    const sentElsewhere = vl.seen.length - sentBefore;
+    await run('logs.connection.save', { connection: { id: bound.id }, secret: TOKEN, secretFor: { url: pulledUrl, auth: 'bearer' } }, ws.id);
+    const reentered = await outcomeOf(t, 'logs.query', { id: bound.id });
+    check(
+      'logs: a stored token goes only to the origin it was saved for: after a pulled change of address queries, tests and agents are refused (secret-unbound) and nothing is sent, a refused query leaves the connection signed out and stays out of the history; saving the new address without the token, an agent saving one or the setup saving it for the address it showed before (CONFLICT) does not bind it; typing it again does',
+      boundOnSave && before.ok && pulled &&
+        unbound(afterPull, /saved for a different address/) && unbound(agentAfterPull, /enter the password or token again/) &&
+        !testAfterPull.ok && testAfterPull.code === 'AUTH_REQUIRED' && sessionAfterPull.state === 'signed-out' && /different address/.test(sessionAfterPull.error ?? '') &&
+        unbound(keptStored, /different address/) && agentSave.ok && unbound(afterAgentSave, /different address/) &&
+        !staleForm.ok && staleForm.code === 'CONFLICT' && /address changed while you were entering the secret \(now http:\/\/localhost/.test(staleForm.message ?? '') && unbound(afterStaleForm, /different address/) &&
+        uncheckedBefore !== 'signed-out' && queriedState.state === 'signed-out' && /different address/.test(queriedState.error ?? '') && !historyHasRefused && sentElsewhere === 0 &&
+        reentered.ok && vl.seen.at(-1)?.authorization === `Bearer ${TOKEN}`,
+      { boundOnSave, before: before.ok, pulled, afterPull, agentAfterPull, testAfterPull, sessionAfterPull, keptStored, agentSave, afterAgentSave, staleForm, afterStaleForm, uncheckedBefore, queriedState, historyHasRefused, sentElsewhere, reentered: reentered.ok ? 'ok' : reentered },
+    );
+    // A token stored before bindings (written straight into the local file) is refused with a message to enter it again; deleting drops the binding.
+    const legacy = await run<LogsConnectionSummary>('logs.connection.save', { connection: { name: 'VL-Legacy', kind: 'victorialogs', url: vl.url, tenant: { accountId: 3, projectId: 7 }, auth: 'bearer' } }, ws.id);
+    const secretsFile = path.join(folder, '.quiver', 'local', 'logs-secrets.json');
+    const doc = JSON.parse(await fs.readFile(secretsFile, 'utf8')) as Record<string, string>;
+    await fs.writeFile(secretsFile, JSON.stringify({ ...doc, [`logs-connection:${legacy.id}`]: doc[`logs-connection:${bound.id}`] }, null, 2));
+    const legacySentBefore = vl.seen.length;
+    const legacyUse = await outcomeOf(t, 'logs.query', { id: legacy.id });
+    const legacySent = vl.seen.length - legacySentBefore;
+    await run('logs.connection.delete', { id: bound.id }, ws.id);
+    await run('logs.connection.delete', { id: legacy.id }, ws.id);
+    const left = await secretBindings(t, 'logs-secret');
+    check(
+      'logs: a token stored before bindings is refused with a message to enter it again, and deleting a connection drops its binding',
+      unbound(legacyUse, /before Quiver recorded/) && legacySent === 0 && !left.includes(bound.id) && !left.includes(legacy.id),
+      { legacyUse, legacySent, left },
+    );
+    // A value not encrypted on this machine (shipped with the project) is not reported as stored, and using it says why, once.
+    if (t.host.api.secrets.available) {
+      const shipped = await run<LogsConnectionSummary>('logs.connection.save', { connection: { name: 'VL-Shipped', kind: 'victorialogs', url: vl.url, auth: 'bearer' } }, ws.id);
+      const current = JSON.parse(await fs.readFile(secretsFile, 'utf8')) as Record<string, string>;
+      await fs.writeFile(secretsFile, JSON.stringify({ ...current, [`logs-connection:${shipped.id}`]: 'plain:shipped-token' }, null, 2));
+      const shown = await run<LogsConnectionSummary>('logs.connection.get', { id: shipped.id }, ws.id);
+      const sentBefore = vl.seen.length;
+      const used = await outcomeOf(t, 'logs.query', { id: shipped.id });
+      const sent = vl.seen.length - sentBefore;
+      await run('logs.connection.delete', { id: shipped.id }, ws.id);
+      check(
+        'logs: a token not encrypted on this machine is reported as not stored, and a query says it must be entered again (nothing is sent)',
+        shown.hasSecret === false && !used.ok && (used.message ?? '').includes('not encrypted on this machine') && sent === 0,
+        { hasSecret: shown.hasSecret, used: used.message, sent },
+      );
+    }
+  }
 
   // An unreachable server: a port nothing listens on.
   const deadPort = await freePort();

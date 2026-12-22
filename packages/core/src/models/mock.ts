@@ -386,10 +386,13 @@ function samePortOwner(a: Pick<MockPortRecord, 'workspace' | 'serverId'>, b: Pic
   return a.workspace === b.workspace && a.serverId === b.serverId;
 }
 
-/** Records with `record` added, or replacing the entry of the same server. Returns the same array when nothing changed. */
+/** How many port records the machine-wide config keeps; beyond it the oldest go (a project folder can hold any number of servers). */
+export const MOCK_PORT_RECORDS_MAX = 500;
+
+/** Records with `record` added (the oldest dropped beyond `MOCK_PORT_RECORDS_MAX`), or replacing the entry of the same server. Returns the same array when nothing changed. */
 export function withPortRecord(records: MockPortRecord[], record: MockPortRecord): MockPortRecord[] {
   const index = records.findIndex((r) => samePortOwner(r, record));
-  if (index === -1) return [...records, record];
+  if (index === -1) return [...records, record].slice(-MOCK_PORT_RECORDS_MAX);
   const current = records[index];
   if (current.port === record.port && current.name === record.name) return records;
   return records.map((r, i) => (i === index ? record : r));

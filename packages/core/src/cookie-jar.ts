@@ -15,6 +15,16 @@ export interface JarCookie {
   httpOnly: boolean;
   sameSite?: string;
   createdAt: number;
+  /**
+   * Set when an agent's send (or api.cookie.set) stored it: the agent's own, not a secret of the user's, so it does
+   * not make a send carry one (`userCookies`). The user's send storing it again drops the mark; older jars have none.
+   */
+  byAgent?: boolean;
+}
+
+/** The cookies that are the user's: those no agent stored. Only these count as a secret a send carries. */
+export function userCookies<C extends Pick<JarCookie, 'byAgent'>>(cookies: C[]): C[] {
+  return cookies.filter((c) => c.byAgent !== true);
 }
 
 export interface StoreResult {
@@ -90,9 +100,11 @@ function parsedUrl(url: string): URL | null {
  * name, domain and path; one already expired (Max-Age=0, an Expires in the past) deletes it. Rejected,
  * as a browser would: a Domain the host is not inside; a Domain nobody owns outright (a single label,
  * a public suffix such as `co.uk`, a hosting platform's shared domain such as `herokuapp.com`) unless
- * it is the host itself; and a Secure cookie set over plain http, except from a loopback host.
+ * it is the host itself; and a Secure cookie set over plain http, except from a loopback host. With `byAgent` the
+ * cookies stored are marked as an agent's (`JarCookie.byAgent`), except one that replaces a cookie of the user's,
+ * which stays the user's; without it they are the user's.
  */
-export function storeCookies(jar: JarCookie[], url: string, setCookies: string[], now: number): StoreResult {
+export function storeCookies(jar: JarCookie[], url: string, setCookies: string[], now: number, options: { byAgent?: boolean } = {}): StoreResult {
   const result: StoreResult = { jar: [...jar], stored: [], deleted: [], rejected: [] };
   const target = parsedUrl(url);
   if (!target) return result;
@@ -140,6 +152,8 @@ export function storeCookies(jar: JarCookie[], url: string, setCookies: string[]
       httpOnly: parsed.httpOnly,
       ...(parsed.sameSite ? { sameSite: parsed.sameSite } : {}),
       createdAt: previous?.createdAt ?? now,
+      // A cookie that replaces one of the user's (a rolling refresh of a session) stays the user's.
+      ...(options.byAgent && (!previous || previous.byAgent === true) ? { byAgent: true } : {}),
     });
     result.stored.push(parsed.name);
   }

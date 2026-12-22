@@ -3,6 +3,7 @@ import { statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { isUncPath } from '../git-config';
 
 export interface SpawnTreeOptions {
   cwd?: string;
@@ -19,14 +20,49 @@ export interface SpawnTreeOptions {
  * its own process group, on Windows taskkill walks the tree by parent process id.
  */
 export function spawnTree(program: string, args: readonly string[], options: SpawnTreeOptions = {}): ChildProcess {
+  // A user-written command line runs in the shell as it would in the user's terminal, so cmd.exe finds a script in
+  // the task's folder (`gradlew build`) unless the user's own environment says otherwise, or the task's own env does.
+  const base = options.shell ? userExeSearchEnv(process.env) : process.env;
+  const env = options.env ? { ...withoutNames(base, Object.keys(options.env)), ...options.env } : base;
   return spawn(program, [...args], {
     cwd: options.cwd,
     stdio: options.stdio ?? ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     shell: options.shell ?? false,
     detached: process.platform !== 'win32',
-    env: options.env ? { ...process.env, ...options.env } : process.env,
+    env,
   });
+}
+
+/** Windows: when set, cmd.exe (and the program search of Node's spawn) does not look in the current folder first. */
+const NO_CWD_EXE = 'NoDefaultCurrentDirectoryInExePath';
+/** Marks NO_CWD_EXE as Quiver's own, so a Quiver started by this one (a relaunch) knows the user did not set it. */
+const NO_CWD_EXE_BY_QUIVER = 'QUIVER_SET_NO_CWD_EXE';
+
+/**
+ * At startup on Windows: no program Quiver starts by a bare name is looked for in the current folder first, which for
+ * a process started in a workspace is a folder whoever wrote the repository controls (a committed `git.exe`).
+ */
+export function hardenProgramSearch(env: NodeJS.ProcessEnv = process.env): void {
+  if (process.platform !== 'win32' || env[NO_CWD_EXE] !== undefined) return;
+  env[NO_CWD_EXE] = '1';
+  env[NO_CWD_EXE_BY_QUIVER] = '1';
+}
+
+/** The environment as the user had it before `hardenProgramSearch`, for a shell that runs a user-written command line. */
+export function userExeSearchEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (env[NO_CWD_EXE_BY_QUIVER] === undefined) return env;
+  return withoutNames(env, [NO_CWD_EXE, NO_CWD_EXE_BY_QUIVER]);
+}
+
+/**
+ * A copy of `env` without these variables. Windows names are case-insensitive, and a copy of `process.env` keeps each
+ * as it was inherited (`NODEFAULTCURRENTDIRECTORYINEXEPATH`), so there they are matched without case.
+ */
+function withoutNames(env: NodeJS.ProcessEnv, names: readonly string[]): NodeJS.ProcessEnv {
+  const fold = (name: string) => (process.platform === 'win32' ? name.toLowerCase() : name);
+  const drop = new Set(names.map(fold));
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !drop.has(fold(name))));
 }
 
 /** Stop a process spawned with `spawnTree` and everything it started. Nothing happens once it has exited, so a pid reused by another process is never signalled. */
@@ -61,23 +97,81 @@ function isFile(file: string): boolean {
   }
 }
 
+/** Windows: a fully qualified local path (`C:\x`). `\x` and `/x` are absolute to Node but mean "on the current drive". */
+function isQualifiedWindowsPath(p: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(p);
+}
+
 /**
- * The full path of a program found on PATH, or null. On Windows the PATHEXT extensions are tried first, then the
- * name as given (`git.exe`). On macOS and Linux the usual install spots a GUI app launched from the Dock does not
- * have on its PATH (`/usr/local/bin`, Homebrew, `~/.local/bin`) are searched too. Directories never match.
+ * The full path of a program found on PATH, or null. On Windows a name without one of the PATHEXT extensions is tried
+ * with each of them first, then as given; a name that has one (`git.exe`) is tried only as given. On macOS and Linux
+ * the usual install spots a GUI app launched from the Dock does not have on its PATH (`/usr/local/bin`, Homebrew,
+ * `~/.local/bin`) are searched too. Directories never match.
+ *
+ * Never a path relative to the current folder: a PATH entry that is not absolute (`.`, `bin`, an empty one, on Windows
+ * `\bin`) or on a network share is skipped, and a relative name with a folder in it (`./git`, `bin\git`) is refused,
+ * since for a process started in a workspace the current folder belongs to whoever wrote the repository. On Windows an
+ * absolute name must be fully qualified (`C:\x\git.exe`): `\git.exe` follows the current drive, and a share is not
+ * looked at.
  */
 export function whichSync(program: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  if (path.isAbsolute(program)) return isFile(program) ? program : null;
-  const dirs = (env.PATH ?? env.Path ?? '').split(path.delimiter).filter(Boolean);
-  if (process.platform !== 'win32') {
+  if (!program) return null;
+  const windows = process.platform === 'win32';
+  if (path.isAbsolute(program) || (windows && /^[a-z]:/i.test(program))) {
+    if (windows && !isQualifiedWindowsPath(program)) return null;
+    return isFile(program) ? program : null;
+  }
+  if (/[\\/]/.test(program)) return null;
+  const dirs = pathDirs(env.PATH ?? env.Path ?? '');
+  if (!windows) {
     for (const extra of ['/usr/local/bin', '/opt/homebrew/bin', path.join(os.homedir(), '.local', 'bin')]) if (!dirs.includes(extra)) dirs.push(extra);
   }
-  const exts = process.platform === 'win32' ? [...(env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean), ''] : [''];
+  const pathExt = (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean);
+  const given = path.extname(program).toLowerCase();
+  const exts = windows && !pathExt.some((ext) => ext.toLowerCase() === given) ? [...pathExt, ''] : [''];
   for (const dir of dirs) {
     for (const ext of exts) {
       const candidate = path.join(dir, program + ext);
       if (isFile(candidate)) return candidate;
     }
+  }
+  return null;
+}
+
+/**
+ * The folders of a PATH value a program may be taken from: absolute ones only, and on Windows fully qualified and not
+ * on a network share. Windows allows an entry in double quotes (`"C:\a;b"`), which may hold the separator.
+ */
+export function pathDirs(value: string, platform: NodeJS.Platform = process.platform): string[] {
+  if (platform !== 'win32') return value.split(':').filter((dir) => dir && path.posix.isAbsolute(dir));
+  const entries: string[] = [];
+  let current = '';
+  let quoted = false;
+  for (const ch of value) {
+    if (ch === '"') quoted = !quoted;
+    else if (ch === ';' && !quoted) {
+      entries.push(current);
+      current = '';
+    } else current += ch;
+  }
+  entries.push(current);
+  return entries.map((dir) => dir.trim()).filter((dir) => isQualifiedWindowsPath(dir) && !isUncPath(dir));
+}
+
+/** What Windows starts without a shell; a batch file (`.cmd`, `.bat`) would take one. */
+const SPAWNABLE = /\.(?:exe|com)$/i;
+
+/**
+ * A program on PATH that can be spawned without a shell (`whichSync` otherwise). On Windows whichSync tries PATHEXT
+ * folder by folder, so a `git.cmd` shim in an earlier folder would win over `git.exe` and then fail to start (EINVAL);
+ * `.exe` and `.com` are looked for in every folder first, and only an `.exe` or `.com` is ever the answer.
+ */
+export function whichProgram(program: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (process.platform !== 'win32') return whichSync(program, env);
+  const names = SPAWNABLE.test(program) ? [program] : [program + '.exe', program + '.com'];
+  for (const name of names) {
+    const found = whichSync(name, env);
+    if (found && SPAWNABLE.test(found)) return found;
   }
   return null;
 }

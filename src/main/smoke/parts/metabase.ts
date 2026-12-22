@@ -1,4 +1,6 @@
 import { promises as fs } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { session } from 'electron';
 import { metabasePartition } from '@quiver/core';
@@ -16,7 +18,7 @@ import type {
   MetabaseTable,
   MetabaseTestResult,
 } from '@quiver/core';
-import { definePart, until } from '../part';
+import { askedOutcome, definePart, outcomeOf, pullChange, secretBindings, until, type Outcome } from '../part';
 
 /** Every file under a folder but the `skip` folders, as text, for checks that a secret is nowhere in it. */
 async function readAll(dir: string, skip: string[] = []): Promise<string> {
@@ -55,6 +57,19 @@ export default definePart({
     const badUrl = await fail('metabase.connection.save', { connection: { id: browser.id, url: 'ftp://nowhere' } });
     const kept = await run<MetabaseConnectionSummary>('metabase.connection.get', { id: browser.id }, ws.id);
     check('metabase: a bad address is refused and the connection keeps its own', badUrl.startsWith('INVALID_INPUT') && kept.url === fakeMetabase.url && kept.name === 'Smoke Metabase', { badUrl, url: kept.url, name: kept.name });
+    // An agent pointing a browser sign-in connection elsewhere would have the user sign in there: that needs mutations.
+    {
+      const agentMove = await fail('metabase.connection.save', { connection: { id: browser.id, url: 'https://metabase.example.invalid' } }, 'mcp');
+      const agentSame = await fail('metabase.connection.save', { connection: { id: browser.id, url: fakeMetabase.url, name: 'Smoke Metabase' } }, 'mcp');
+      const plain = await run<MetabaseConnectionSummary>('metabase.connection.save', { connection: { name: 'Smoke plain http', url: 'http://metabase.example.invalid' } }, ws.id);
+      const plainSignIn = await fail('metabase.signin', { connectionId: plain.id });
+      await run('metabase.connection.delete', { id: plain.id }, ws.id);
+      check(
+        'metabase: an agent moving a browser sign-in connection to another address needs mutations (the same address does not), and a sign-in over plain http on the network is refused',
+        agentMove.startsWith('MUTATION_BLOCKED') && agentSame === 'ok' && plainSignIn.startsWith('INVALID_INPUT') && plainSignIn.includes('plain http'),
+        { agentMove, agentSame, plainSignIn },
+      );
+    }
 
     const signedOut = await run<MetabaseSession>('metabase.session', { connectionId: browser.id }, ws.id);
     const dbsOut = await host.invoke('metabase.databases', { connectionId: browser.id }, { caller: 'ui', workspaceId: ws.id });
@@ -219,6 +234,28 @@ export default definePart({
     const neither = await fail('metabase.export', { connectionId: browser.id, format: 'csv' });
     check('metabase: an export needs one source, and Excel needs a file', xlsxNoPath.startsWith('INVALID_INPUT') && both.startsWith('INVALID_INPUT') && neither.startsWith('INVALID_INPUT'), { xlsxNoPath, both, neither });
 
+    // An agent's export file: only inside the project and never under .quiver (checked with the extension added), before
+    // anything reaches Metabase and before the user is asked. The user's export to a file outside it is above.
+    {
+      const outsideBase = path.join(hooksFolder, `metabase-agent-export-${Date.now()}`);
+      const before = fakeMetabase.seen.exports.length;
+      const agentOutside = await outcomeOf(t, 'metabase.export', { connectionId: browser.id, format: 'csv', cardId: 1, path: outsideBase }, 'mcp', true);
+      const agentClimb = await outcomeOf(t, 'metabase.export', { connectionId: browser.id, format: 'csv', cardId: 1, path: '../metabase-climb' }, 'mcp', true);
+      const agentQuiver = await outcomeOf(t, 'metabase.export', { connectionId: browser.id, format: 'json', cardId: 1, path: '.quiver/metabase-connections/planted' }, 'mcp', true);
+      const askedOutside = await askedOutcome(t, 'metabase.export', { connectionId: browser.id, format: 'csv', cardId: 1, path: outsideBase });
+      const exportsRefused = fakeMetabase.seen.exports.length - before;
+      const agentInside = await outcomeOf(t, 'metabase.export', { connectionId: browser.id, format: 'csv', cardId: 1, path: 'exports/metabase-agent' }, 'mcp', true);
+      const written = (p: string) => fs.stat(p).then(() => true, () => false);
+      check(
+        'metabase: an agent export outside the project or into .quiver is refused before anything reaches Metabase or the user is asked; inside it works',
+        !agentOutside.ok && agentOutside.reason === 'path-refused' && !agentClimb.ok && agentClimb.reason === 'path-refused' && !agentQuiver.ok && agentQuiver.message?.includes('.quiver') === true &&
+          !askedOutside.ok && !askedOutside.asked && exportsRefused === 0 && !(await written(`${outsideBase}.csv`)) &&
+          agentInside.ok && (await written(path.join(folder, 'exports', 'metabase-agent.csv'))),
+        { agentOutside, agentClimb, agentQuiver, askedOutside, exportsRefused, agentInside: agentInside.ok || agentInside.message },
+      );
+      await fs.rm(path.join(folder, 'exports', 'metabase-agent.csv'), { force: true });
+    }
+
     // Tables through the query builder (MBQL): pages, order and filters, for users without native SQL. Orders has 7 rows here.
     {
       const rowsOf = (input: Record<string, unknown>) => run<DbQueryResult>('metabase.table.rows', { connectionId: browser.id, databaseId: 1, tableId: 11, ...input }, ws.id);
@@ -335,6 +372,43 @@ export default definePart({
     const refused = await fail('metabase.connection.test', { connectionId: keyed.id });
     const refusedSession = await run<MetabaseSession>('metabase.session', { connectionId: keyed.id }, ws.id);
     check('metabase: a key Metabase refuses fails the test and leaves the session signed out', refused.startsWith('AUTH_FAILED') && refusedSession.state === 'signed-out' && Boolean(refusedSession.error), { refused, refusedSession });
+    // The key (x-api-key, which fetch keeps on a cross-origin redirect) goes to the connection's own origin only.
+    {
+      const hits: string[] = [];
+      const trap = createServer((req, res) => {
+        hits.push(`${req.headers.host}${req.url}`);
+        req.resume();
+        res.writeHead(307, { location: `http://localhost:${(trap.address() as AddressInfo).port}${req.url}` }).end();
+      });
+      await new Promise<void>((resolve) => trap.listen(0, '127.0.0.1', resolve));
+      const port = (trap.address() as AddressInfo).port;
+      const moved = await run<MetabaseConnectionSummary>('metabase.connection.save', { connection: { name: 'Smoke moved', url: `http://127.0.0.1:${port}`, auth: 'apikey' } }, ws.id);
+      await run('metabase.apikey.set', { connectionId: moved.id, apiKey: fakeMetabase.apiKey }, ws.id);
+      const movedTest = await fail('metabase.connection.test', { connectionId: moved.id });
+      check(
+        'metabase: a Metabase answering 307 to another origin is not followed with the API key, and the error names it',
+        movedTest.startsWith('REQUEST_FAILED') && movedTest.includes(`http://localhost:${port}`) && hits.length === 1,
+        { movedTest, hits },
+      );
+      await run('metabase.connection.delete', { id: moved.id }, ws.id);
+      await new Promise<void>((resolve) => trap.close(() => resolve()));
+    }
+    // A key not encrypted on this machine (shipped with the project) is not reported as stored; the session says why, once.
+    if (host.api.secrets.available) {
+      const shipped = await run<MetabaseConnectionSummary>('metabase.connection.save', { connection: { name: 'Smoke shipped key', url: fakeMetabase.url, auth: 'apikey' } }, ws.id);
+      const keysFile = path.join(folder, '.quiver', 'local', 'metabase-secrets.json');
+      const keysBefore = JSON.parse(await fs.readFile(keysFile, 'utf8').catch(() => '{}')) as Record<string, string>;
+      await fs.writeFile(keysFile, JSON.stringify({ ...keysBefore, [shipped.id]: `plain:${fakeMetabase.apiKey}` }, null, 2));
+      const shown = await run<MetabaseConnectionSummary>('metabase.connection.get', { id: shipped.id }, ws.id);
+      const shippedSession = await run<MetabaseSession>('metabase.session', { connectionId: shipped.id }, ws.id);
+      await run('metabase.connection.delete', { id: shipped.id }, ws.id);
+      const keysAfter = JSON.parse(await fs.readFile(keysFile, 'utf8').catch(() => '{}')) as Record<string, string>;
+      check(
+        'metabase: an API key not encrypted on this machine is reported as not stored, the session says to enter it again, and deleting the connection removes it',
+        shown.hasApiKey === false && shippedSession.state === 'signed-out' && (shippedSession.error ?? '').includes('not encrypted on this machine') && !(shipped.id in keysAfter),
+        { hasApiKey: shown.hasApiKey, session: shippedSession, removed: !(shipped.id in keysAfter) },
+      );
+    }
     const keyCalls0 = fakeMetabase.seen.apiKeyCalls;
     const withKey = await run<MetabaseConnectionSummary>('metabase.apikey.set', { connectionId: keyed.id, apiKey: fakeMetabase.apiKey }, ws.id);
     const keyTest = await run<MetabaseTestResult>('metabase.connection.test', { connectionId: keyed.id }, ws.id);
@@ -362,6 +436,57 @@ export default definePart({
     check('metabase: clearing the key forgets it on this machine', cleared.hasApiKey === false && afterClear.startsWith('AUTH_REQUIRED'), { hasApiKey: cleared.hasApiKey, afterClear });
     // Kept with a key for the connection tab's screenshot in API-key mode.
     await run('metabase.apikey.set', { connectionId: keyed.id, apiKey: fakeMetabase.apiKey }, ws.id);
+
+    // A stored key is bound on this machine to the origin it was set for: a pull that points the committed connection
+    // elsewhere (localhost instead of 127.0.0.1: another origin, the same fake) does not take it along.
+    {
+      const unbound = (o: Outcome, why: RegExp) => !o.ok && o.code === 'AUTH_REQUIRED' && o.reason === 'secret-unbound' && why.test(o.message ?? '');
+      const pulledUrl = fakeMetabase.url.replace('127.0.0.1', 'localhost');
+      const bound = await run<MetabaseConnectionSummary>('metabase.connection.save', { connection: { name: 'Bound key', url: fakeMetabase.url, auth: 'apikey' } }, ws.id);
+      await run('metabase.apikey.set', { connectionId: bound.id, apiKey: fakeMetabase.apiKey }, ws.id);
+      const boundOnSet = (await secretBindings(t, 'metabase-secret')).includes(bound.id);
+      const before = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      const pulled = await pullChange(t, 'metabase-connections', bound.id, { url: pulledUrl }, async () => (await run<MetabaseConnectionSummary>('metabase.connection.get', { id: bound.id }, ws.id)).url === pulledUrl);
+      const callsBefore = fakeMetabase.seen.apiKeyCalls;
+      const afterPull = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      const agentAfterPull = await outcomeOf(t, 'metabase.connection.test', { connectionId: bound.id }, 'mcp');
+      const sessionAfterPull = await run<MetabaseSession>('metabase.session', { connectionId: bound.id }, ws.id);
+      await run('metabase.connection.save', { connection: { id: bound.id, url: pulledUrl } }, ws.id);
+      const keptStored = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      const agentSet = await outcomeOf(t, 'metabase.apikey.set', { connectionId: bound.id, apiKey: fakeMetabase.apiKey }, 'mcp', true);
+      const afterAgentSet = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      // The tab sends the address it showed: a key typed while it still showed the old one is refused, not bound to the new one.
+      const staleForm = await outcomeOf(t, 'metabase.apikey.set', { connectionId: bound.id, apiKey: fakeMetabase.apiKey, forUrl: fakeMetabase.url });
+      const afterStaleForm = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      const sentElsewhere = fakeMetabase.seen.apiKeyCalls - callsBefore;
+      await run('metabase.apikey.set', { connectionId: bound.id, apiKey: fakeMetabase.apiKey, forUrl: pulledUrl }, ws.id);
+      const reentered = await outcomeOf(t, 'metabase.databases', { connectionId: bound.id });
+      check(
+        'metabase: a stored API key goes only to the origin it was set for: after a pulled change of address calls, by the UI or an agent, are refused (secret-unbound) and nothing is sent; saving the new address, an agent setting the key or the tab setting it for the address it showed before (CONFLICT) does not bind it; setting it again does',
+        boundOnSet && before.ok && pulled &&
+          unbound(afterPull, /saved for a different address/) && unbound(agentAfterPull, /enter the API key again/) && sessionAfterPull.state === 'signed-out' && /different address/.test(sessionAfterPull.error ?? '') &&
+          unbound(keptStored, /different address/) && agentSet.ok && unbound(afterAgentSet, /different address/) &&
+          !staleForm.ok && staleForm.code === 'CONFLICT' && /address changed while you were entering the secret \(now http:\/\/localhost/.test(staleForm.message ?? '') && unbound(afterStaleForm, /different address/) && sentElsewhere === 0 &&
+          reentered.ok && fakeMetabase.seen.apiKeyCalls > callsBefore,
+        { boundOnSet, before: before.ok, pulled, afterPull, agentAfterPull, sessionAfterPull, keptStored, agentSet, afterAgentSet, staleForm, afterStaleForm, sentElsewhere, reentered: reentered.ok ? 'ok' : reentered },
+      );
+      // A key stored before bindings (written straight into the local file) is refused with a message to set it again; deleting drops the binding.
+      const legacy = await run<MetabaseConnectionSummary>('metabase.connection.save', { connection: { name: 'Legacy key', url: fakeMetabase.url, auth: 'apikey' } }, ws.id);
+      const secretsFile = path.join(folder, '.quiver', 'local', 'metabase-secrets.json');
+      const doc = JSON.parse(await fs.readFile(secretsFile, 'utf8')) as Record<string, string>;
+      await fs.writeFile(secretsFile, JSON.stringify({ ...doc, [legacy.id]: doc[bound.id] }, null, 2));
+      const legacyCalls = fakeMetabase.seen.apiKeyCalls;
+      const legacyUse = await outcomeOf(t, 'metabase.databases', { connectionId: legacy.id });
+      const legacySent = fakeMetabase.seen.apiKeyCalls - legacyCalls;
+      await run('metabase.connection.delete', { id: bound.id }, ws.id);
+      await run('metabase.connection.delete', { id: legacy.id }, ws.id);
+      const left = await secretBindings(t, 'metabase-secret');
+      check(
+        'metabase: a key stored before bindings is refused with a message to set it again, and deleting a connection drops its binding',
+        unbound(legacyUse, /before Quiver recorded/) && legacySent === 0 && !left.includes(bound.id) && !left.includes(legacy.id),
+        { legacyUse, legacySent, left },
+      );
+    }
 
     // Agents over MCP: reads and read-only SQL pass, writes and anything that changes state are refused.
     {

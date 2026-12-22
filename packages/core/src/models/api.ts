@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { newId, nowIso } from '../ids';
+import { usesVariables } from '../variables';
 
 export const HttpMethodSchema = z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 export type HttpMethod = z.infer<typeof HttpMethodSchema>;
@@ -381,6 +382,20 @@ export interface ApiRun {
   items: ApiRunItem[];
   passed: number;
   failed: number;
+}
+
+/**
+ * The `{{variable}}` names a request puts on the wire: its URL, enabled params and headers, auth and the body of its
+ * type (a form's file fields with their file name and content type). Its name, description, checks, captures and
+ * disabled rows send nothing, so they are left out. Only the request given is read: pass it with what it inherits
+ * from its collection already merged in (and before its variables are resolved), or those are missed.
+ */
+export function requestWireVariables(request: Pick<ApiRequest, 'url' | 'params' | 'headers' | 'body' | 'auth'>): Set<string> {
+  const rows = (list: { key: string; value: string; enabled: boolean; fileName?: string; contentType?: string }[] = []) =>
+    list.filter((r) => r.enabled).map((r) => [r.key, r.value, r.fileName, r.contentType]);
+  const b = request.body;
+  const body = b.type === 'urlencoded' || b.type === 'form' ? rows(b.fields) : b;
+  return usesVariables([request.url, rows(request.params), rows(request.headers), request.auth, body]);
 }
 
 export function keyValue(key = '', value = '', enabled = true): KeyValue {

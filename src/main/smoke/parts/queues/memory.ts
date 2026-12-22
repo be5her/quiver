@@ -46,6 +46,21 @@ const section: SmokeSection = async ({ host, check, run, ws, folder, rpc, toolNa
     check('queues: secret events are announced', queueEvents('connections').some((e) => (e.payload as HostEvents['queues.changed']).connectionId === kafka.id));
     const renamed = await run<Summary>('queues.connection.save', { connection: { id: kafka.id, name: 'smoke kafka 2' } }, ws.id);
     check('queues: a save changes only the fields it names and keeps the secrets', renamed.name === 'smoke kafka 2' && renamed.sasl === 'plain' && renamed.username === 'smoke' && renamed.secrets.join() === 'password', renamed);
+    // A secret not encrypted on this machine (shipped with the project) is not reported as stored; using it says why, once.
+    if (host.api.secrets.available) {
+      const shipped = await run<Summary>('queues.connection.save', { connection: { name: 'smoke kafka shipped', kind: 'kafka', brokers: ['127.0.0.1:1'], sasl: 'plain', username: 'smoke' } }, ws.id);
+      const secretsPath = path.join(localDir, 'queues-secrets.json');
+      const doc = JSON.parse(await fs.readFile(secretsPath, 'utf8').catch(() => '{}')) as Record<string, Record<string, string>>;
+      await fs.writeFile(secretsPath, JSON.stringify({ ...doc, [shipped.id]: { password: 'plain:shipped-pass' } }, null, 2));
+      const shown = await run<Summary>('queues.connection.get', { id: shipped.id }, ws.id);
+      const tested = await run<{ ok: boolean; message: string }>('queues.connection.test', { id: shipped.id }, ws.id);
+      await run('queues.connection.delete', { id: shipped.id }, ws.id);
+      check(
+        'queues: a secret not encrypted on this machine is reported as not stored, and a test says it must be entered again',
+        shown.secrets.length === 0 && !tested.ok && tested.message.includes('not encrypted on this machine'),
+        { secrets: shown.secrets, tested },
+      );
+    }
     check(
       'queues: a URL carrying a user or password is refused',
       (await fail('queues.connection.save', { connection: { kind: 'rabbit', managementUrl: 'http://guest:guest@localhost:15672' } })) === 'INVALID_INPUT',

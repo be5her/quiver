@@ -50,7 +50,7 @@ async function fastForward(root: string, b: BranchTracking): Promise<string> {
     if (state.operation) throw new QuiverError('INVALID_INPUT', `a ${state.operation} is in progress${b.current ? '' : ` in the worktree at ${where}`}; finish or abort it first`);
     // The list was read before the fetch; had the worktree switched to another branch since, the merge would move that one.
     if (state.branch !== b.name) throw new QuiverError('INVALID_INPUT', `${where} has switched to ${state.branch ?? 'a detached HEAD'} since; pull again`);
-    return local.output(await local.git(where, ['merge', '--ff-only', upstream.ref], { env: local.NO_EDITOR_ENV }));
+    return local.output(await local.git(where, ['merge', '--ff-only', upstream.ref]));
   }
   return local.output(await local.git(root, ['fetch', '--no-tags', '--no-prune', '.', `${upstream.ref}:refs/heads/${b.name}`]));
 }

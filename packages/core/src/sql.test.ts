@@ -1,5 +1,33 @@
 import { describe, expect, it } from 'vitest';
-import { SQL_ACTIONS, buildTableEdits, classifyStatement, coerceCellInput, isSelectLike, parseRedisCommands, redisCommandAction, redisCommandIsReadOnly, redisCommandsAction, scriptAction, scriptIsReadOnly, splitStatementRanges, splitStatements, sqlLiteral, statementAction, statementAt, stripComments, tableEditsAction, wrapForPage } from './sql';
+import {
+  LEXINGS,
+  SQL_ACTIONS,
+  assertOneStatement,
+  buildTableEdits,
+  classifyStatement,
+  coerceCellInput,
+  isSelectLike,
+  parseRedisCommands,
+  redisCommandAction,
+  redisCommandIsReadOnly,
+  redisCommandsAction,
+  scriptAction,
+  scriptIsReadOnly,
+  splitStatementRanges,
+  splitStatements,
+  sqlLiteral,
+  sqliteFileStatement,
+  statementAction,
+  statementAt,
+  stripComments,
+  tableEditsAction,
+  tableFilterClause,
+  tableFilterIsRead,
+  tableFilterProblem,
+  tokenStatements,
+  tokenizeSql,
+  wrapForPage,
+} from './sql';
 
 describe('splitStatements', () => {
   it('splits on semicolons outside strings and comments', () => {
@@ -239,8 +267,6 @@ describe('actions for agent rules', () => {
   it('keeps ordinary reads select', () => {
     for (const sql of [
       "SELECT 'it''s; fine', \"col\" FROM t WHERE a = 'x;y' -- trailing; comment",
-      'SELECT * FROM t WHERE id = 1 FOR UPDATE',
-      'SELECT * FROM t FOR NO KEY UPDATE',
       "SELECT replace(name, 'a', 'b') FROM t",
       'SELECT `a`, [b] FROM t',
       'SELECT $1::int',
@@ -279,5 +305,294 @@ describe('actions for agent rules', () => {
     expect(tableEditsAction([{ kind: 'insert' }, { kind: 'insert' }])).toBe('insert');
     expect(tableEditsAction([{ kind: 'delete' }])).toBe('delete');
     expect(tableEditsAction([{ kind: 'update' }, { kind: 'delete' }])).toBe('mixed');
+  });
+});
+
+describe('functions a read must not call', () => {
+  it('sees a function named by a quoted identifier, schema-qualified or not, in any case', () => {
+    for (const sql of [
+      'SELECT "pg_terminate_backend"(42)',
+      'SELECT pg_catalog."lo_export"(1, \'/tmp/x\')',
+      'SELECT "pg_catalog"."lo_export"(1, \'/tmp/x\')',
+      "SELECT `load_file`('/etc/passwd')",
+      "SELECT [writefile]('x', 'y')",
+      'SELECT "PG_SLEEP"(10)',
+      'SELECT * FROM t WHERE "pg_sleep" (10) IS NULL',
+      'SELECT U&"pg\\005fsleep"(10)',
+    ]) {
+      expect([sql, scriptAction(sql)]).toEqual([sql, 'other']);
+    }
+    // A quoted name that is no call, or calls nothing that writes, is still a read.
+    for (const sql of ['SELECT "pg_sleep" FROM t', 'SELECT `sleep`, [load_file] FROM t', 'SELECT "lower"(name) FROM t']) {
+      expect([sql, scriptAction(sql)]).toEqual([sql, 'select']);
+    }
+  });
+
+  it('counts every server-side file, lock, sleep and admin function as other', () => {
+    const names = [
+      // PostgreSQL
+      'pg_read_file', 'pg_read_binary_file', 'pg_ls_dir', 'pg_ls_logdir', 'pg_ls_waldir', 'pg_ls_tmpdir', 'pg_ls_archive_statusdir', 'pg_stat_file',
+      'lo_get', 'loread', 'lo_open', 'lo_write', 'lowrite', 'lo_close',
+      'dblink_connect_u', 'dblink_open', 'dblink_fetch', 'dblink_close', 'dblink_disconnect', 'dblink_get_result', 'dblink_cancel_query',
+      'pg_advisory_lock', 'pg_advisory_xact_lock', 'pg_try_advisory_lock', 'pg_advisory_unlock', 'pg_advisory_unlock_all',
+      'pg_sleep', 'pg_sleep_for', 'pg_sleep_until',
+      'pg_logical_slot_get_changes', 'pg_logical_slot_get_binary_changes', 'pg_replication_slot_advance', 'pg_export_snapshot', 'pg_backup_start', 'pg_backup_stop',
+      'pg_stat_reset_single_table_counters', 'pg_stat_reset_single_function_counters', 'pg_stat_reset_slru', 'pg_stat_reset_replication_slot', 'pg_file_sync', 'setseed',
+      // MySQL
+      'load_file', 'get_lock', 'release_lock', 'release_all_locks', 'sleep', 'benchmark', 'sys_exec', 'sys_eval', 'wait_for_executed_gtid_set', 'master_pos_wait', 'source_pos_wait',
+      // SQLite
+      'writefile', 'readfile',
+    ];
+    for (const name of names) {
+      expect([name, scriptAction(`SELECT ${name}(1)`), scriptAction(`SELECT * FROM t WHERE ${name.toUpperCase()} (1) IS NOT NULL`), scriptAction(`SELECT pg_catalog."${name}"(1)`)]).toEqual([name, 'other', 'other', 'other']);
+    }
+    // In a read with another verb too, which MySQL evaluates (SHOW … WHERE).
+    expect(scriptAction('SHOW TABLES WHERE sleep(10)')).toBe('other');
+    expect(scriptAction('SELECT sleep_count FROM t')).toBe('select');
+  });
+
+  it('counts a MySQL user-variable assignment as other, and keeps named arguments a read', () => {
+    expect(scriptAction('SELECT @a := 1')).toBe('other');
+    expect(scriptAction('SELECT @a:=id FROM t')).toBe('other');
+    expect(scriptAction("SELECT * FROM t WHERE (@`x` := 'y') IS NOT NULL")).toBe('other');
+    expect(scriptAction('SELECT make_interval(days := 10)')).toBe('select');
+    expect(scriptAction('SELECT 1::int')).toBe('select');
+    // The same action as SELECT … INTO @a.
+    expect(scriptAction('SELECT 1 INTO @a')).toBe(scriptAction('SELECT @a := 1'));
+  });
+});
+
+describe('the table browser filter', () => {
+  it('lets a balanced expression through, strings holding ) and -- included', () => {
+    for (const where of ["name = 'a)b'", "note = '-- not a comment'", '(a = 1) OR (b = 2)', "name = 'x;y'", '"we(ird" = 1', "note LIKE '%/*%'", 'id IN (SELECT id FROM t WHERE x = 1)', "`a)` = 1"]) {
+      for (const kind of ['mysql', 'postgres', 'sqlite'] as const) {
+        if (kind !== 'mysql' && where.startsWith('`')) continue;
+        expect([kind, where, tableFilterProblem(kind, where)]).toEqual([kind, where, null]);
+      }
+    }
+    expect(tableFilterClause('sqlite', "  name = 'Ada'  ")).toBe(" WHERE (name = 'Ada')");
+    expect(tableFilterClause('postgres', '   ')).toBe('');
+    expect(tableFilterClause('mysql', null)).toBe('');
+    // PostgreSQL's # operators are not MySQL comments there.
+    expect(tableFilterProblem('postgres', "data #>> '{a}' = 'x'")).toBeNull();
+  });
+
+  it('refuses a filter that could end the parenthesis, comment out what follows or add a statement', () => {
+    const cases: [kind: 'mysql' | 'postgres' | 'sqlite', where: string][] = [
+      ['sqlite', '1=1 --'],
+      ['postgres', '1=1 -- x'],
+      ['mysql', '1=1 # x'],
+      ['sqlite', '1=1 /* x */'],
+      ['sqlite', 'a = 1) OR (1 = 1'],
+      ['postgres', '(a = 1'],
+      ['postgres', 'true; DELETE FROM users'],
+      ['sqlite', "name = 'open"],
+      ['sqlite', '"open = 1'],
+      ['postgres', 'a = $$x'],
+      ['sqlite', 'a = 1 /* open'],
+      // A backslash before a quote, read with and without backslash escapes.
+      ['mysql', "name = 'x' -- y"],
+      ['postgres', "name = '\\' --'"],
+      ['sqlite', 'a = 1\u0000) ; DELETE FROM t'],
+    ];
+    for (const [kind, where] of cases) {
+      expect([kind, where, tableFilterProblem(kind, where) !== null]).toEqual([kind, where, true]);
+      expect(() => tableFilterClause(kind, where)).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }));
+    }
+  });
+
+  it('takes a filter for a read only when the composed statement is one select in every lexing', () => {
+    for (const where of ['id = 1', "name = 'it''s'", 'id IN (SELECT id FROM t)', "data #>> '{a}' = 'x'", 'lower(name) = \'ada\'']) {
+      expect([where, tableFilterIsRead(where)]).toEqual([where, true]);
+      const sql = `SELECT 1 FROM t WHERE (${where})`;
+      expect(LEXINGS.map((lex) => tokenStatements(tokenizeSql(sql, lex)).length)).toEqual(LEXINGS.map(() => 1));
+    }
+    for (const where of [
+      'true; DELETE FROM users; --',
+      "a = '\\'; DELETE FROM t; --'",
+      '1 = 1) ; DROP TABLE t; SELECT (1',
+      '"pg_sleep"(10) IS NULL',
+      'pg_catalog."pg_read_file"(\'/etc/passwd\') IS NOT NULL',
+      "`load_file`('/etc/passwd') IS NOT NULL",
+      '(@x := 1) = 1',
+      'id IN (WITH d AS (DELETE FROM t RETURNING id) SELECT id FROM d)',
+      'nextval(\'s\') > 0',
+    ]) {
+      expect([where, tableFilterIsRead(where)]).toEqual([where, false]);
+    }
+  });
+
+  it('reads the user filter as the server does by default, and an agent filter in every lexing of its engine only', () => {
+    // Quiver's own "Filter by value" and "Follow" build these with sqlLiteral.
+    const pgBackslash = `col = ${sqlLiteral('postgres', 'foo\\')}`;
+    expect(pgBackslash).toBe("col = 'foo\\'");
+    for (const [kind, where] of [
+      ['postgres', pgBackslash],
+      ['postgres', "col = 'a\\''b'"],
+      ['mysql', "name = 'it\\'s'"],
+      ['mysql', `name = ${sqlLiteral('mysql', 'it\'s \\')}`],
+    ] as const) {
+      expect([kind, where, tableFilterProblem(kind, where)]).toEqual([kind, where, null]);
+      expect(tableFilterClause(kind, where)).toBe(` WHERE (${where})`);
+      // An agent's must suit every setting of the server.
+      expect([kind, where, tableFilterProblem(kind, where, { strict: true }) !== null]).toEqual([kind, where, kind === 'postgres' || where.includes("'it\\'s'")]);
+    }
+    // A $$ string is one to both PostgreSQL lexings; how MySQL would read it does not matter there.
+    expect(tableFilterIsRead('a = $$x;y$$', 'postgres')).toBe(true);
+    expect(tableFilterProblem('postgres', 'a = $$x;y$$', { strict: true })).toBeNull();
+    expect(tableFilterIsRead('a = $$x;y$$')).toBe(false);
+    expect(tableFilterIsRead("name = 'it\\'s'", 'mysql')).toBe(true);
+  });
+
+  it('matches a dollar-quote tag of any length', () => {
+    const T = '$' + 'a'.repeat(63) + '$';
+    expect(tableFilterIsRead(`${T}'${T} IS NOT NULL AND pg_sleep(5) IS NOT NULL AND ${T}'${T} IS NOT NULL`)).toBe(false);
+    expect(tableFilterIsRead(`${T}'${T} IS NOT NULL AND pg_sleep(5) IS NOT NULL AND ${T}'${T} IS NOT NULL`, 'postgres')).toBe(false);
+    expect(tableFilterProblem('postgres', `${T}'${T} IS NOT NULL) -- '`)).not.toBeNull();
+    expect(tableFilterProblem('postgres', `${T}'${T} IS NOT NULL) -- '`, { strict: true })).not.toBeNull();
+    expect(scriptAction(`SELECT ${T}'${T}; DELETE FROM users; SELECT ${T}'${T}`)).toBe('delete');
+    const long = '$' + 'b'.repeat(500) + '$';
+    expect(tokenizeSql(`SELECT ${long}x;y${long}`, LEXINGS[2]).filter((t) => t.kind === 'string')).toHaveLength(1);
+  });
+
+  it('takes any U&"…" identifier in a read for a write', () => {
+    expect(scriptAction(`SELECT * FROM t WHERE U&"pg_!0073leep" UESCAPE '!'(5) IS NULL`)).toBe('other');
+    expect(tableFilterIsRead(`U&"pg_!0073leep" UESCAPE '!'(5) IS NULL`, 'postgres')).toBe(false);
+    expect(scriptAction('SELECT U&"d\\0061ta" FROM t')).toBe('other');
+    expect(scriptAction("SELECT U&'d\\0061ta'")).toBe('select');
+  });
+
+  it('takes := for an assignment unless it is a PostgreSQL named argument', () => {
+    expect(tableFilterIsRead('(@a.b := 1) = 1')).toBe(false);
+    expect(tableFilterIsRead('(@a.b := 1) = 1', 'mysql')).toBe(false);
+    expect(scriptAction('SELECT @a.b := 1')).toBe('other');
+    expect(scriptAction('SELECT f(1, @x := 2)')).toBe('other');
+    expect(scriptAction('SELECT make_interval(days := 10)')).toBe('select');
+    expect(scriptAction('SELECT make_interval(years := 1, days := 10)')).toBe('select');
+  });
+
+  it('takes a row lock in a read for a write, also in a subquery', () => {
+    for (const sql of [
+      'SELECT * FROM t FOR UPDATE',
+      'SELECT * FROM t FOR NO KEY UPDATE',
+      'SELECT * FROM t FOR SHARE',
+      'SELECT * FROM t FOR KEY SHARE SKIP LOCKED',
+      'SELECT * FROM t LOCK IN SHARE MODE',
+      'WITH x AS (SELECT * FROM t FOR UPDATE) SELECT * FROM x',
+    ]) {
+      expect([sql, scriptAction(sql)]).toEqual([sql, 'other']);
+    }
+    expect(tableFilterIsRead('EXISTS (SELECT 1 FROM users FOR UPDATE)')).toBe(false);
+    expect(tableFilterIsRead('EXISTS (SELECT 1 FROM users FOR UPDATE)', 'postgres')).toBe(false);
+    expect(scriptAction("SELECT substring(name FROM 1 FOR 2) FROM t")).toBe('select');
+  });
+
+  it('ends a number where a valid one ends, so a keyword right after it is seen', () => {
+    expect(scriptAction("SELECT 1INTO OUTFILE '/tmp/x'")).toBe('other');
+    expect(scriptAction('SELECT 1INTO new_tbl FROM t')).toBe('ddl');
+    expect(scriptAction('SELECT 1.5e3, 0x1F, 0b101, 2E-4 FROM t')).toBe('select');
+    expect(tokenizeSql('1.5e+3INTO 0xFFINTO 0b1INTO', LEXINGS[2]).map((t) => t.text)).toEqual(['0', 'INTO', '0', 'INTO', '0', 'INTO']);
+    expect(tokenizeSql('1ELSE', LEXINGS[2]).map((t) => t.text)).toEqual(['0', 'ELSE']);
+  });
+
+  it('reads MySQL executable comments as code, and -- as a comment there only before whitespace', () => {
+    expect(scriptAction('SELECT 1 /*!50000 , SLEEP(5) */')).toBe('other');
+    expect(scriptAction('SELECT 1 /*! , SLEEP(5) */')).toBe('other');
+    expect(scriptAction("SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */")).toBe('other');
+    expect(scriptAction('SELECT 1 /* , SLEEP(5) */')).toBe('select');
+    expect(scriptAction('SELECT 1--1 + SLEEP(5)')).toBe('other');
+    expect(scriptAction('SELECT 1 -- + SLEEP(5)')).toBe('select');
+    expect(tokenizeSql('SELECT 1--1', LEXINGS[0]).map((t) => t.text)).toEqual(['SELECT', '0', '-', '-', '0']);
+    expect(tokenizeSql('SELECT 1--1', LEXINGS[2]).map((t) => t.text)).toEqual(['SELECT', '0']);
+    expect(tableFilterProblem('mysql', 'a = 1 /*!50000 OR 1 = 1 */')).not.toBeNull();
+  });
+
+  it('keeps a plain EXPLAIN a read, whatever it explains, and judges an EXPLAIN ANALYZE by what it runs', () => {
+    expect(scriptAction('EXPLAIN SELECT pg_sleep(1)')).toBe('select');
+    expect(scriptAction("EXPLAIN SELECT nextval('s')")).toBe('select');
+    expect(scriptAction('EXPLAIN SELECT * FROM t FOR UPDATE')).toBe('select');
+    expect(scriptAction('EXPLAIN ANALYZE SELECT pg_sleep(1)')).toBe('other');
+    expect(scriptAction("EXPLAIN (ANALYZE) SELECT nextval('s')")).toBe('other');
+    expect(scriptAction('SELECT pg_sleep(1)')).toBe('other');
+  });
+
+  it('knows the further writing functions', () => {
+    for (const name of [
+      'pg_advisory_lock_shared', 'pg_advisory_xact_lock_shared', 'pg_try_advisory_lock_shared', 'pg_try_advisory_xact_lock', 'pg_try_advisory_xact_lock_shared', 'pg_advisory_unlock_shared',
+      'pg_start_backup', 'pg_stop_backup', 'lo_truncate64', 'pg_ls_logicalmapdir', 'pg_ls_logicalsnapdir', 'pg_ls_replslotdir',
+      'pg_replication_origin_session_setup', 'pg_replication_origin_session_reset', 'pg_replication_origin_advance', 'pg_replication_origin_xact_setup', 'pg_replication_origin_xact_reset',
+      'pg_log_backend_memory_contexts', 'wait_until_sql_thread_after_gtids', 'service_get_write_locks', 'service_get_read_locks', 'service_release_locks',
+    ]) {
+      expect([name, scriptAction(`SELECT ${name}(1)`), tableFilterIsRead(`${name}(1) IS NOT NULL`)]).toEqual([name, 'other', false]);
+    }
+  });
+
+  it('refuses a composed statement that is more than one', () => {
+    expect(() => assertOneStatement('sqlite', 'SELECT * FROM t WHERE (1); DELETE FROM t')).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }));
+    // One statement by MySQL's default reading; the other reading (NO_BACKSLASH_ESCAPES) is what an agent's filter
+    // is also held to, and the driver runs a single statement whatever the server reads.
+    expect(() => assertOneStatement('mysql', "SELECT * FROM t WHERE (a = '\\'; DELETE FROM t; -- ')")).not.toThrow();
+    expect(tableFilterIsRead("a = '\\'; DELETE FROM t; -- '", 'mysql')).toBe(false);
+    expect(() => assertOneStatement('postgres', "SELECT * FROM t WHERE (a = ';') LIMIT 1")).not.toThrow();
+  });
+});
+
+describe('SQLite statements that reach other files', () => {
+  it('finds ATTACH and VACUUM INTO, also among other statements and under EXPLAIN', () => {
+    expect(sqliteFileStatement("ATTACH DATABASE '/outside.db' AS x")).toBe('attach');
+    expect(sqliteFileStatement("attach '/outside.db' as x")).toBe('attach');
+    expect(sqliteFileStatement("SELECT 1; ATTACH 'x.db' AS y")).toBe('attach');
+    expect(sqliteFileStatement("EXPLAIN QUERY PLAN ATTACH 'x.db' AS y")).toBe('attach');
+    expect(sqliteFileStatement("/* c */ VACUUM INTO '/tmp/copy.db'")).toBe('vacuum-into');
+    expect(sqliteFileStatement("VACUUM main INTO 'copy.db'")).toBe('vacuum-into');
+    // A comment one engine reads and SQLite does not cannot hide one.
+    expect(sqliteFileStatement("SELECT 1 # x\n; ATTACH 'x.db' AS y")).toBe('attach');
+  });
+
+  it('finds PRAGMA temp_store_directory, which points SQLite at any folder', () => {
+    expect(sqliteFileStatement("PRAGMA temp_store_directory = '/tmp/elsewhere'")).toBe('temp-store-directory');
+    expect(sqliteFileStatement("SELECT 1; pragma main.TEMP_STORE_DIRECTORY('/x')")).toBe('temp-store-directory');
+    expect(sqliteFileStatement(`PRAGMA "temp_store_directory" = '/x'`)).toBe('temp-store-directory');
+    expect(sqliteFileStatement("PRAGMA data_store_directory = '/x'")).toBe('temp-store-directory');
+    expect(sqliteFileStatement('PRAGMA temp_store = 2')).toBeNull();
+  });
+
+  it('leaves everything else alone', () => {
+    for (const sql of ['VACUUM', 'SELECT attach FROM t', "SELECT 'ATTACH DATABASE x AS y'", '-- ATTACH x\nSELECT 1', 'DETACH DATABASE x', 'SELECT * FROM t WHERE into_x = 1']) {
+      expect([sql, sqliteFileStatement(sql)]).toEqual([sql, null]);
+    }
+  });
+});
+
+describe('readings a third review found', () => {
+  it('reads a MySQL executable comment both ways, so code hidden behind one is seen', () => {
+    for (const sql of ["SELECT 1--1 /*M! ' */ INTO OUTFILE '/tmp/pwn' -- '", "SELECT 1--1 /*!99999 ' */ INTO OUTFILE '/tmp/pwn' -- '", "SELECT 1--1 /*M! ' */ , SLEEP(5) -- '"]) {
+      expect(scriptAction(sql)).not.toBe('select');
+    }
+  });
+
+  it('takes DESCRIBE and DESC with ANALYZE for the statement they run, and EXPLAIN INTO for a write', () => {
+    expect(scriptAction('DESCRIBE ANALYZE UPDATE t1 JOIN t2 ON t1.id = t2.id SET t1.a = 1')).toBe('update');
+    expect(scriptAction('DESC ANALYZE DELETE t1 FROM t1 JOIN t2 ON t1.id = t2.id')).toBe('delete');
+    expect(scriptAction('EXPLAIN FORMAT=JSON INTO @plan SELECT 1')).toBe('other');
+    expect(scriptAction('DESCRIBE users')).toBe('select');
+    expect(scriptAction('EXPLAIN SELECT 1')).toBe('select');
+  });
+
+  it('knows the pragmas that write without a value, and a pragma named by a string', () => {
+    for (const sql of ['PRAGMA optimize', 'PRAGMA wal_checkpoint', 'PRAGMA main.incremental_vacuum', "PRAGMA 'optimize'"]) expect(scriptAction(sql)).toBe('other');
+    expect(scriptAction('PRAGMA table_info')).toBe('select');
+    for (const sql of ["PRAGMA 'temp_store_directory' = '/x'", "PRAGMA 'temp_store_directory'('/x')", "PRAGMA 'data_store_directory' = '/x'"]) expect(sqliteFileStatement(sql)).toBe('temp-store-directory');
+    expect(sqliteFileStatement("PRAGMA table_info('users')")).toBeNull();
+  });
+
+  it('refuses the further waiting and replication functions in a read', () => {
+    for (const call of ["MASTER_GTID_WAIT('0-1-9', 60)", 'pg_wal_replay_pause()', "gin_clean_pending_list('idx')", "brin_summarize_new_values('idx')"]) expect(scriptAction(`SELECT ${call}`)).toBe('other');
+  });
+
+  it('counts the statements of a composed filter by the server default reading', () => {
+    expect(() => assertOneStatement('postgres', `SELECT * FROM "t" WHERE (path = 'C:\\dir\\' AND note = 'a;b') LIMIT 1`)).not.toThrow();
+    expect(() => assertOneStatement('mysql', "SELECT * FROM `t` WHERE (name = 'it\\'s' AND note = 'a;b') LIMIT 1")).not.toThrow();
+    expect(() => assertOneStatement('postgres', 'SELECT 1; SELECT 2')).toThrow();
   });
 });

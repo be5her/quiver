@@ -52,6 +52,26 @@ export class CliAccess {
     }
   }
 
+  /**
+   * Remove an endpoint file a run that is gone left behind (a crash, a kill), so no command line reads a port that
+   * another process may take. Only when its pid is certainly not running (ESRCH): a live pid, ours or another
+   * Quiver's, or one we may not signal (EPERM), keeps its file. The health proof covers a pid reused since.
+   */
+  async cleanStale(): Promise<void> {
+    let pid: unknown;
+    try {
+      pid = (JSON.parse(await fs.readFile(this.endpointFile, 'utf8')) as Partial<CliEndpointInfo>).pid;
+    } catch {
+      return;
+    }
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ESRCH') await fs.rm(this.endpointFile, { force: true }).catch(() => {});
+    }
+  }
+
   /** Remove the endpoint file, unless another Quiver sharing this user data folder has written its own since. */
   async withdraw(): Promise<void> {
     try {
@@ -74,7 +94,7 @@ export async function runCliRequest(host: Host, request: CliRequest, signal?: Ab
   let workspaceId: string | null = null;
   if (entry.command.scope === 'workspace') {
     try {
-      const workspace = await host.resolveWorkspace(request.workspace ?? null);
+      const workspace = await host.resolveWorkspace(request.workspace ?? null, { trusted: true });
       if (!workspace) return { ok: false, error: { code: 'NO_WORKSPACE', message: `Command "${request.command}" needs a workspace: pass --workspace <folder> or run it inside the project` } };
       workspaceId = workspace.id;
     } catch (err) {

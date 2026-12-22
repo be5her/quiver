@@ -3,6 +3,7 @@ import { request } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { CLI_PATH, CLI_TOKEN_HEADER, appDataFolder } from '@quiver/core';
+import { cliHealthProven, newCliChallenge, validCliPort } from '@quiver/core/node';
 import type { CliOutcome } from '@quiver/mcp';
 import { CLI_ENDPOINT_FILE, CLI_TOKEN_FILE, type CliEndpointInfo } from '../main/cli-files';
 
@@ -44,12 +45,23 @@ export async function connect(userDataDir: string): Promise<Transport> {
   } catch {
     throw new UnreachableError(notRunning);
   }
+  // A file left by a crash may name a port another process has taken since: nothing goes there until the server
+  // proves, for a fresh challenge, that it holds this run's token (cliHealthProof); the token itself never crosses.
+  if (!validCliPort(info?.port)) throw new UnreachableError(notRunning);
   const base = `http://127.0.0.1:${info.port}`;
+  const challenge = newCliChallenge();
+  let health: { name?: unknown; proof?: unknown };
   try {
-    const health = (await (await fetch(`${base}/health`, { signal: AbortSignal.timeout(3000) })).json()) as { name?: string };
+    // Never followed elsewhere: only the server on that port may answer for it.
+    health = (await (await fetch(`${base}/health?challenge=${challenge}`, { signal: AbortSignal.timeout(3000), redirect: 'error' })).json()) as { name?: unknown; proof?: unknown };
     if (health.name !== 'quiver') throw new Error('not Quiver');
   } catch {
     throw new UnreachableError(notRunning);
+  }
+  if (!cliHealthProven(health.proof, token, challenge)) {
+    throw new UnreachableError(
+      `What answers on port ${info.port}, which ${path.join(userDataDir, CLI_ENDPOINT_FILE)} names, could not prove it is the Quiver that wrote the command line token, so nothing was sent to it. The file may be left from a Quiver that did not shut down cleanly: start Quiver (it rewrites the file), or add --headless.`,
+    );
   }
   return {
     mode: 'connected',

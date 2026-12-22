@@ -12,6 +12,7 @@ import {
   type RunnerTask,
   type WorkspaceApi,
 } from '@quiver/core';
+import { resolveProjectPath } from '@quiver/core/node';
 import { z } from 'zod';
 import { compilePattern, getProc, leavesFolder, stopTask } from './supervisor';
 
@@ -111,6 +112,11 @@ export function saveTask(ctx: CommandContext, draft: RunnerTaskDraft): Promise<R
     const { port, readyPattern, envProfile, ...rest } = draft;
     const fields = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined)) as Partial<RunnerTask>;
     if (fields.cwd !== undefined) fields.cwd = relativeCwd(w, fields.cwd);
+    // An agent's folder is checked by real path too: a link inside the project does not lead its task out of it.
+    if (ctx.caller === 'mcp' && fields.cwd) {
+      const placed = await resolveProjectPath(w.path, fields.cwd);
+      if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only run tasks inside the workspace folder: ${placed.refused}`);
+    }
     let existing = draft.id ? await getTask(w, draft.id) : undefined;
     if (!existing && fields.source && fields.source !== 'saved') {
       existing = (await listTasks(w)).find((t) => savedAs(t, { source: fields.source!, command: fields.command ?? '', cwd: fields.cwd ?? '' }));

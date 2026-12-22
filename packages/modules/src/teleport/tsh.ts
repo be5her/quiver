@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { QuiverError, tokenizeShell, tshSettingToArgv } from '@quiver/core';
-import { killTree, whichSync } from '@quiver/core/node';
+import { killTree, whichProgram } from '@quiver/core/node';
 
 /** Stopping a `tree: true` run and everything it started is the shared helper; re-exported for the callers here. */
 export { killTree };
@@ -60,9 +60,15 @@ export function teleportConnectCandidates(): string[] {
  * GUI app launched from the dock does not see, which `whichSync` searches), then the copy bundled with Teleport Connect.
  */
 export function resolveTsh(setting: string): TshCommand | null {
-  const fromSetting = tshSettingToArgv(setting, isFile, tokenizeShell);
-  if (fromSetting) return { argv: fromSetting, source: 'settings' };
-  const onPath = whichSync('tsh');
+  const fromSetting = tshSettingToArgv(setting, (file) => path.isAbsolute(file) && isFile(file), tokenizeShell);
+  if (fromSetting) {
+    // A bare program name (`node fake-tsh.cjs`) is looked up on PATH, never in the current folder; a relative path
+    // with a folder in it means nothing to a process that runs wherever it was started, and finds nothing.
+    const [program, ...rest] = fromSetting;
+    const resolved = whichProgram(program);
+    return resolved ? { argv: [resolved, ...rest], source: 'settings' } : null;
+  }
+  const onPath = whichProgram('tsh');
   if (onPath) return { argv: [onPath], source: 'path' };
   const bundled = teleportConnectCandidates().find(isFile);
   if (bundled) return { argv: [bundled], source: 'connect' };

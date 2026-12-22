@@ -75,13 +75,13 @@ import { directLabel, sessionDot, sessionLabel } from './logs-format';
                   class="font-mono flex-1"
                   [placeholder]="c.hasSecret ? 'A new one replaces the stored one' : ''"
                   [value]="secret()"
-                  (input)="secret.set(value($event))"
+                  (input)="typeSecret(value($event))"
                   (keydown.enter)="saveSecret()"
                   data-testid="logs-vl-secret"
                 />
                 <button qButton size="sm" variant="primary" [icon]="icons.KeyRound" [loading]="saving()" [disabled]="!secret()" data-testid="logs-vl-secret-save" (click)="saveSecret()">Save</button>
                 @if (c.hasSecret) {
-                  <button qButton size="sm" variant="ghost" (click)="changingSecret.set(false); secret.set('')">Cancel</button>
+                  <button qButton size="sm" variant="ghost" (click)="changingSecret.set(false); typeSecret('')">Cancel</button>
                 }
               </div>
             }
@@ -218,10 +218,23 @@ export class LogsSetup {
     void this.save({ tenant: account === '' && project === '' ? null : { accountId: Number(account || 0), projectId: Number(project || 0) } });
   }
 
+  /** The address and auth on screen when the secret in the field was started: what it was typed for, whatever reloads since. */
+  private secretTypedFor: { url: string; auth: LogsAuthKind } | null = null;
+
+  protected typeSecret(value: string): void {
+    if (!this.secret()) this.secretTypedFor = { url: this.conn().url, auth: this.conn().auth };
+    if (!value) this.secretTypedFor = null;
+    this.secret.set(value);
+  }
+
   protected async saveSecret(): Promise<void> {
     const secret = this.secret();
     if (!secret) return;
-    if (await this.save({}, secret)) {
+    // What the secret was typed for goes along (this view reloads when the connection changes elsewhere): the host
+    // refuses the secret if the connection points somewhere else by now.
+    const { url, auth } = this.secretTypedFor ?? this.conn();
+    if (await this.save({}, secret, { url, auth })) {
+      this.secretTypedFor = null;
       this.secret.set('');
       this.changingSecret.set(false);
     }
@@ -254,12 +267,12 @@ export class LogsSetup {
   }
 
   /** Save a change (and the secret when one is given); resolves to whether it was saved. */
-  protected async save(patch: LogsConnectionDraft, secret?: string): Promise<boolean> {
+  protected async save(patch: LogsConnectionDraft, secret?: string, secretFor?: { url: string; auth: LogsAuthKind }): Promise<boolean> {
     if (this.saving()) return false;
     this.saving.set(true);
     try {
       if (secret !== undefined || Object.keys(patch).some((k) => k !== 'name')) this.testResult.set(null);
-      this.saved.emit(await this.host.invoke<LogsConnectionSummary>('logs.connection.save', { connection: { id: this.conn().id, ...patch }, ...(secret === undefined ? {} : { secret }) }));
+      this.saved.emit(await this.host.invoke<LogsConnectionSummary>('logs.connection.save', { connection: { id: this.conn().id, ...patch }, ...(secret === undefined ? {} : { secret }), ...(secretFor ? { secretFor } : {}) }));
       return true;
     } catch (err) {
       this.toasts.error(err);

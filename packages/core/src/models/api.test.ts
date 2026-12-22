@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ApiRequestSchema, RequestOptionsSchema, effectiveSendOptions, newApiRequest, requestOptionOverrides } from './api';
+import { ApiRequestSchema, RequestOptionsSchema, effectiveSendOptions, newApiRequest, requestOptionOverrides, requestWireVariables } from './api';
 
 describe('effectiveSendOptions', () => {
   it('starts from the defaults', () => {
@@ -45,5 +45,30 @@ describe('ApiRequestSchema', () => {
 
   it('keeps the options a request overrides', () => {
     expect(ApiRequestSchema.parse(newApiRequest({ options: { timeoutMs: 1_000 } })).options).toEqual({ timeoutMs: 1_000 });
+  });
+});
+
+describe('requestWireVariables', () => {
+  const kv = (key: string, value: string, enabled = true) => ({ id: key, key, value, enabled });
+
+  it('names the variables of what goes on the wire', () => {
+    const request = newApiRequest({
+      name: '{{inName}}',
+      description: '{{inDescription}}',
+      url: '{{baseUrl}}/users/{{ id }}',
+      params: [kv('q', '{{query}}'), kv('off', '{{disabledParam}}', false)],
+      headers: [kv('X-Key', '{{apiKey}}'), kv('{{headerName}}', 'v'), kv('Old', '{{disabledHeader}}', false)],
+      auth: { type: 'oauth2', grant: 'client_credentials', tokenUrl: '{{tokenUrl}}', clientId: 'c', clientSecret: '{{clientSecret}}', scopes: '', clientAuth: 'basic', pkce: true },
+      body: { type: 'json', content: '{"token":"{{bodyToken}}"}' },
+      capture: [{ id: 'c', enabled: true, variable: 'captured', from: 'body', path: '{{capturePath}}', secret: false }],
+      checks: [{ id: 'k', enabled: true, on: 'body', path: '', op: 'contains', expected: '{{expected}}' }],
+    });
+    expect([...requestWireVariables(request)].sort()).toEqual(['apiKey', 'baseUrl', 'bodyToken', 'clientSecret', 'headerName', 'id', 'query', 'tokenUrl']);
+  });
+
+  it('reads only the enabled fields of a form body', () => {
+    const body = { type: 'urlencoded' as const, fields: [kv('a', '{{on}}'), kv('b', '{{off}}', false)] };
+    expect([...requestWireVariables(newApiRequest({ body }))]).toEqual(['on']);
+    expect(requestWireVariables(newApiRequest({ url: 'https://example.com' })).size).toBe(0);
   });
 });

@@ -24,6 +24,7 @@ import {
   replayableHeaders,
   requestVariables,
   withPortRecord,
+  MOCK_PORT_RECORDS_MAX,
   withoutPortRecord,
   type MockCapturedRequest,
 } from './mock';
@@ -267,5 +268,13 @@ describe('port allocation', () => {
     expect(findPortRecord(moved, 1)).toBeUndefined();
     expect(withoutPortRecord(moved, 'D:/a', 's1')).toEqual([b]);
     expect(withoutPortRecord(moved, 'D:/a', 'nope')).toBe(moved);
+  });
+
+  it('keeps at most MOCK_PORT_RECORDS_MAX records, dropping the oldest', () => {
+    let records: MockPortRecord[] = [];
+    for (let i = 0; i < MOCK_PORT_RECORDS_MAX + 5; i++) records = withPortRecord(records, { port: 20000 + i, workspace: 'D:/w', serverId: `s${i}`, name: 'x' });
+    expect(records).toHaveLength(MOCK_PORT_RECORDS_MAX);
+    expect(records[0].serverId).toBe('s5');
+    expect(records.at(-1)?.serverId).toBe(`s${MOCK_PORT_RECORDS_MAX + 4}`);
   });
 });

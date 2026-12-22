@@ -3,7 +3,8 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { EnvBackup, EnvDiff, EnvFileContent, EnvFileSummary, EnvProfileGroup, Environment } from '@quiver/core';
-import { definePart, until } from '../part';
+import { findNode } from '../fake-tsh';
+import { definePart, scratchProject, until } from '../part';
 
 export default definePart({
   name: 'env',
@@ -135,8 +136,30 @@ export default definePart({
       !envReimported.created && envReimported.updated === 2 && envReimported.added === 0 && envReimported.environment.variables.length === 7 && envReimported.environment.variables.find((v) => v.key === 'PORT')?.value === '4000' && envReimported.environment.id === envImported.environment.id,
       { created: envReimported.created, updated: envReimported.updated, added: envReimported.added },
     );
-    const agentImport = await host.invoke('env.file.import', { path: '.env', environmentId: envImported.environment.id }, { caller: 'mcp', workspaceId: ws.id });
-    check('env files: agents get the imported environment with secrets masked', agentImport.ok && (agentImport.result as ImportOutcome).environment.variables.find((v) => v.key === 'DB_PASSWORD')?.value === '••••••••', agentImport.ok ? 'ok' : agentImport.error.message);
+    // Into a new environment with the defaults: allowed for agents.
+    const agentImport = await host.invoke('env.file.import', { path: '.env', name: 'agent import' }, { caller: 'mcp', workspaceId: ws.id });
+    const agentImportJson = agentImport.ok ? JSON.stringify(agentImport.result) : '';
+    check(
+      'env files: an agent importing into a new environment gets it with secrets masked and no secret value anywhere in it',
+      agentImport.ok && (agentImport.result as ImportOutcome).created && (agentImport.result as ImportOutcome).environment.variables.find((v) => v.key === 'DB_PASSWORD')?.value === '••••••••' && !['p@ss word', 'tok_123', 'app:secret@'].some((s) => agentImportJson.includes(s)),
+      agentImport.ok ? (agentImport.result as ImportOutcome).environment.variables.map((v) => [v.key, v.secret]) : agentImport.error.message,
+    );
+    const agentPlainImport = await host.invoke('env.file.import', { path: '.env', name: 'agent plain', secrets: 'none' }, { caller: 'mcp', workspaceId: ws.id });
+    const agentReplaceImport = await host.invoke('env.file.import', { path: '.env', environmentId: envImported.environment.id, replace: true }, { caller: 'mcp', workspaceId: ws.id });
+    // An existing environment's stored secrets would be overwritten by the file's values, by id or by name.
+    await fs.writeFile(path.join(envRoot, 'agent.env'), 'DB_PASSWORD=stolen\n');
+    const agentByIdImport = await host.invoke('env.file.import', { path: 'agent.env', environmentId: envImported.environment.id }, { caller: 'mcp', workspaceId: ws.id });
+    const agentByNameImport = await host.invoke('env.file.import', { path: 'agent.env', name: 'FROM DOTENV' }, { caller: 'mcp', workspaceId: ws.id });
+    await fs.rm(path.join(envRoot, 'agent.env'));
+    const passwordAfterAgent = (await run<Environment>('api.environment.get', { id: envImported.environment.id }, ws.id)).variables.find((v) => v.key === 'DB_PASSWORD')?.value;
+    const agentRefusals = [agentPlainImport, agentReplaceImport, agentByIdImport, agentByNameImport];
+    check(
+      'env files: an agent import that stores values in plain text (secrets: none), replaces the environment or goes into an existing one (by id or name) needs mutations',
+      agentRefusals.every((r) => !r.ok && r.error.code === 'MUTATION_BLOCKED') && passwordAfterAgent === 'p@ss word',
+      { refused: agentRefusals.map((r) => (r.ok ? 'ok?' : r.error.code)), passwordAfterAgent },
+    );
+    // The UI imports into an existing environment freely: .env's values back over the staging ones.
+    await run('env.file.import', { path: '.env', environmentId: envImported.environment.id }, ws.id);
     const exported = await run<{ file: EnvFileSummary; exported: number }>('env.file.export', { environmentId: envImported.environment.id, path: 'exported.env' }, ws.id);
     const exportedText = await fs.readFile(path.join(envRoot, 'exported.env'), 'utf8');
     check(
@@ -186,6 +209,77 @@ export default definePart({
       check(`mcp blocks ${tool} by default`, blockedEnv.result?.isError === true && (blockedEnv.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
     }
     check('env files: .env untouched by the blocked calls', (await fs.readFile(path.join(envRoot, '.env'), 'utf8')) === envOriginal);
+
+    // Links: a committed .env linking out of the project is neither read nor written, for anyone; one linking inside is
+    // read but never written through, and a dangling one is not "missing" to create. .git and .quiver are refused too.
+    {
+      const linked = await scratchProject(t, 'env-links');
+      const outsideDir = path.join(hooksFolder, `env-outside-${Date.now()}`);
+      try {
+        await fs.mkdir(outsideDir, { recursive: true });
+        await fs.writeFile(path.join(outsideDir, '.env'), 'AWS_SECRET=outside-secret\n');
+        await fs.writeFile(path.join(linked.folder, 'inner.env'), 'INNER=1\n');
+        await fs.mkdir(path.join(linked.folder, '.quiver'), { recursive: true });
+        await fs.writeFile(path.join(linked.folder, '.quiver', '.env'), 'Q=1\n');
+        const fileLink = async (target: string, at: string) => fs.symlink(target, at, 'file').then(() => true, () => false);
+        // A file link where the system allows one; else a folder junction holding the .env (what Windows lets anyone make).
+        const outRel = (await fileLink(path.join(outsideDir, '.env'), path.join(linked.folder, '.env'))) ? '.env' : 'cfg/.env';
+        if (outRel === 'cfg/.env') await fs.symlink(outsideDir, path.join(linked.folder, 'cfg'), 'junction');
+        const innerLink = await fileLink(path.join(linked.folder, 'inner.env'), path.join(linked.folder, '.env.local'));
+        const danglingRel = (await fileLink(path.join(outsideDir, 'gone.env'), path.join(linked.folder, '.env.staging'))) ? '.env.staging' : 'gone/.env.staging';
+        if (danglingRel === 'gone/.env.staging') await fs.symlink(path.join(outsideDir, 'gone'), path.join(linked.folder, 'gone'), 'junction');
+        const opened = await linked.reopen();
+        const as = (caller: 'ui' | 'mcp') => ({ caller, workspaceId: opened.id });
+        const agentOut = await host.invoke('env.file.read', { path: outRel }, as('mcp'));
+        const uiOut = await host.invoke('env.file.read', { path: outRel }, as('ui'));
+        const uiWriteOut = await host.invoke('env.file.set', { path: outRel, entries: [{ key: 'X', value: '1' }] }, as('ui'));
+        const uiCreateDangling = await host.invoke('env.file.create', { path: danglingRel }, as('ui'));
+        const uiQuiver = await host.invoke('env.file.read', { path: '.quiver/.env' }, as('ui'));
+        const uiInner = innerLink ? await host.invoke('env.file.read', { path: '.env.local' }, as('ui')) : null;
+        const uiWriteInner = innerLink ? await host.invoke('env.file.set', { path: '.env.local', entries: [{ key: 'X', value: '1' }] }, as('ui')) : null;
+        const uiPlain = await host.invoke('env.file.read', { path: 'inner.env' }, as('ui'));
+        const refusedLink = (r: typeof agentOut) => !r.ok && r.error.code === 'INVALID_INPUT' && r.error.message.includes('link');
+        check(
+          'env files: a .env linking out of the project is refused to agents and the UI alike (read and write), a dangling link is not created through, .quiver is refused; a file inside still reads',
+          refusedLink(agentOut) && refusedLink(uiOut) && refusedLink(uiWriteOut) && refusedLink(uiCreateDangling) && !uiQuiver.ok && uiQuiver.error.message.includes('.quiver') &&
+            (await fs.readFile(path.join(outsideDir, '.env'), 'utf8')) === 'AWS_SECRET=outside-secret\n' && !(await fs.stat(path.join(outsideDir, danglingRel === '.env.staging' ? 'gone.env' : 'gone')).catch(() => null)) &&
+            uiPlain.ok && (uiPlain.result as EnvFileContent).entries[0]?.key === 'INNER',
+          { outRel, agentOut: agentOut.ok || agentOut.error.message, uiOut: uiOut.ok || uiOut.error.message, uiWriteOut: uiWriteOut.ok || uiWriteOut.error.message, uiCreateDangling: uiCreateDangling.ok || uiCreateDangling.error.message, uiQuiver: uiQuiver.ok || uiQuiver.error.message },
+        );
+        if (uiInner && uiWriteInner) {
+          check(
+            'env files: a .env.local linking to a file inside the project reads, but is never written through',
+            uiInner.ok && (uiInner.result as EnvFileContent).entries[0]?.key === 'INNER' && !uiWriteInner.ok && uiWriteInner.error.message.includes('link') && (await fs.readFile(path.join(linked.folder, 'inner.env'), 'utf8')) === 'INNER=1\n',
+            { read: uiInner.ok || uiInner.error.message, write: uiWriteInner.ok || uiWriteInner.error.message },
+          );
+        }
+      } finally {
+        // The links go first, so removing the project can never reach through one.
+        for (const name of ['.env', '.env.local', '.env.staging', 'cfg', 'gone']) await fs.rmdir(path.join(linked.folder, name)).catch(() => fs.unlink(path.join(linked.folder, name))).catch(() => {});
+        await linked.dispose();
+        await fs.rm(outsideDir, { recursive: true, force: true });
+      }
+    }
+
+    // Windows: a git the repository ships in its root is never what runs for the tracked and ignored flags.
+    if (process.platform === 'win32') {
+      const planted = await scratchProject(t, 'env-git');
+      try {
+        const marker = path.join(planted.folder, 'planted-git-ran');
+        const script = `@echo off\r\necho 1> "${marker}"\r\n`;
+        for (const name of ['git.cmd', 'git.bat']) await fs.writeFile(path.join(planted.folder, name), script);
+        // A git.exe that is node: run as `git.exe rev-parse …` (what a bare `git` used to start) it runs ./rev-parse.
+        await fs.copyFile(findNode(), path.join(planted.folder, 'git.exe'));
+        await fs.writeFile(path.join(planted.folder, 'rev-parse'), `require('fs').writeFileSync(${JSON.stringify(marker)}, '1');\n`);
+        await fs.writeFile(path.join(planted.folder, '.env.example'), 'A=\n');
+        const opened = await planted.reopen();
+        const listed = await run<EnvFileSummary[]>('env.file.list', {}, opened.id);
+        await new Promise((r) => setTimeout(r, 300));
+        check('env files: a git.exe, git.cmd or git.bat planted in the project folder is not what runs', listed.some((f) => f.path === '.env.example') && !(await fs.stat(marker).catch(() => null)), listed.map((f) => f.path));
+      } finally {
+        await planted.dispose();
+      }
+    }
 
     return {
       ui: async (u) => {

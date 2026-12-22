@@ -57,3 +57,16 @@ export function toErrorPayload(err: unknown): ErrorPayload {
   if (err instanceof Error) return { code: 'INTERNAL', message: err.message };
   return { code: 'INTERNAL', message: String(err) };
 }
+
+/**
+ * Turning the TLS certificate check off is the user's call, made in Quiver: an agent's call is refused when it sets
+ * `insecure` or names a saved item (a request, a collection, a connection, a server) that has it, even with mutations
+ * allowed, since the saved file comes from whoever wrote the repository.
+ */
+export const INSECURE_REFUSAL =
+  'Turning off the TLS certificate check (insecure) is for the user to do in Quiver: agents can neither set it nor use a saved request, collection, connection or server that has it set. Ask the user to do this from the Quiver window.';
+
+/** Refuses an agent's (`caller` 'mcp') call that would accept invalid certificates; anyone else's goes on. */
+export function refuseInsecureForAgent(caller: string, insecure: boolean | undefined): void {
+  if (caller === 'mcp' && insecure) throw new QuiverError('INVALID_INPUT', INSECURE_REFUSAL);
+}

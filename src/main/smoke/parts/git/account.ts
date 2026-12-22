@@ -110,6 +110,8 @@ const section: SmokeSection = async (t) => {
     process.env.QUIVER_GH_PATH = fake.command;
     ws = await run<WorkspaceInfo>('workspace.open', { path: folder }, null);
     const id = ws.id;
+    // The credential helper above is a command the repository's own config defines: trusted here, as the user would.
+    await run('git.config.trust', {}, id);
 
     // Nothing chosen: gh's active account, and git is given no username.
     const none = await run<GitAccountInfo>('git.account.get', {}, id);

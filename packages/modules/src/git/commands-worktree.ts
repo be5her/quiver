@@ -15,6 +15,7 @@ import {
   type GitWorktree,
   type WorkspaceApi,
 } from '@quiver/core';
+import { resolveProjectPath } from '@quiver/core/node';
 import { z } from 'zod';
 import { changed, workspace } from './commands-local';
 import * as local from './local';
@@ -68,6 +69,19 @@ async function findWorktree(r: Repo, given: string): Promise<GitWorktree> {
   return found;
 }
 
+/**
+ * For an agent, a new worktree's folder must be inside `<folder holding the main worktree>/<repository>.worktrees/`,
+ * where the default puts it, by real path (links followed, a link as the folder itself refused): an agent cannot have
+ * git check files out over any other folder of the user's. Gives back the real path to create. As given for the user.
+ */
+async function worktreeTarget(ctx: CommandContext, r: Repo, target: string): Promise<string> {
+  if (ctx.caller !== 'mcp') return target;
+  const allowed = path.dirname(path.normalize(defaultWorktreePath(r.list[0]?.path ?? r.root, 'x')));
+  const placed = await resolveProjectPath(allowed, target, { writing: true });
+  if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only add worktrees inside ${allowed}: ${placed.refused.replace(/the project folder/g, 'that folder')}`, { reason: 'outside-worktrees-folder', allowed });
+  return placed.abs;
+}
+
 /** A branch name for `-b` or to check out, never a refspec, a full ref name or HEAD. */
 function branchName(name: string): string {
   local.requireBranchName(name);
@@ -93,6 +107,12 @@ const add = defineCommand({
   scope: 'workspace',
   mutating: true,
   input: GitWorktreeAddInputSchema,
+  // A folder the handler refuses anyway is refused before the user is asked (the default one is always allowed).
+  beforeApproval: async ({ path: given }, ctx) => {
+    if (!given) return;
+    const r = await repo(ctx);
+    await worktreeTarget(ctx, r, resolveFolder(r, given));
+  },
   handler: async ({ path: given, branch, newBranch, from, detach }, ctx): Promise<GitWorktree> => {
     const r = await repo(ctx);
     if ([branch, newBranch, detach ? 'detach' : undefined].filter(Boolean).length !== 1) {
@@ -117,7 +137,7 @@ const add = defineCommand({
       if (short.code !== 0) throw new QuiverError('NOT_FOUND', `${from ?? 'HEAD'} is not a commit`);
       name = `detached-${short.stdout.trim()}`;
     }
-    const target = given ? resolveFolder(r, given) : path.normalize(defaultWorktreePath(r.list[0]?.path ?? r.root, name));
+    const target = await worktreeTarget(ctx, r, given ? resolveFolder(r, given) : path.normalize(defaultWorktreePath(r.list[0]?.path ?? r.root, name)));
     // Also by the real path of the folder it goes in, so a junction or link into a worktree does not get past.
     const realTarget = path.join(await realFolder(path.dirname(target)), path.basename(target));
     const inside = r.list.find((w) => isSameOrInside(target, w.path) || isSameOrInside(realTarget, w.path));

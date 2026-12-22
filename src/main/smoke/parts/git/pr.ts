@@ -130,8 +130,9 @@ const section: SmokeSection = async (t) => {
     check('git pr: status says when gh is not installed', !missing.installed && !missing.authenticated && /not found.*cli\.github\.com/s.test(missing.message ?? ''), missing);
     const missingList = await failure(() => run('git.pr.list', {}, id));
     check('git pr: commands fail clearly without gh', missingList.includes('NOT_FOUND') && missingList.includes('GitHub CLI (gh) was not found'), missingList);
-    // A gh that is there but will not start: the status still answers, with why.
-    const notAProgram = path.join(ghDir, 'not-a-program.txt');
+    // A gh that is there but will not start: the status still answers, with why. On Windows only an .exe or .com is
+    // taken for gh at all, so the text file is named like one.
+    const notAProgram = path.join(ghDir, process.platform === 'win32' ? 'not-a-program.exe' : 'not-a-program.txt');
     await fs.writeFile(notAProgram, 'not gh\n');
     process.env.QUIVER_GH_PATH = notAProgram;
     const broken = await run<GhStatus>('git.pr.status', {}, id);

@@ -1,10 +1,12 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   CLI_PATH,
   QuiverError,
   decideAgentPermission,
+  maskArguments,
   toErrorPayload,
   workspaceRulesFor,
   type AgentCallDecision,
@@ -18,9 +20,11 @@ import {
   type WorkspaceApi,
   type WorkspaceInfo,
 } from '@quiver/core';
+import { cliHealthProof } from '@quiver/core/node';
 import { z } from 'zod';
 import { SESSION_HEADER, identifyAgent, rpcMessages, toolCallOutcome, type RpcMessage } from './agent';
 import { handleCliRequest, type CliEndpoint } from './cli-endpoint';
+import { allowedHosts, onCutOffConnection, readBody, refusal, replyJson, replyTooLarge } from './guard';
 
 export { handleCliRequest, type CliEndpoint, type CliOutcome, type CliRequest } from './cli-endpoint';
 
@@ -73,6 +77,8 @@ export interface RunningMcpServer {
 }
 
 export const MCP_PATH = '/mcp';
+/** An agent's request is a JSON-RPC message or batch; anything bigger is not one. */
+const MAX_MCP_BODY = 16 * 1024 * 1024;
 
 export function toolNameFor(commandId: string): string {
   return commandId.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -116,7 +122,7 @@ export function buildMcpServer(opts: McpServerOptions, workspace: WorkspaceApi |
     'workspace_current',
     {
       title: 'Current workspace',
-      description: 'Returns the workspace this MCP session is bound to. Pass ?workspace=<path> on the MCP URL to choose one.',
+      description: 'Returns the workspace this MCP session is bound to, and the ones open in Quiver. Pass ?workspace=<path or id> on the MCP URL to pick one of the open folders; agents cannot open folders.',
       inputSchema: z.object({}),
     },
     async () => {
@@ -185,7 +191,8 @@ function observeCalls(observer: McpCallObserver, messages: RpcMessage[], agent: 
       agent,
       workspace: workspace ? { id: workspace.id, name: workspace.name, path: workspace.path } : null,
       tool: String(message.params?.name ?? ''),
-      arguments: message.params?.arguments ?? {},
+      // A recording is a file the user shares: the credentials an agent passed (a token header, a password) are masked in it.
+      arguments: maskArguments(message.params?.arguments ?? {}),
     });
     if (id) pending.set(message.id, { id, started: performance.now() });
   }
@@ -207,19 +214,44 @@ function observeCalls(observer: McpCallObserver, messages: RpcMessage[], agent: 
   };
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk as Buffer);
-  const raw = Buffer.concat(chunks).toString('utf8');
-  return raw ? JSON.parse(raw) : undefined;
+/** The body of a JSON-RPC shaped error, for a request refused before it reached the MCP server. */
+function rpcBody(code: number, message: string, data?: unknown) {
+  return { jsonrpc: '2.0', error: { code, message, ...(data === undefined ? {} : { data }) }, id: null };
+}
+
+function rpcError(res: ServerResponse, status: number, code: number, message: string, data?: unknown): void {
+  replyJson(res, status, rpcBody(code, message, data));
+}
+
+function isJson(contentType: string | undefined): boolean {
+  return contentType?.split(';')[0].trim().toLowerCase() === 'application/json';
 }
 
 export async function startMcpServer(opts: McpServerOptions): Promise<RunningMcpServer> {
+  // Set once the server listens: the port it is actually bound to, which a port of 0 leaves to the system.
+  let hosts = new Set<string>();
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
-    const url = new URL(req.url ?? '/', `http://127.0.0.1:${opts.port}`);
-    if (url.pathname === '/health') {
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, name: 'quiver', version: opts.version }));
+    // The client kept sending after a 413 (the rest of the body, or a next request behind it): nothing of it runs.
+    if (onCutOffConnection(req)) {
+      req.socket.destroy();
       return;
+    }
+    const refused = refusal(req, hosts);
+    if (refused) return replyJson(res, 403, { error: { code: 'FORBIDDEN', message: refused } });
+    let url: URL;
+    try {
+      // A path only: an absolute (`http://other/mcp`) or protocol-relative (`//other/mcp`) target names another server.
+      const target = req.url ?? '/';
+      if (!target.startsWith('/') || target.startsWith('//')) throw new Error('not a path');
+      url = new URL(target, 'http://127.0.0.1');
+    } catch {
+      return replyJson(res, 400, { error: { code: 'INVALID_INPUT', message: 'The request target is not a path' } });
+    }
+    if (url.pathname === '/health') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return replyJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED', message: 'Send GET requests' } }, { allow: 'GET, HEAD' });
+      // With a challenge, the CLI's check that this is the Quiver whose token it holds (cliHealthProof); never the token.
+      const proof = opts.cli ? cliHealthProof(opts.cli.token(), url.searchParams.get('challenge')) : null;
+      return replyJson(res, 200, { ok: true, name: 'quiver', version: opts.version, ...(proof ? { proof } : {}) });
     }
     if (url.pathname === CLI_PATH) return handleCliRequest(req, res, opts.cli);
     if (url.pathname !== MCP_PATH) {
@@ -230,10 +262,40 @@ export async function startMcpServer(opts: McpServerOptions): Promise<RunningMcp
       res.writeHead(405, { allow: 'POST' }).end('Quiver MCP runs in stateless mode: send POST requests only.');
       return;
     }
+    if (!isJson(req.headers['content-type'])) {
+      rpcError(res, 415, -32000, 'Unsupported Media Type: send Content-Type application/json');
+      return;
+    }
+    let raw: Buffer | null;
     try {
-      const workspace = await opts.resolveWorkspace(url.searchParams.get('workspace'));
-      const body = await readJsonBody(req);
-      const messages = rpcMessages(body);
+      raw = await readBody(req, MAX_MCP_BODY);
+    } catch {
+      // The connection went away while the body was arriving; nobody is left to answer.
+      return;
+    }
+    if (raw === null) return replyTooLarge(req, res, rpcBody(-32600, 'Invalid request: the body is over 16 MB'));
+    let body: unknown;
+    try {
+      body = raw.length ? JSON.parse(raw.toString('utf8')) : undefined;
+    } catch {
+      rpcError(res, 400, -32700, 'Parse error: the body is not JSON');
+      return;
+    }
+    const messages = rpcMessages(body);
+    // Nothing about the request is acted on, not even which workspace it names, until it is JSON-RPC.
+    if (messages.length === 0 || messages.length !== (Array.isArray(body) ? body.length : 1) || messages.some((m) => (m as { jsonrpc?: unknown }).jsonrpc !== '2.0')) {
+      rpcError(res, 400, -32600, 'Invalid request: the body is not a JSON-RPC message or batch');
+      return;
+    }
+    let workspace: WorkspaceApi | undefined;
+    try {
+      workspace = await opts.resolveWorkspace(url.searchParams.get('workspace'));
+    } catch (err) {
+      const payload = toErrorPayload(err);
+      rpcError(res, payload.code === 'NOT_FOUND' ? 404 : 400, -32000, payload.message, payload);
+      return;
+    }
+    try {
       // No session is kept: the id only tells later requests which client this is, for whoever observes the calls.
       const { agent, sessionId } = identifyAgent(req.headers, messages);
       if (sessionId) res.setHeader(SESSION_HEADER, sessionId);
@@ -254,7 +316,25 @@ export async function startMcpServer(opts: McpServerOptions): Promise<RunningMcp
     }
   };
 
-  const httpServer: Server = createServer((req, res) => void handler(req, res));
+  const listener = (req: IncomingMessage, res: ServerResponse) => {
+    handler(req, res).catch((err: unknown) => {
+      if (!res.headersSent) replyJson(res, 500, { error: toErrorPayload(err) });
+      else res.destroy();
+    });
+  };
+  // Node itself answers an HTTP/1.1 request without a Host with 400 and closes the connection.
+  const httpServer: Server = createServer(listener);
+  // Without this Node answers `Expect: 100-continue` before the handler has looked at the request.
+  httpServer.on('checkContinue', (req: IncomingMessage, res: ServerResponse) => {
+    const refused = refusal(req, hosts);
+    if (refused) return replyJson(res, 403, { error: { code: 'FORBIDDEN', message: refused } }, { connection: 'close' });
+    res.writeContinue();
+    listener(req, res);
+  });
+  // These bound receiving a request (headers, then the whole body), not answering it: a call that waits for the
+  // user's approval or a long command keeps its connection. No idle timeout either (`timeout` stays 0).
+  httpServer.headersTimeout = 10_000;
+  httpServer.requestTimeout = 30_000;
   await new Promise<void>((resolve, reject) => {
     httpServer.once('error', reject);
     httpServer.listen(opts.port, '127.0.0.1', () => {
@@ -262,10 +342,12 @@ export async function startMcpServer(opts: McpServerOptions): Promise<RunningMcp
       resolve();
     });
   });
+  const port = (httpServer.address() as AddressInfo).port;
+  hosts = allowedHosts(port);
 
   return {
-    port: opts.port,
-    url: `http://127.0.0.1:${opts.port}${MCP_PATH}`,
+    port,
+    url: `http://127.0.0.1:${port}${MCP_PATH}`,
     close: () =>
       new Promise<void>((resolve) => {
         httpServer.closeAllConnections?.();

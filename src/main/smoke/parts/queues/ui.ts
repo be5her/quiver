@@ -113,6 +113,31 @@ const section: SmokeSection = async ({ check, run, ws, folder }) => ({
       { unusedText, kind: withoutSecret.kind, secrets: withoutSecret.secrets, unusedAfter },
     );
 
+    // A change made elsewhere (a pull, an agent) that points the connection at another broker while a password is typed
+    // replaces the unedited settings: the typed password was meant for the broker shown before, so it is cleared, with a note.
+    await run('queues.connection.save', { connection: { id: conn.id, kind: 'kafka', brokers: ['shown:9092'], sasl: 'plain', username: 'app' } }, ws.id);
+    await wait(600);
+    const typedForShown = await setField('queues-secret', 'typed-for-shown');
+    await wait(150);
+    await run('queues.connection.save', { connection: { id: conn.id, brokers: ['elsewhere:9092'] } }, ws.id);
+    await wait(700);
+    const replaced = await js(
+      `({ brokers: document.querySelector('[data-testid=queues-brokers]')?.value ?? null, secret: document.querySelector('[data-testid=queues-secret]')?.value ?? null, note: document.querySelector('[data-testid=queues-secret-note]')?.textContent.trim() ?? null })`,
+    );
+    await shot('30g-queues-secret-cleared-light');
+    await setField('queues-secret', 'x');
+    await wait(150);
+    const noteAfterTyping = await js(`Boolean(document.querySelector('[data-testid=queues-secret-note]'))`);
+    await setField('queues-secret', '');
+    await run('queues.connection.save', { connection: { id: conn.id, kind: 'memory', brokers: [], sasl: 'none', username: '' } }, ws.id);
+    await wait(600);
+    const r = replaced as { brokers: string | null; secret: string | null; note: string | null };
+    check(
+      'queues ui: a reload that points the connection elsewhere while a password is typed clears the typed password and says so; typing again removes the note',
+      typedForShown === true && r.brokers === 'elsewhere:9092' && r.secret === '' && /changed elsewhere while you typed/.test(r.note ?? '') && noteAfterTyping === false,
+      { typedForShown, replaced, noteAfterTyping },
+    );
+
     // A topic from the connection's + in the sidebar, through the name and partitions dialog.
     const connRow = `[...document.querySelectorAll('[data-testid=queues-connection-row]')].find((r) => r.textContent.includes('ui memory'))`;
     await js(`${connRow}?.querySelector('[data-testid=queues-new-destination]')?.click()`);

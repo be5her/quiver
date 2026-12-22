@@ -174,7 +174,27 @@ export interface ParsedProfile {
 /** Strip the scheme and trailing slash from a profile URL: `https://x:443/` -> `x:443`. */
 export function proxyAddress(url: string | undefined | null): string | null {
   if (!url) return null;
-  return url.replace(/^[a-z]+:\/\//i, '').replace(/\/+$/, '').trim() || null;
+  // Trimmed first: a value with spaces around it (pasted) still loses its scheme and slash.
+  return url.trim().replace(/^[a-z]+:\/\//i, '').replace(/\/+$/, '').trim() || null;
+}
+
+const DNS_NAME = /^(?=.{1,253}$)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?)*\.?$/i;
+const BRACKETED_IPV6 = /^\[[0-9a-f]*:[0-9a-f:.]*\]$/i;
+
+/**
+ * A proxy address as Quiver stores it and hands it to tsh (`--proxy=<addr>`), or null when it is not one: strictly
+ * `host[:port]` once a scheme and trailing slash are dropped (`proxyAddress`). The host is a DNS name, an IPv4
+ * address or a bracketed IPv6 address; the port, when given, 1 to 65535. Nothing else gets through: no whitespace,
+ * path, `@`, `?`, `#`, leading `-` (tsh would read it as a flag), and at most 259 characters.
+ */
+export function validProxyAddress(raw: string | null | undefined): string | null {
+  const addr = proxyAddress(raw);
+  if (!addr || addr.length > 259 || addr.startsWith('-') || /[\s/@?#\\]/.test(addr)) return null;
+  const match = /^(\[[^\]]*\]|[^:]+)(?::(\d{1,5}))?$/.exec(addr);
+  if (!match) return null;
+  const [, host, port] = match;
+  if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) return null;
+  return DNS_NAME.test(host) || BRACKETED_IPV6.test(host) ? addr : null;
 }
 
 /** Proxies compare case-insensitively; `teleport.example.com` and `teleport.example.com:443` are the same cluster. */

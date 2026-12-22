@@ -8,6 +8,7 @@ import {
   contentTypeFor,
   mergeCookieHeader,
   nextRequest,
+  originOf,
   type ApiRequest,
   type ApiResponse,
   type HttpMethod,
@@ -19,7 +20,7 @@ import {
   type WireRequest,
 } from '@quiver/core';
 import { fetch as undiciFetch } from 'undici';
-import { dispatcherFor, type NetworkContext } from './network';
+import { dispatcherFor, presentsCertificate, type NetworkContext } from './network';
 import { agentPath } from './paths';
 
 /** A body read from files as it is sent, so a large upload never sits in memory. Opened again for each redirect hop. */
@@ -38,7 +39,10 @@ export function isStreamBody(body: WireBody | null | undefined): body is StreamB
 /** A cookie jar for one send: what each hop carries, and what each answer sets (redirects too). */
 export interface CookieHooks {
   cookiesFor(url: string): Pick<JarCookie, 'name' | 'value'>[];
-  store(url: string, setCookies: string[]): void;
+  /** Of the cookies a hop to `url` carries, those that are a secret of the user's (see `jarSession`). */
+  secretCookiesFor?(url: string): { value: string }[];
+  /** `carriedSecrets`: whether this hop, or one before it, carried secret material (see `HopGuard`). */
+  store(url: string, setCookies: string[], hop?: { carriedSecrets?: boolean }): void;
 }
 
 /** The headers with the jar's cookies merged into the Cookie header; a name the request sets keeps its value. */
@@ -61,11 +65,13 @@ export interface FileAccess {
 async function resolveFile(files: FileAccess, given: string, what: string): Promise<{ abs: string; size: number }> {
   const trimmed = given.trim();
   if (!trimmed) throw new QuiverError('INVALID_INPUT', `Pick a file for ${what}`);
-  const abs = path.isAbsolute(trimmed) ? path.normalize(trimmed) : path.resolve(files.baseDir, trimmed);
+  let abs = path.isAbsolute(trimmed) ? path.normalize(trimmed) : path.resolve(files.baseDir, trimmed);
   if (files.agent) {
-    // Links followed: a junction inside the project pointing at the user's home does not make its files sendable.
+    // Links followed: a junction inside the project pointing at the user's home does not make its files sendable, nor
+    // does a path into .git or .quiver (the secrets under .quiver/local).
     const placed = await agentPath(files.baseDir, trimmed);
-    if (placed.refused) throw new QuiverError('INVALID_INPUT', `Agents may only send files inside the project folder; ${placed.refused}`);
+    if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only send files inside the project folder; ${placed.refused}`);
+    abs = placed.abs;
   }
   const stat = await fs.stat(abs).catch(() => null);
   if (!stat) throw new QuiverError('INVALID_INPUT', `The file ${trimmed} for ${what} does not exist`);
@@ -278,13 +284,36 @@ export interface BodyHooks {
 }
 
 /**
+ * What a send is told about each hop before it goes out, so a caller can stop one that would carry a secret where it
+ * must not (http.ts decides what a hop carries, the caller what may go where). See `requestSecretMaterial`.
+ */
+export interface HopGuard {
+  /** Whether the request as given carries secret material (`requestSecretMaterial`). */
+  carries: boolean;
+  /**
+   * Lower-case names of its headers that hold secret material, as they go out: dropped on a redirect to another
+   * origin, like the credential headers `nextRequest` drops (a custom `X-Key: {{token}}` would survive that).
+   */
+  headers: ReadonlySet<string>;
+  /**
+   * Called before each hop, with what the caller needs to decide whether it may go (http.ts decides nothing): its URL
+   * (a redirect's target, resolved); `carriesSecrets`, whether it carries secret material of its own (the first hop
+   * when the request does, any hop the user's cookies in the jar apply to, not ones an agent stored, or a client
+   * certificate does); `afterSecrets`, whether any earlier hop of the chain carried secret material; `bodyResent`, a
+   * later hop that sends the request's body again (a 307 or 308); and `headers`, the hop's own headers as they go out
+   * (after the cross-origin stripping, without the jar's cookies). Throws to stop the send before that hop.
+   */
+  check(hop: { url: string; first: boolean; carriesSecrets: boolean; afterSecrets: boolean; bodyResent: boolean; headers: readonly [string, string][]; cookieValues?: readonly string[] }): void | Promise<void>;
+}
+
+/**
  * Send what `prepareRequest` built. Redirects are followed here rather than by fetch, so every hop
  * is known (status, headers, time) and the browser rules apply: see `nextRequest`. Aborting
  * `signal` stops the send, also while the body downloads, with REQUEST_CANCELLED. `network` picks the
  * proxy and client certificate for each hop. The timeout
  * covers the whole download, or, for a streamed body, the wait for the response's head.
  */
-export async function sendPrepared(prepared: PreparedRequest, options: SendOptions, signal?: AbortSignal, cookies?: CookieHooks, body?: BodyHooks, network?: NetworkContext): Promise<ApiResponse> {
+export async function sendPrepared(prepared: PreparedRequest, options: SendOptions, signal?: AbortSignal, cookies?: CookieHooks, body?: BodyHooks, network?: NetworkContext, guard?: HopGuard): Promise<ApiResponse> {
   // The `quiver` command line's token opens Quiver's own /cli endpoint, which runs any command as the user. An agent
   // that read the token file must not get that through api.request.send, an open tool, so no send carries it.
   if (hasHeader(prepared.headers, CLI_TOKEN_HEADER)) {
@@ -302,12 +331,27 @@ export async function sendPrepared(prepared: PreparedRequest, options: SendOptio
   let firstHeaders: [string, string][] | null = null;
   /** Set when the body was handed to `onStream`, which then owns the cancel listener. */
   let streaming = false;
+  /** Whether any hop so far carried secret material (see `HopGuard`): latched across the redirect chain. */
+  let carried = false;
+  /** The values of the user's cookies sent on the hops so far: a redirect that puts one in its URL carries it on. */
+  const cookieValues: string[] = [];
 
   try {
     for (;;) {
       const hopStarted = performance.now();
       const stream = isStreamBody(current.body) ? current.body : null;
-      const hopHeaders = cookies ? withJarCookies(current.headers, cookies.cookiesFor(current.url)) : current.headers;
+      const jarCookies = cookies ? cookies.cookiesFor(current.url) : [];
+      const hopHeaders = withJarCookies(current.headers, jarCookies);
+      const first = redirects.length === 0;
+      const userCookies = cookies?.secretCookiesFor?.(current.url) ?? [];
+      // The certificate entry for this hop's host only, read now (a redirect may lead to another).
+      await network?.prepare(current.url);
+      const own = userCookies.length > 0 || (network ? presentsCertificate(current.url, network) : false);
+      // Without a guard nothing tells what the request carries: taken as secret, so the cookies it gets are the user's.
+      const carriesSecrets = (first && (guard?.carries ?? true)) || own;
+      if (guard) await guard.check({ url: current.url, first, carriesSecrets, afterSecrets: carried, bodyResent: !first && current.body != null, headers: current.headers, cookieValues });
+      carried ||= carriesSecrets;
+      for (const cookie of userCookies) cookieValues.push(cookie.value);
       firstHeaders ??= hopHeaders;
       const res = await undiciFetch(current.url, {
         method: current.method,
@@ -319,9 +363,13 @@ export async function sendPrepared(prepared: PreparedRequest, options: SendOptio
         // Per hop: a redirect to another host may need another proxy decision or certificate.
         dispatcher: dispatcherFor(current.url, options.insecure, network),
       });
-      cookies?.store(current.url, res.headers.getSetCookie());
+      cookies?.store(current.url, res.headers.getSetCookie(), { carriedSecrets: carried });
       const location = res.headers.get('location');
-      const next = options.followRedirects && REDIRECT_STATUSES.has(res.status) && location ? nextRequest(current, res.status, location) : null;
+      let next = options.followRedirects && REDIRECT_STATUSES.has(res.status) && location ? nextRequest(current, res.status, location) : null;
+      if (next && guard?.headers.size && originOf(next.url) !== originOf(current.url)) {
+        const secret = guard.headers;
+        next = { ...next, headers: next.headers.filter(([k]) => !secret.has(k.trim().toLowerCase())) };
+      }
       if (next) {
         if (redirects.length >= MAX_REDIRECTS) {
           await res.body?.cancel();

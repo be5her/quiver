@@ -28,9 +28,7 @@ import {
   sqsRedrive,
   sqsRegion,
   sqsRetryable,
-  sqsSecretBinding,
   SQS_LIST_ATTRIBUTES,
-  SQS_SECRET_BINDING,
   type QueueConnection,
   type QueueDriver,
   type QueueSecrets,
@@ -104,12 +102,8 @@ function config(c: QueueConnection, s: QueueSecrets): SQSClientConfig {
   const accessKeyId = c.accessKeyId.trim();
   if (accessKeyId) {
     if (!s.secretAccessKey) throw new QuiverError('INVALID_INPUT', `Access key ${accessKeyId} needs its secret: store it as the secret secretAccessKey`);
-    // The key stays with the endpoint and region it was stored for: a pulled commit that points the connection
-    // elsewhere does not take the key (or its session token) along.
-    const bound = s[SQS_SECRET_BINDING];
-    if (bound && bound !== sqsSecretBinding(c)) {
-      throw new QuiverError('AUTH_FAILED', `The secret of access key ${accessKeyId} was stored for ${bound} and the connection now points at ${sqsSecretBinding(c)}; re-enter the secret for the new endpoint`);
-    }
+    // The key stays with the endpoint and region it was stored for: the commands only hand it over while the
+    // connection points there (`queueSecretTarget`), so a pulled commit does not take it (or its session token) along.
     out.credentials = { accessKeyId, secretAccessKey: s.secretAccessKey, sessionToken: s.sessionToken || undefined };
   } else if (endpoint) {
     // An endpoint comes with the committed connection, so it never gets the profile's or the environment's credentials.
@@ -122,7 +116,7 @@ function config(c: QueueConnection, s: QueueSecrets): SQSClientConfig {
 }
 
 function pooled(c: QueueConnection, s: QueueSecrets): Pooled {
-  const key = JSON.stringify([c.region, c.endpoint, c.profile, c.accessKeyId, s.secretAccessKey ?? '', s.sessionToken ?? '', s[SQS_SECRET_BINDING] ?? '']);
+  const key = JSON.stringify([c.region, c.endpoint, c.profile, c.accessKeyId, s.secretAccessKey ?? '', s.sessionToken ?? '']);
   const existing = pool.get(c.id);
   if (existing?.key === key) return existing;
   // Settings that are refused leave the pooled client (and the tails on it) as they were.

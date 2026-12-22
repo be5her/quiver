@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { HISTORY_RESPONSES_KEPT, MAX_HISTORY_ENTRIES, MAX_HISTORY_RESPONSE_BYTES, pruneHistory, responseFromHistory, toHistoryResponse } from './history-response';
+import { HISTORY_RESPONSES_KEPT, MAX_HISTORY_ENTRIES, MAX_HISTORY_RESPONSE_BYTES, maskCookie, maskCookieHeader, pruneHistory, responseFromHistory, toHistoryResponse } from './history-response';
 import { newApiRequest, type ApiResponse, type HistoryEntry } from './models/api';
 import { REDACTED } from './redact';
 import { normalizeJson } from './json';
@@ -100,5 +100,16 @@ describe('pruneHistory', () => {
   it('defaults to 1000 entries and 200 responses', () => {
     expect(MAX_HISTORY_ENTRIES).toBe(1000);
     expect(HISTORY_RESPONSES_KEPT).toBe(200);
+  });
+});
+
+describe('cookie masks', () => {
+  it('masks a Set-Cookie value and keeps its name and attributes', () => {
+    expect(maskCookie('sid=abc; Path=/; HttpOnly')).toBe(`sid=${REDACTED}; Path=/; HttpOnly`);
+    expect(maskCookie('novalue')).toBe('novalue');
+  });
+
+  it('masks every cookie of a Cookie header', () => {
+    expect(maskCookieHeader('a=1; b=two; c=')).toBe(`a=${REDACTED}; b=${REDACTED}; c=`);
   });
 });

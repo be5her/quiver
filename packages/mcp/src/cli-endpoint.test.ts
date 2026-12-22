@@ -1,5 +1,8 @@
+import { createHmac } from 'node:crypto';
+import { request } from 'node:http';
 import { createServer } from 'node:net';
 import { CLI_TOKEN_HEADER, CommandRegistry, defaultGlobalConfig, type HostApi, type WorkspaceApi } from '@quiver/core';
+import { cliHealthProven, newCliChallenge } from '@quiver/core/node';
 import { afterEach, describe, expect, it } from 'vitest';
 import { startMcpServer, type CliRequest, type RunningMcpServer } from './index';
 
@@ -62,7 +65,7 @@ describe('CLI endpoint', () => {
     const url = `http://127.0.0.1:${port}/cli`;
     const post = (body: unknown, headers: Record<string, string> = { [CLI_TOKEN_HEADER]: 'tok-123' }) =>
       fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
-    return { url, post, seen };
+    return { url, port, post, seen };
   }
 
   it('runs a command with the right token', async () => {
@@ -84,6 +87,41 @@ describe('CLI endpoint', () => {
     expect((await post('{not json')).status).toBe(400);
     expect((await post({ input: {} })).status).toBe(400);
     expect(seen).toEqual([]);
+  });
+
+  it('refuses a body declared over 64 MB before reading it, and closes the connection', async () => {
+    const { port, seen } = await start();
+    const answer = await new Promise<{ status: number; connection: string | undefined; body: string }>((resolve, reject) => {
+      const headers = { 'content-type': 'application/json', 'content-length': String(65 * 1024 * 1024), [CLI_TOKEN_HEADER]: 'tok-123' };
+      const req = request({ host: '127.0.0.1', port, method: 'POST', path: '/cli', headers }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => (body += chunk));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, connection: res.headers.connection, body }));
+      });
+      req.on('error', reject);
+      req.flushHeaders();
+    });
+    expect(answer.status).toBe(413);
+    expect(answer.connection).toBe('close');
+    expect(JSON.parse(answer.body)).toEqual({ error: { code: 'TOO_LARGE', message: 'The request is over 64 MB' } });
+    expect(seen).toEqual([]);
+  });
+
+  it('proves at /health that it holds the CLI token, for a challenge only and only with a CLI endpoint', async () => {
+    const { port } = await start();
+    const health = (query = '') => fetch(`http://127.0.0.1:${port}/health${query}`).then((r) => r.json() as Promise<Record<string, unknown>>);
+    const challenge = newCliChallenge();
+    const answer = await health(`?challenge=${challenge}`);
+    expect(answer).toMatchObject({ ok: true, name: 'quiver', version: 'test' });
+    expect(answer.proof).toBe(createHmac('sha256', 'tok-123').update(challenge).digest('hex'));
+    expect(cliHealthProven(answer.proof, 'tok-123', challenge)).toBe(true);
+    expect(JSON.stringify(answer)).not.toContain('tok-123');
+    expect((await health()).proof).toBeUndefined();
+    expect((await health('?challenge=not-hex')).proof).toBeUndefined();
+    await running!.close();
+    const { port: bare } = await start(false);
+    expect((await fetch(`http://127.0.0.1:${bare}/health?challenge=${challenge}`).then((r) => r.json() as Promise<Record<string, unknown>>)).proof).toBeUndefined();
   });
 
   it('answers a command that throws with its error', async () => {

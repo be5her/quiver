@@ -115,6 +115,7 @@ describe('sqsSecretBinding', () => {
     expect(sqsSecretBinding({ endpoint: '', region: 'EU-West-1' })).toBe('AWS (eu-west-1)');
     expect(sqsSecretBinding({ endpoint: 'http://attacker:4566', region: '' })).not.toBe(sqsSecretBinding({ endpoint: 'http://localhost:4566', region: '' }));
     expect(sqsSecretBinding({ endpoint: '', region: 'eu-west-2' })).not.toBe(sqsSecretBinding({ endpoint: '', region: 'eu-west-1' }));
+    expect(sqsSecretBinding({ endpoint: 'localhost:4566', region: '' })).toBeNull();
   });
 });
 

@@ -1,6 +1,6 @@
 import { Component, DestroyRef, computed, effect, inject, input, output, signal, untracked } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
-import type { GitAccountInfo, GitBranch, GitFileChange, GitStash, GitStatus } from '@quiver/core';
+import type { GitAccountInfo, GitBranch, GitConfigCommandEntry, GitFileChange, GitStash, GitStatus } from '@quiver/core';
 import { AppState, Button, Checkbox, ContextMenu, EmptyState, HostBridge, Icon, IconButton, SectionHeader, Spinner, TextArea, TreeState, invokeResource } from '@quiver/ui';
 import {
   Archive,
@@ -29,6 +29,7 @@ import { GitFileLayoutToggle, GitFileRowDef, GitFileTree, GitFolderActionsDef } 
 import { GitActions } from './git-actions';
 import { injectGitChanged } from './git-events';
 import { ago, codeClass, codeWord, errorReason, groupChanges, splitPath } from './git-format';
+import { GitTrustBanner } from './trust-banner';
 import { GitWorktreesSection } from './worktrees-section';
 
 /** How often the status is read while the sidebar is open: edits to working files are not watched by the host. */
@@ -195,10 +196,12 @@ function withOrigin(files: readonly GitFileChange[]): string[] {
 /** The workspace repository: branch and remote, the operation in progress, the commit box, the changed files, the stashes and the branches. */
 @Component({
   selector: 'q-git-sidebar',
-  imports: [Button, Checkbox, EmptyState, FormField, GitChangeGroup, GitFileLayoutToggle, GitWorktreesSection, Icon, IconButton, SectionHeader, Spinner, TextArea],
+  imports: [Button, Checkbox, EmptyState, FormField, GitChangeGroup, GitFileLayoutToggle, GitTrustBanner, GitWorktreesSection, Icon, IconButton, SectionHeader, Spinner, TextArea],
   template: `
     @if (statusError(); as error) {
-      @if (!current()) {
+      @if (untrusted(); as entries) {
+        <q-git-trust-banner [entries]="entries" />
+      } @else if (!current()) {
         <q-empty-state [title]="errorTitle()" [hint]="error.message" data-testid="git-not-repo">
           <button qButton size="sm" variant="secondary" [icon]="icons.RefreshCw" (click)="reloadAll()">Try again</button>
         </q-empty-state>
@@ -426,8 +429,13 @@ export class GitSidebar {
   protected readonly account = invokeResource<GitAccountInfo>('git.account.get', () => ({ accounts: false }), { refreshOnState: ['git.githubAccount'], enabled: () => Boolean(this.current()) });
   // The same sidebar serves every workspace with Git on screen, so another repository's files never show here.
   /** The status of the workspace on screen, once read. */
-  protected readonly current = this.status.current;
   protected readonly statusError = this.status.currentError;
+  /** The repository's command settings while they are not trusted here: the banner shows in place of everything else. */
+  protected readonly untrusted = computed(() => {
+    const error = this.statusError();
+    return errorReason(error) === 'untrusted-git-config' ? ((error?.details as { entries?: GitConfigCommandEntry[] }).entries ?? []) : null;
+  });
+  protected readonly current = computed(() => (this.untrusted() ? undefined : this.status.current()));
   protected readonly branchesOpen = computed(() => this.tree.isExpanded('git/branches', true));
   protected readonly branches = invokeResource<GitBranch[]>('git.branch.list', () => ({}), { enabled: () => this.branchesOpen() && Boolean(this.current()) });
   protected readonly accountLabel = computed(() => {

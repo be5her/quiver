@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { GitBlame, GitBranch, GitCommit, GitConflict, GitFileContent, GitPrDraft, GitStash, GitStatus, GitWorktree, HostEvents, WorkspaceInfo } from '@quiver/core';
 import { runToEnd } from '@quiver/core/node';
-import { until, type RpcResult, type SmokeSection } from '../../part';
+import { askedOutcome, until, type RpcResult, type SmokeSection } from '../../part';
 
 // Git worktrees, in a repository of its own in a temporary folder whose worktrees go beside it (the default
 // `<repo>.worktrees/<branch>`, and folders named by hand): add with a new and an existing branch, the list, the branch
@@ -313,6 +313,38 @@ const section: SmokeSection = async (t) => {
       check(`git worktrees: ${tool} is gated for agents`, blocked.result?.isError === true && (blocked.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'), blocked.result?.content?.[0]?.text);
     }
     check('git worktrees: the gated calls changed nothing', (await run<GitWorktree[]>('git.worktree.list', {}, ws.id)).length === 2 && !(await exists(path.join(base, 'repo.worktrees', 'agent'))));
+    // With mutations allowed, an agent's worktree still only goes in <repo>.worktrees/ beside the repository (where the
+    // default puts it), refused elsewhere before the user is asked; the user picked 'other tree' above.
+    {
+      const mcpBefore = structuredClone(t.host.config.get().mcp);
+      await run('config.update', { patch: { mcp: { ...mcpBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+      const asAgent = (input: unknown) => t.host.invoke('git.worktree.add', input, { caller: 'mcp', workspaceId: ws.id });
+      let agentDefault: Awaited<ReturnType<typeof asAgent>> | null = null;
+      const refusedAgent: Record<string, string> = {};
+      try {
+        for (const [name, given] of [
+          ['beside', 'agent-beside'],
+          ['climb', '../agent-climb'],
+          ['absolute', path.join(os.tmpdir(), `quiver-smoke-agent-wt-${Date.now()}`)],
+          ['the folder itself', path.join(base, 'repo.worktrees')],
+          ['climb out of it', path.join(base, 'repo.worktrees', '..', 'agent-up')],
+        ] as const) {
+          const out = await asAgent({ detach: true, path: given });
+          refusedAgent[name] = out.ok ? 'ok?' : out.error.message;
+        }
+        agentDefault = await asAgent({ detach: true, path: path.join(base, 'repo.worktrees', 'agent-inside') });
+      } finally {
+        await run('config.update', { patch: { mcp: mcpBefore } }, null);
+      }
+      const asked = await askedOutcome(t, 'git.worktree.add', { detach: true, path: 'agent-asked' }, ws.id);
+      check(
+        'git worktrees: an agent with mutations allowed adds a worktree only inside <repo>.worktrees/, refused elsewhere before the user is asked',
+        Object.values(refusedAgent).every((m) => m.includes('Agents may only add worktrees inside')) && agentDefault?.ok === true && !asked.ok && !asked.asked &&
+          !(await exists(path.join(base, 'agent-beside'))) && !(await exists(path.join(base, 'agent-asked'))),
+        { refusedAgent, agentDefault: agentDefault && (agentDefault.ok || agentDefault.error.message), asked },
+      );
+      if (agentDefault?.ok) await run('git.worktree.remove', { path: (agentDefault.result as GitWorktree).path, force: true }, ws.id);
+    }
     const agentReveal = await rpc('git_worktree_reveal', { path: wt1Path });
     check('git worktrees: agents cannot have a folder opened (reveal is for the UI only)', agentReveal.result?.isError === true || Boolean((agentReveal as { error?: unknown }).error), agentReveal);
 
