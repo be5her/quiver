@@ -73,15 +73,14 @@
               <span class="truncate shrink-0 max-w-[30%]" [title]="response.contentType ?? ''">{{ response.contentType ?? 'unknown content type' }}</span>
               @if (isJson()) {
                 <div class="flex-1 min-w-0 max-w-sm">
-                  <input
-                    qInput
-                    class="h-7 text-xs font-mono"
-                    data-testid="api-response-filter"
-                    [class.border-danger]="!!filterError()"
-                    [value]="filter()"
+                  <q-json-path-input
+                    [(value)]="filter"
+                    [json]="document()"
+                    label="Filter with a JSON path"
                     [placeholder]="'Filter with a JSON path: ' + filterPlaceholder"
-                    [title]="filterError() ?? 'A JSON path: $.key, [0], [-1], [*], ..key'"
-                    (input)="setFilter($event)"
+                    hint="A JSON path: $.key, [0], [-1], [*], ..key (Ctrl+Space lists what fits)"
+                    [error]="filterError()"
+                    testId="api-response-filter"
                   />
                 </div>
                 @if (filterError(); as message) {

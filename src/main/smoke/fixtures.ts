@@ -57,6 +57,14 @@ export async function startFixtures() {
       res.end('{"cookies":2}');
       return;
     }
+    if (route.pathname === '/catalog') {
+      // Nested, with items of different shapes and a key that needs quoting: the response filter's completion.
+      req.resume();
+      res.writeHead(200, { 'content-type': 'application/json' });
+      const items = [{ id: 1, name: 'Bow', owner: { email: 'ann@example.test' } }, { id: 2, 'unit price': 12.5, tags: ['new'] }, ...Array.from({ length: 118 }, (_, i) => ({ id: i + 3, name: `Arrow ${i}` }))];
+      res.end(JSON.stringify({ items, itemCount: items.length, meta: { next: null } }));
+      return;
+    }
     if (route.pathname === '/setcookie') {
       // Sets every `c` as a Set-Cookie header, then redirects to `to` when given: the cookie jar's checks.
       req.resume();
