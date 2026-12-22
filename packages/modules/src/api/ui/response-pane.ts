@@ -1,9 +1,10 @@
 import { Component, computed, inject, input, signal, viewChild } from '@angular/core';
 import { checkSummary, cookieExpiry, jsonPath, parseSetCookie, responseFileName, toErrorPayload, type ApiResponse, type SetCookie } from '@quiver/core';
-import { Button, CodeEditor, EmptyState, HostBridge, Input, Segment, Segmented, Spinner, Toasts, formatBytes, formatMs, statusColor, type CodeLanguage } from '@quiver/ui';
+import { Button, CodeEditor, EmptyState, HostBridge, Segment, Segmented, Spinner, Toasts, formatBytes, formatMs, statusColor, type CodeLanguage } from '@quiver/ui';
 import { ChevronRight, Copy, Download, Search } from 'lucide';
 import { ApiActions } from './api-actions';
 import { HeaderTable } from './header-table';
+import { JsonPathInput } from './json-path-input';
 import { StreamView } from './stream-view';
 
 type View = 'body' | 'headers' | 'cookies' | 'checks' | 'request';
@@ -57,13 +58,13 @@ interface CookieRow extends SetCookie {
 
 /**
  * The last response: status, timing (with a bar for redirects, waiting and download), size and the
- * redirects followed, then the body (pretty or raw, searchable, filtered by a JSON path, images
- * previewed, saved to a file), the headers of the final response and of each redirect, the cookies
- * it set, or what was sent.
+ * redirects followed, then the body (pretty or raw, searchable, filtered by a JSON path that
+ * completes from it, images previewed, saved to a file), the headers of the final response and of
+ * each redirect, the cookies it set, or what was sent.
  */
 @Component({
   selector: 'q-response-pane',
-  imports: [Button, CodeEditor, EmptyState, HeaderTable, Input, Segment, Segmented, Spinner, StreamView],
+  imports: [Button, CodeEditor, EmptyState, HeaderTable, JsonPathInput, Segment, Segmented, Spinner, StreamView],
   templateUrl: './response-pane.html',
   host: { class: 'contents' },
 })
@@ -112,6 +113,11 @@ export class ResponsePane {
     } catch {
       return { ok: false };
     }
+  });
+  /** The body the filter completes from. */
+  protected readonly document = computed(() => {
+    const parsed = this.parsed();
+    return parsed.ok ? parsed : null;
   });
   /** What the filter selects: one value as it is, several as an array; or why the path cannot be read. */
   private readonly filtered = computed<{ text: string; error: null } | { text: null; error: string } | null>(() => {
@@ -179,10 +185,6 @@ export class ResponsePane {
 
   protected togglePreview(): void {
     this.preview.update((preview) => !preview);
-  }
-
-  protected setFilter(event: Event): void {
-    this.filter.set((event.target as HTMLInputElement).value);
   }
 
   protected copyBody(): void {

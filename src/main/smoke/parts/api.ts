@@ -2476,6 +2476,125 @@ export default definePart({
             filtered === '"/things?x=1"' && count === '1 match' && typeof filterError === 'string' && filterError.includes('Missing "]"'),
             { filtered, count, filterError },
           );
+          // The filter completes from the response, with real keys: what exists at the caret, narrowed by typing.
+          {
+            await point('{{baseUrl}}/catalog');
+            await sendNow();
+            const type = async (text: string) => {
+              for (const ch of text) win.webContents.sendInputEvent({ type: 'char', keyCode: ch });
+              await wait(250);
+            };
+            const press = async (keyCode: string, modifiers: 'control'[] = []) => {
+              win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+              win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+              await wait(250);
+            };
+            const field = visible('[data-testid=api-response-filter]');
+            const focusFilter = (value: string) =>
+              js(`(() => { const i = ${field}; if (!i) return false; i.blur(); i.value = ${JSON.stringify(value)}; i.dispatchEvent(new Event('input', { bubbles: true })); i.focus(); i.setSelectionRange(i.value.length, i.value.length); return document.activeElement === i; })()`);
+            const state = async () =>
+              (await js(`(() => {
+                const i = ${field};
+                const options = [...document.querySelectorAll('[data-testid=api-response-filter-option]')];
+                const active = options.find((o) => o.getAttribute('aria-selected') === 'true');
+                return {
+                  value: i.value,
+                  caret: i.selectionStart,
+                  focused: document.activeElement === i,
+                  expanded: i.getAttribute('aria-expanded'),
+                  options: options.map((o) => o.querySelector('[data-label]').textContent),
+                  active: active ? active.querySelector('[data-label]').textContent : null,
+                  linked: (active?.id ?? null) === i.getAttribute('aria-activedescendant') && (!options.length || document.getElementById(i.getAttribute('aria-controls'))?.getAttribute('role') === 'listbox'),
+                };
+              })()`)) as { value: string; caret: number; focused: boolean; expanded: string; options: string[]; active: string | null; linked: boolean };
+
+            await focusFilter('');
+            const untouched = await state();
+            await type('$.');
+            const keys = await state();
+            await type('it');
+            const narrowed = await state();
+            await shot('03o-response-filter-completion-light');
+            check(
+              'ui: the response filter offers the keys of the body as a path is typed, and narrows them',
+              untouched.expanded === 'false' && keys.expanded === 'true' && keys.options.join() === 'items,itemCount,meta' && keys.active === 'items' && keys.linked && narrowed.options.join() === 'items,itemCount' && narrowed.linked,
+              { untouched, keys, narrowed },
+            );
+
+            await press('Down');
+            const down = await state();
+            await press('Up');
+            await press('Enter');
+            const entered = await state();
+            await type('[');
+            const indexes = await state();
+            await press('Tab');
+            const tabbed = await state();
+            await type('.');
+            const union = await state();
+            const box = (await js(`(() => {
+              const p = document.querySelector('[data-testid=api-response-filter-popup]');
+              const r = p.getBoundingClientRect();
+              const corners = [[r.left + 3, r.top + 3], [r.right - 3, r.top + 3], [r.left + 3, r.bottom - 3], [r.right - 3, r.bottom - 3]];
+              return { inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, onTop: corners.every(([x, y]) => p.contains(document.elementFromPoint(x, y))) };
+            })()`)) as { inside: boolean; onTop: boolean };
+            await js(`document.documentElement.classList.add('dark')`);
+            await wait(200);
+            await shot('03o-response-filter-completion-dark');
+            await js(`document.documentElement.classList.remove('dark')`);
+            check(
+              'ui: Down and Up move in the filter list, Enter and Tab accept, and it goes on with the next step',
+              down.active === 'itemCount' && entered.value === '$.items' && entered.caret === 7 && entered.focused && entered.options.join() === '[*],[0],[-1]' && entered.active === null && indexes.options.slice(0, 3).join() === '[*],[0],[1]' && indexes.options.length === 100 && tabbed.value === '$.items[*]' && tabbed.focused,
+              { down, entered, indexes: indexes.options.slice(0, 3), tabbed },
+            );
+            check('ui: the filter offers the keys of every item, whatever its shape', union.options.join() === "id,name,owner,['unit price'],tags", union);
+            check('ui: the filter list is not clipped by the pane', box.inside && box.onTop, box);
+
+            await type('unit');
+            const option = (await js(`(() => { const r = document.querySelector('[data-testid=api-response-filter-option]').getBoundingClientRect(); return { x: Math.round(r.left + 20), y: Math.round(r.top + r.height / 2) }; })()`)) as { x: number; y: number };
+            win.webContents.sendInputEvent({ type: 'mouseDown', ...option, button: 'left', clickCount: 1 });
+            win.webContents.sendInputEvent({ type: 'mouseUp', ...option, button: 'left', clickCount: 1 });
+            await wait(400);
+            const clicked = await state();
+            const quotedCount = await js(`${visible('[data-testid=api-response-filter-count]')}?.textContent.trim() ?? null`);
+            check(
+              'ui: a click accepts a suggestion, and a key that is no identifier goes in quoted and filters',
+              clicked.value === "$.items[*]['unit price']" && clicked.focused && clicked.expanded === 'false' && quotedCount === '1 match',
+              { clicked, quotedCount },
+            );
+
+            await focusFilter('$.items[0]');
+            await js(`(() => { window.__escapes = 0; window.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.__escapes++; }); })()`);
+            const closed = await state();
+            await press('Space', ['control']);
+            const asked = await state();
+            await press('Escape');
+            const escaped = await state();
+            const escapesOnce = await js('window.__escapes');
+            await press('Escape');
+            const escapesTwice = await js('window.__escapes');
+            check(
+              'ui: Ctrl+Space opens the filter list, and Escape closes it, keeping the filter and going no further',
+              closed.expanded === 'false' && asked.options.join() === '.id,.name,.owner' && asked.active === '.id' && escaped.expanded === 'false' && escaped.value === '$.items[0]' && escaped.focused && escapesOnce === 0 && escapesTwice === 1,
+              { closed, asked, escaped, escapesOnce, escapesTwice },
+            );
+
+            await focusFilter('$.item');
+            await type('s');
+            const whole = await state();
+            await press('Tab');
+            const left = await state();
+            await setFilter('$..e');
+            await wait(200);
+            const unfocused = await state();
+            check(
+              'ui: with a whole path typed, Tab leaves the filter as it is, and the list closes with the focus gone',
+              whole.expanded === 'true' && whole.active === null && left.value === '$.items' && !left.focused && left.expanded === 'false' && unfocused.expanded === 'false',
+              { whole, left, unfocused },
+            );
+            await setFilter('');
+            await wait(200);
+          }
           await js(`${visible('[data-testid=api-response-search]')}?.click()`);
           await wait(300);
           const searchPanel = await js(`Boolean(${visible('.cm-search')})`);

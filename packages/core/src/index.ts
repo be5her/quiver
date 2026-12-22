@@ -52,6 +52,7 @@ export * from './db-schema-filter';
 export * from './palettes';
 export { defaultGlobalConfig, DEFAULT_MCP_PORT } from './defaults';
 export * from './json-path';
+export * from './json-path-suggest';
 export * from './cookies';
 export * from './redirect';
 export * from './origin';
