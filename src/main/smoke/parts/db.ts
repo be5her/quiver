@@ -289,7 +289,7 @@ export default definePart({
       );
       await run('db.redis.command', { connectionId: redis.id, commands: [['DEL', 'smoke:glob*[1]?\\', 'smoke:globzz', ...many.map((c) => c[1])]] }, ws.id);
     }
-    await fs.writeFile(path.join(folder, '.env'), `REDIS_HOST=127.0.0.1\n`, 'utf8');
+    await fs.writeFile(path.join(folder, '.env'), `REDIS_HOST=127.0.0.1\nPG_DATABASE=app\n`, 'utf8');
     const templated = await run<DbConnectionSummary>('db.connection.save', { connection: { kind: 'redis', name: 'templated redis', host: '{{REDIS_HOST}}', port: fakeRedis.port }, password: 'hunter2' }, ws.id);
     const templatedTest = await run<DbConnectionTest>('db.connection.test', { id: templated.id }, ws.id);
     check('db: {{variables}} in a connection resolve from the workspace .env', templatedTest.ok && templated.host === '{{REDIS_HOST}}', { host: templated.host, version: templatedTest.serverVersion });
@@ -600,6 +600,16 @@ export default definePart({
       'db: a saved connection lists with its stored password, by id and from the form',
       byId.out.ok && draftOfSaved.out.ok && fakePg.seen.passwords.slice(passwordsBefore).every((p) => p === 'pg-secret') && fakePg.seen.passwords.length === passwordsBefore + 2,
       { byId, draftOfSaved },
+    );
+    // A page of rows says where it came from, for "Copy path": the database connected to, not the template naming it.
+    const pgTemplated = await run<DbConnectionSummary>('db.connection.save', { connection: { ...pgDraft('{{PG_DATABASE}}'), name: 'templated postgres' }, password: 'pg-secret' }, ws.id);
+    const pgPage = await run<DbTableRows>('db.table.rows', { connectionId: pgTemplated.id, table: 'orders' }, ws.id);
+    await run('db.connection.delete', { id: pgTemplated.id }, ws.id);
+    const sqlitePage = await run<DbTableRows>('db.table.rows', { connectionId: sqlite.id, table: 'users' }, ws.id);
+    check(
+      'db: table rows say which database and schema they were read from, a {{variable}} filled in',
+      JSON.stringify(pgPage.location) === JSON.stringify({ database: 'app', schema: 'public' }) && JSON.stringify(sqlitePage.location) === JSON.stringify({ database: null, schema: null }),
+      { postgres: pgPage.location, sqlite: sqlitePage.location },
     );
     // The grid's editing needs this key: catalog names come as name[], which pg does not turn into arrays by itself. The edit itself runs in the live checks above.
     const pgOrders = await outcome('db.schema.table', { connectionId: pgSaved.id, table: 'orders' });
@@ -1952,6 +1962,103 @@ export default definePart({
         }
 
         await copying.ui(u);
+        // Copy path: one line saying where the row lives, by its stored key.
+        {
+          const visible = (s: string) => `[...document.querySelectorAll('${s}')].filter((e) => e.offsetParent !== null)`;
+          const connRow = (name: string) => `[...document.querySelectorAll('[data-testid=db-connection-row]')].find((r) => r.getAttribute('title') === ${JSON.stringify(name)})`;
+          const expand = async (name: string) => {
+            await until(() => js(`Boolean(${connRow(name)})`) as Promise<boolean>, 4000);
+            if ((await js(`${connRow(name)}?.getAttribute('aria-expanded')`)) !== 'true') await js(`${connRow(name)}?.click()`);
+          };
+          const openTable = async (table: string) => {
+            const row = `[...document.querySelectorAll('q-db-table-list [role=button]')].find((r) => r.getAttribute('title') === ${JSON.stringify(table)})`;
+            await until(() => js(`Boolean(${row})`) as Promise<boolean>, 6000);
+            await js(`${row}?.click()`);
+            // The key comes with the table's details, after its rows.
+            return until(() => js(`${visible('[role=gridcell]')}.length > 0 && ${visible('[data-testid=db-edit-bar]')}.length > 0`) as Promise<boolean>, 6000);
+          };
+          const closeTab = async () => {
+            await js(`document.querySelector('[data-testid=tab][aria-selected=true] [aria-label="Close tab"]')?.click()`);
+            await wait(200);
+          };
+          /** Right-click a cell and read the copy items; choose the path one when it can be. */
+          const copyPath = async (cell: string, menuShot?: string) => {
+            await js(`window.__copied = null; ${cell}?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 420, clientY: 260 }))`);
+            await wait(200);
+            const items = (await js(`[...document.querySelectorAll('[data-testid=context-menu] button')].filter((b) => /^Copy/.test(b.textContent.trim())).map((b) => b.textContent.trim() + (b.disabled ? ' (off)' : ''))`)) as string[];
+            if (menuShot) await shot(menuShot);
+            await js(`[...document.querySelectorAll('[data-testid=context-menu] button')].find((b) => /^Copy (table )?path$/.test(b.textContent.trim()))?.click()`);
+            await wait(150);
+            const copied = (await js(`window.__copied`)) as string | null;
+            await js(`document.querySelector('[data-testid=context-menu]')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+            await wait(100);
+            return { item: items[items.length - 1] ?? null, items, copied };
+          };
+          const cellOf = (text: string) => `${visible('[role=gridcell]')}.find((c) => c.textContent.trim() === ${JSON.stringify(text)})`;
+
+          // The page's own clipboard call is caught, so the user's clipboard is left alone.
+          await js(`navigator.clipboard.writeText = async (text) => { window.__copied = text; }; undefined`);
+          await run('db.query.run', { connectionId: sqlite.id, query: "CREATE TABLE path_lines (line INTEGER, order_ref TEXT, note TEXT, PRIMARY KEY (order_ref, line)); INSERT INTO path_lines VALUES (2, 'A/7', 'stored'); CREATE TABLE path_log (note TEXT); INSERT INTO path_log VALUES ('keyless'); CREATE VIEW path_view AS SELECT note AS seen FROM path_lines", record: false }, ws.id);
+          // The env part has its own .env in this folder by now: add the variable to whatever is there, and put it back after.
+          const envFile = path.join(folder, '.env');
+          const envBefore = await fs.readFile(envFile, 'utf8').catch(() => '');
+          await fs.writeFile(envFile, `${envBefore}\nPG_DATABASE=app\n`, 'utf8');
+          const demo = await run<DbConnectionSummary>('db.connection.save', { connection: { ...pgDraft('{{PG_DATABASE}}'), name: 'Shop / demo' }, password: 'pg-secret' }, ws.id);
+          try {
+            await expand('smoke sqlite');
+            await openTable('path_lines');
+            const stored = await copyPath(cellOf('stored'));
+            // An unsaved change of a key column: the path still names the row as stored.
+            await js(`${cellOf('2')}?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+            await wait(200);
+            await js(`(() => { const el = document.querySelector('[data-testid=db-cell-editor]'); if (!el) return; const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(el, '9'); el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); })()`);
+            await wait(200);
+            const changed = await js(`${visible('[role=gridcell][data-changed]')}.map((c) => c.textContent.trim()).join()`);
+            const edited = await copyPath(cellOf('stored'));
+            await js(`${visible('[data-testid=db-add-row]')}[0]?.click()`);
+            await wait(200);
+            const added = await copyPath(`${visible('[data-inserted] [role=gridcell]')}[0]`, '05g-table-copy-path-new-row-light');
+            await js(`${visible('button')}.find((b) => b.textContent.trim() === 'Discard')?.click()`);
+            await wait(150);
+            check(
+              'ui: Copy path gives a SQLite row by its composite key in key order, as stored while an edit of the key is pending',
+              stored.item === 'Copy path' && stored.copied === 'smoke sqlite/path_lines/order_ref="A/7",line=2' && changed === '9' && edited.copied === stored.copied,
+              { stored, changed, edited },
+            );
+            check('ui: Copy path is off for a new row that is not saved', added.item === 'Copy path (off)' && added.copied === null, added);
+            await closeTab();
+            await openTable('path_log');
+            const keyless = await copyPath(cellOf('keyless'));
+            await closeTab();
+            await openTable('path_view');
+            const view = await copyPath(cellOf('stored'));
+            await closeTab();
+            check(
+              'ui: a table without a key and a view offer Copy table path instead',
+              keyless.item === 'Copy table path' && keyless.copied === 'smoke sqlite/path_log' && view.item === 'Copy table path' && view.copied === 'smoke sqlite/path_view',
+              { keyless, view },
+            );
+            // PostgreSQL has a database and a schema; the database is the one connected to, here from a variable.
+            await expand('Shop / demo');
+            await until(() => js(`${visible('[data-testid=db-schema-row]')}.length > 0`) as Promise<boolean>, 6000);
+            await js(`${visible('[data-testid=db-schema-row]')}.find((r) => r.textContent.trim() === 'public')?.click()`);
+            await openTable('orders');
+            const pgPath = await copyPath(cellOf('Ada'), '05h-table-copy-path-postgres-light');
+            const toast = await js(`document.querySelector('q-toast-host')?.textContent.includes('Copied') ?? false`);
+            await closeTab();
+            check(
+              'ui: Copy path on PostgreSQL names the connected database, from its {{variable}}, and the schema, quoting a connection name with a slash',
+              demo.database === '{{PG_DATABASE}}' && pgPath.item === 'Copy path' && pgPath.copied === '"Shop / demo"/app/public/orders/tenant_id=7,id=1' && toast === true,
+              { pgPath, toast },
+            );
+          } finally {
+            await js(`delete navigator.clipboard.writeText; delete window.__copied; undefined`);
+            await fs.writeFile(envFile, envBefore, 'utf8');
+            await run('db.connection.delete', { id: demo.id }, ws.id);
+            await run('db.query.run', { connectionId: sqlite.id, query: 'DROP VIEW path_view; DROP TABLE path_log; DROP TABLE path_lines', record: false }, ws.id);
+            await wait(300);
+          }
+        }
       },
     };
   },

@@ -53,6 +53,21 @@ The table browser's WHERE filter is a one-line SQL editor: it completes the tabl
 
 **Navigation.** Cells of a foreign-key column get an arrow on hover that opens the referenced table filtered to that row; the context menu offers the same, plus "Filter by this value", copy as JSON and copy as a SQL literal. The Structure view lists Foreign keys and Referenced by, each name opening the other table.
 
+**Copy path.** Right-click a row and choose "Copy path" for one line that says where it lives: `connection/database/schema/table/key`, the connection by its display name (never its host, user or password).
+
+| Engine | Path |
+| --- | --- |
+| PostgreSQL | `Prod DB/shop/public/orders/id=42` |
+| MySQL | `Prod DB/shop/orders/id=42` |
+| SQLite | `Local/orders/id=42` |
+| A composite key, in key order | `Prod DB/shop/public/order_lines/order_id=7,line=2` |
+
+- The database and schema are the ones the rows were read from (`location` in `db.table.rows`), so a `{{variable}}` or a default is filled in; for a PostgreSQL connection with no database that is normally the one named after its user.
+- The key is the stored one, also while an edit of it is pending. A new row has no path until it is applied: the item is off. It is also off while the table's key is still loading, and for a binary key value over 64 bytes, of which the grid only has the start.
+- A view or a table without a primary key offers "Copy table path", the same without the key. Query results do not offer it, as they do not know their table.
+- NULL is `NULL` and binary is hex (`0x0a1b`); dates and big integers are as the grid shows them.
+- A part is quoted only when it would be read wrong otherwise: it holds `/`, `,`, `=`, `"`, a line break or another control character, starts or ends with a space, is empty, or is a text key value that reads as `NULL` or as hex. A quoted part is a JSON string: `"Shop / EU"/shop/public/orders/ref="A/7"`. Everything else, spaces, single quotes and backslashes included, is written as it is. The code is `packages/core/src/db-path.ts`.
+
 **Export.** The export menu copies the rows in hand as CSV, JSON, Markdown or INSERT statements, or saves every row of the table (with the current filter and order) to a file through the save dialog.
 
 ## Queries
@@ -138,6 +153,8 @@ In the UI it checks the Access section with the sign-in state and the picker, an
 Set `QUIVER_SMOKE_MYSQL=mysql://user:pass@host:3306/db` or `QUIVER_SMOKE_POSTGRES=postgres://user:pass@host:5432/db` to also exercise a live server (on PostgreSQL that includes editing and deleting a row by a composite key).
 
 For the table filter the smoke has an agent's `db_table_rows` and `db_export` (with mutations allowed too, and an export asked about) on the fake PostgreSQL refused with a stacked statement, quoted writing functions, a variable assignment, a filter hidden behind a 63-character dollar-quote tag and a `FOR UPDATE` subquery, `INVALID_INPUT` for a comment that eats the LIMIT and a `)` that escapes the parenthesis, with no query reaching the fake; a plain filter working for an agent, the fake seeing the SELECT and its COUNT composed as `WHERE (…)` and sent as prepared statements (extended protocol); and the UI getting `INVALID_INPUT` for the unbalanced ones and empty or NUL names while still filtering with `)` and `--` inside strings, and a UI filter on the fake PostgreSQL by a value ending in a backslash, written as "Filter by this value" writes it, working. For SQLite files, in a fresh folder: an agent's save, test and database listing with an absolute path outside, a `..` path and a `.quiver` path refused (with mutations allowed, and before being asked), a `file:` URI refused for the UI; a read-only connection to a project file saved and tested by an agent; a writable or new file `MUTATION_BLOCKED` for a read-only agent with nothing created; a `{{variable}}` an agent saved inside and then pointed outside through `.env` refused as a draft, a save and at connect time (`sqlite-path-not-approved`, for the UI too); a connection planted in `.quiver/db-connections/` pointing outside refused for the UI and an agent until the UI tests it, then opening for both, and deleting it dropping the approval; and an agent's `ATTACH DATABASE`, `VACUUM INTO`, `PRAGMA temp_store_directory` and an export's `ATTACH` refused with no file appearing.
+
+For Copy path the smoke reads the location of a page of rows on the host (a `{{variable}}` PostgreSQL database filled in, SQLite's main file) and, in the UI, chooses the item with the page's clipboard call caught: a SQLite composite key, the same while an edit of the key is pending, a new row where it is off, a table without a key and a view, and the fake PostgreSQL through a connection whose name needs quoting. The formats are unit-tested in `packages/core/src/db-path.test.ts`.
 
 The smoke checks are in [`src/main/smoke/parts/db.ts`](../../../../src/main/smoke/parts/db.ts); `npm run smoke -- db` runs them alone, with `--shots` for the UI checks.
 

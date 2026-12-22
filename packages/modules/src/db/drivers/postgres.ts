@@ -303,6 +303,8 @@ export class PostgresDriver implements Driver {
       }
     }
     return {
+      // The client's own name for the database: the user's name when the connection gives none.
+      location: { database: this.c().database ?? null, schema },
       columns: await this.resultColumns(res.fields ?? []),
       rows: (res.rows ?? []).slice(0, options.limit).map((r) => r.map(normalizeValue)),
       total,
