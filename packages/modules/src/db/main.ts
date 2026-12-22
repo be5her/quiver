@@ -78,6 +78,7 @@ import {
 import { z } from 'zod';
 import { approveAutoRun, byUser, forgetAutoRun } from '../auto-run';
 import { bindSecret, forgetSecret } from '../secret-binding';
+import { connectionCopy } from './copy';
 import {
   COLLECTIONS,
   DriverPool,
@@ -1285,6 +1286,7 @@ export const dbModule = defineModule({
     connectionSave,
     connectionReorder,
     connectionDelete,
+    connectionCopy,
     connectionTest,
     connectionDatabases,
     connectionDisconnect,

@@ -6,6 +6,7 @@ import { SMOKE_CERTS } from '../fake-network';
 import { startFakePostgres } from '../fake-postgres';
 import { startFakeRedis } from '../fake-redis';
 import { askedOutcome, definePart, outcomeOf, pullChange, scratchProject, secretBindings, until, type Outcome } from '../part';
+import { dbCopyChecks } from './db/copy';
 
 export default definePart({
   name: 'db',
@@ -1212,6 +1213,9 @@ export default definePart({
       for (const c of Object.values(ordered)) await run('db.connection.delete', { id: c.id }, ws.id).catch(() => {});
     };
 
+    // ---------- copying a connection into another workspace ----------
+    const copying = await dbCopyChecks(t, fakePg);
+
     return {
       after: async () => {
         await removeOrdered();
@@ -1946,6 +1950,8 @@ export default definePart({
           if ((await js(`${row}?.getAttribute('aria-expanded')`)) === 'true') await js(`${row}?.click()`);
           await wait(200);
         }
+
+        await copying.ui(u);
       },
     };
   },

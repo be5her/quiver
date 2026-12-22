@@ -1,0 +1,75 @@
+@if (request(); as conn) {
+  <div class="fixed inset-0 z-50 flex items-start justify-center bg-black/40 pt-[14vh]" (mousedown)="close()">
+    <form
+      class="w-[460px] max-w-[92vw] max-h-[76vh] overflow-y-auto rounded-lg border border-edge bg-canvas shadow-xl p-4 flex flex-col gap-3"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Copy to workspace"
+      data-testid="copy-connection-dialog"
+      (mousedown)="$event.stopPropagation()"
+      (submit)="submit($event)"
+    >
+      <div>
+        <h2 class="text-sm font-semibold break-words">Copy "{{ conn.name }}" to another workspace</h2>
+        <p class="text-xs text-muted mt-0.5">The copy stands on its own: later changes to one do not reach the other.</p>
+      </div>
+      <div>
+        <label qLabel for="copy-connection-target">Workspace</label>
+        <select qSelect qAutofocus id="copy-connection-target" class="w-full" [formField]="targetForm.workspaceId" data-testid="copy-connection-target">
+          @for (w of targets(); track w.id) {
+            <option [value]="w.id">{{ w.name }}</option>
+          }
+        </select>
+        @if (workspace(); as w) {
+          <p class="text-[11px] text-muted mt-1 truncate" [title]="w.path">{{ w.path }}</p>
+        }
+      </div>
+      @if (preview(); as p) {
+        @if (p.name !== conn.name) {
+          <p class="text-xs" data-testid="copy-connection-name">{{ p.workspace.name }} already has a connection of this name, so the copy is called "{{ p.name }}".</p>
+        }
+        @if (p.notes.length) {
+          <div class="rounded-md border border-edge bg-surface px-3 py-2" data-testid="copy-connection-notes">
+            <p class="text-xs font-medium">Check in {{ p.workspace.name }}</p>
+            <ul class="mt-1 list-disc pl-4 text-xs text-muted flex flex-col gap-1">
+              @for (note of p.notes; track note) {
+                <li class="break-words">{{ note }}</li>
+              }
+            </ul>
+          </div>
+        }
+        @switch (p.secret.state) {
+          @case ('available') {
+            <div>
+              <label class="flex items-center gap-2 text-sm">
+                <input type="checkbox" qCheckbox [formField]="secretForm.copy" data-testid="copy-connection-secret" /> Also copy the stored {{ p.secret.what }}
+              </label>
+              <p class="text-xs text-muted mt-1 pl-[22px] break-words" data-testid="copy-connection-address">
+                @if (secret().copy) {
+                  Encrypted on this machine only, for {{ p.secret.address }}.
+                } @else {
+                  Otherwise enter it in {{ p.workspace.name }}.
+                }
+              </p>
+              @if (secret().copy && p.secret.addressHere) {
+                <p class="text-xs text-warning mt-1 pl-[22px] break-words" data-testid="copy-connection-moved">Here it goes to {{ p.secret.addressHere }}. Copy it only if the other address is yours too.</p>
+              }
+            </div>
+          }
+          @case ('unavailable') {
+            <p class="text-xs text-warning break-words" data-testid="copy-connection-secret-reason">{{ p.secret.reason }} It is not copied; enter it in {{ p.workspace.name }}.</p>
+          }
+        }
+      } @else if (!error()) {
+        <div class="flex items-center h-8"><svg qSpinner></svg></div>
+      }
+      @if (error(); as message) {
+        <p class="text-xs text-danger break-words" role="alert" data-testid="copy-connection-error">{{ message }}</p>
+      }
+      <div class="flex justify-end gap-2 mt-1">
+        <button qButton type="button" variant="ghost" [disabled]="busy()" (click)="close()">Cancel</button>
+        <button qButton type="submit" variant="primary" [disabled]="!preview() || busy()" data-testid="copy-connection-submit">Copy</button>
+      </div>
+    </form>
+  </div>
+}
