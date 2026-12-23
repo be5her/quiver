@@ -21,7 +21,7 @@
   }
   <button qIconButton label="Previous page" size="sm" [disabled]="offset() === 0" (click)="previousPage()"><svg [qIcon]="icons.ChevronLeft" class="size-3.5"></svg></button>
   <button qIconButton label="Next page" size="sm" [disabled]="!hasNext()" (click)="nextPage()"><svg [qIcon]="icons.ChevronRight" class="size-3.5"></svg></button>
-  <button qIconButton label="Refresh" size="sm" (click)="rows.reload()"><svg [qIcon]="icons.RefreshCw" class="size-3.5"></svg></button>
+  <button qIconButton label="Refresh" size="sm" (click)="reload()"><svg [qIcon]="icons.RefreshCw" class="size-3.5"></svg></button>
   @if (rows.value(); as data) {
     <q-db-export-menu [connectionId]="connectionId()" [kind]="kind()" [columns]="data.columns" [rows]="allRows()" [table]="table()" [database]="database()" [source]="exportSource()" />
   }
@@ -51,7 +51,7 @@
 }
 <div class="flex-1 min-h-0">
   @if (rows.error(); as error) {
-    <q-db-error [error]="error" (retry)="rows.reload()" />
+    <q-db-error [error]="error" (retry)="reload()" />
   } @else if (rows.value(); as data) {
     <q-result-grid
       [columns]="data.columns"
@@ -61,6 +61,7 @@
       filterable
       [editable]="editable()"
       [sqlKind]="kind()"
+      [source]="source()"
       [foreignKeys]="foreignKeys()"
       [changes]="gridChanges()"
       [deleted]="gridDeleted()"

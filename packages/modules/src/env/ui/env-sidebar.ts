@@ -4,6 +4,7 @@ import { Button, Icon, IconButton, SectionHeader, Spinner, invokeResource } from
 import { Plus, RefreshCw, Trash2, TriangleAlert } from 'lucide';
 import { EnvActions } from './env-actions';
 import { KIND_ICON, WARNING_TITLE } from './env-format';
+import { EnvSecretsSection } from './secrets-section';
 
 /** One env file: its kind, whether it is the active profile, git warnings and key count; delete on hover. */
 @Component({
@@ -66,10 +67,10 @@ export class EnvFileRow {
   }
 }
 
-/** The project's dotenv files, grouped by folder, with the active profile marked. */
+/** The project's dotenv files, grouped by folder, with the active profile marked, and its secret sets below them. */
 @Component({
   selector: 'q-env-sidebar',
-  imports: [Button, EnvFileRow, Icon, IconButton, SectionHeader, Spinner],
+  imports: [Button, EnvFileRow, EnvSecretsSection, Icon, IconButton, SectionHeader, Spinner],
   template: `
     <q-section-header title="Env files">
       <button qIconButton label="Rescan the project" size="sm" (click)="files.reload()"><svg [qIcon]="icons.RefreshCw" class="size-3.5"></svg></button>
@@ -104,6 +105,7 @@ export class EnvFileRow {
     @if (files.error(); as error) {
       <p class="px-3 py-2 text-xs text-danger">{{ error.message }}</p>
     }
+    <q-env-secrets-section />
   `,
   host: { class: 'flex flex-col h-full min-h-0 overflow-y-auto text-sm' },
 })

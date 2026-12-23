@@ -1244,7 +1244,9 @@ export default definePart({
           `(() => { const btn = [...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.title || '') === 'Teleport'); if (btn) btn.click(); return Boolean(btn); })()`,
         );
         check('ui: teleport module button', clickedTeleport === true);
-        await wait(1500);
+        // The lists of both clusters come from several tsh calls, which take their time on a busy machine.
+        await until(async () => (await js(`document.querySelectorAll('[data-testid=teleport-db]').length === 6 && document.querySelectorAll('[data-testid=teleport-kube]').length === 3`)) === true, 10_000);
+        await wait(300);
         const clusterRows = await js(`[...document.querySelectorAll('[data-testid=teleport-cluster]')].map((r) => [r.getAttribute('data-proxy'), r.getAttribute('data-state')])`);
         check('ui: both clusters listed as logged in', Array.isArray(clusterRows) && clusterRows.length === 2 && clusterRows.every((r: string[]) => r[1] === 'logged-in'), clusterRows);
         const clusterText = await js(`[...document.querySelectorAll('[data-testid=teleport-cluster]')].map((r) => r.textContent).join(' | ')`);

@@ -94,6 +94,20 @@ describe('parseDotenv', () => {
     expect(serializeDotenv(crlf)).toBe('A=1\r\nB=2');
     expect(serializeDotenv(setDotenvValue(crlf, 'C', '3'))).toBe('A=1\r\nB=2\r\nC=3\r\n');
   });
+
+  it('breaks lines at a lone carriage return too, so no key swallows the next and an edit drops none', () => {
+    const cr = parseDotenv('A=1\r# c\rB=2\r');
+    expect(dotenvToMap(cr)).toEqual({ A: '1', B: '2' });
+    expect(serializeDotenv(cr)).toBe('A=1\r# c\rB=2\r');
+    expect(serializeDotenv(setDotenvValue(cr, 'A', '9'))).toBe('A=9\r# c\rB=2\r');
+    const mixed = parseDotenv('A=1\rB=2\nC=3');
+    expect(dotenvToMap(mixed)).toEqual({ A: '1', B: '2', C: '3' });
+    expect(dotenvToMap(parseDotenv(serializeDotenv(setDotenvValue(mixed, 'A', '9'))))).toEqual({ A: '9', B: '2', C: '3' });
+  });
+
+  it('keeps U+2028 and U+2029 inside a value', () => {
+    expect(dotenvToMap(parseDotenv("A=x\u2028y\nB='p\u2029q'\n"))).toEqual({ A: 'x\u2028y', B: 'p\u2029q' });
+  });
 });
 
 describe('editing', () => {

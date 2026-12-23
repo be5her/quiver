@@ -38,6 +38,10 @@ const BACKUP_DOC = 'env-backups';
 const BACKUPS_PER_FILE = 20;
 const BACKUP_MAX_BYTES = 256 * 1024;
 
+/** Whether two spellings of a file name are one file here, as the file systems of Windows and macOS have it by default. */
+const FOLDS_CASE = process.platform === 'win32' || process.platform === 'darwin';
+const fold = (name: string): string => (FOLDS_CASE ? name.toLowerCase() : name);
+
 /** Project-relative paths (forward slashes) of every env file, up to four folders deep. */
 export async function scanEnvFiles(root: string): Promise<string[]> {
   const found: string[] = [];
@@ -108,7 +112,6 @@ export async function findProfileFile(w: WorkspaceApi, profile: string, fromDir 
   if (/[\\/]/.test(name) || isEnvFileName(name)) return resolveEnvPath(w, name);
   // Names compare the way the file system does: a profile `Staging` finds `.env.staging` on Windows and macOS, as
   // reading the file directly would, and the file's own name is the one given back.
-  const fold = process.platform === 'win32' || process.platform === 'darwin' ? (s: string) => s.toLowerCase() : (s: string) => s;
   const names = [`.env.${name}`, `${name}.env`].map(fold);
   for (let dir = normalizeEnvPath(fromDir); ; dir = envPathDir(dir)) {
     let entries: import('node:fs').Dirent[] = [];
@@ -159,6 +162,8 @@ function runGit(cwd: string, args: string[], stdin?: string): Promise<GitResult 
     child.stderr?.on('data', (c: Buffer) => (stderr += c.toString('utf8')));
     child.on('error', () => resolve(null));
     child.on('close', (code) => resolve({ code, stdout, stderr }));
+    // A git that stops before reading its input breaks the pipe; its exit code tells what happened.
+    child.stdin?.on('error', () => {});
     if (stdin !== undefined) child.stdin?.end(stdin);
     else child.stdin?.end();
   });
@@ -166,11 +171,55 @@ function runGit(cwd: string, args: string[], stdin?: string): Promise<GitResult 
 
 let gitMissing = false;
 
+const holdsRepository = (dir: string): Promise<boolean> =>
+  fs.lstat(path.join(dir, '.git')).then(
+    () => true,
+    () => false,
+  );
+
+/** The nearest folder from `dir` up that holds a `.git`, or null. */
+export async function repositoryAbove(dir: string): Promise<string | null> {
+  for (let at = path.resolve(dir); ; at = path.dirname(at)) {
+    if (await holdsRepository(at)) return at;
+    if (path.dirname(at) === at) return null;
+  }
+}
+
 /**
- * Tracked and ignored flags for a list of project-relative files.
- * Null when git is not installed or the folder is not inside a repository.
+ * Tracked and ignored flags for a list of project-relative files. A file git cannot tell about is left out, and the
+ * result is null when that is all of them: git is not installed, the folder is not inside a repository, or git failed.
+ * Never a guess: "not tracked" and "ignored" are what keeps the user from being warned.
  */
 export async function gitStatus(root: string, files: string[]): Promise<Map<string, EnvGitStatus> | null> {
+  // Each file is asked about in its own repository: git refuses a whole list over one file inside a submodule.
+  const repositories = new Map<string, string>([['', '']]);
+  const repositoryOf = async (dir: string): Promise<string> => {
+    let found = repositories.get(dir);
+    if (found === undefined) {
+      found = (await holdsRepository(path.join(root, dir))) ? dir : await repositoryOf(envPathDir(dir));
+      repositories.set(dir, found);
+    }
+    return found;
+  };
+  const groups = new Map<string, string[]>();
+  for (const f of files) {
+    const dir = await repositoryOf(envPathDir(f));
+    groups.set(dir, [...(groups.get(dir) ?? []), f]);
+  }
+  const out = new Map<string, EnvGitStatus>();
+  for (const [dir, own] of groups) {
+    const under = dir ? dir.length + 1 : 0;
+    const status = await repositoryStatus(
+      path.join(root, dir),
+      own.map((f) => f.slice(under)),
+    );
+    for (const f of own) if (status?.has(f.slice(under))) out.set(f, status.get(f.slice(under))!);
+  }
+  return out.size ? out : null;
+}
+
+/** `gitStatus` for files of one repository, relative to `root`; null when any of the git commands fails. */
+async function repositoryStatus(root: string, files: string[]): Promise<Map<string, EnvGitStatus> | null> {
   if (gitMissing || files.length === 0 || networkGitDirRefusal(root)) return null;
   const inside = await runGit(root, ['rev-parse', '--is-inside-work-tree']);
   if (!inside) {
@@ -178,15 +227,17 @@ export async function gitStatus(root: string, files: string[]): Promise<Map<stri
     return null;
   }
   if (inside.code !== 0 || !inside.stdout.trim().startsWith('true')) return null;
-  const tracked = new Set<string>();
-  const ls = await runGit(root, ['ls-files', '-z', '--', ...files]);
-  if (ls?.code === 0) for (const p of ls.stdout.split('\0')) if (p) tracked.add(normalizeEnvPath(p));
-  const ignored = new Set<string>();
+  // The index may spell the file another way than the disk or the user does.
+  const magic = FOLDS_CASE ? ':(icase,literal)' : ':(literal)';
+  const ls = await runGit(root, ['ls-files', '-z', '--', ...files.map((f) => magic + f)]);
+  if (!ls || ls.code !== 0) return null;
   const ci = await runGit(root, ['check-ignore', '-z', '--stdin', '--no-index'], files.join('\0'));
-  if (ci && (ci.code === 0 || ci.code === 1)) for (const p of ci.stdout.split('\0')) if (p) ignored.add(normalizeEnvPath(p));
-  const out = new Map<string, EnvGitStatus>();
-  for (const f of files) out.set(f, { tracked: tracked.has(f), ignored: ignored.has(f) });
-  return out;
+  // 1: none of them is ignored.
+  if (!ci || (ci.code !== 0 && ci.code !== 1)) return null;
+  const paths = (output: string) => new Set(output.split('\0').filter(Boolean).map((p) => fold(normalizeEnvPath(p))));
+  const tracked = paths(ls.stdout);
+  const ignored = paths(ci.stdout);
+  return new Map(files.map((f) => [f, { tracked: tracked.has(fold(f)), ignored: ignored.has(fold(f)) }]));
 }
 
 // ---------- backups ----------

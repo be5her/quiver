@@ -14,7 +14,8 @@ import {
 } from '@quiver/core';
 import { resolveProjectPath } from '@quiver/core/node';
 import { z } from 'zod';
-import { compilePattern, getProc, leavesFolder, stopTask } from './supervisor';
+import { leavesFolder } from './paths';
+import { compilePattern, getProc, stopTask } from './supervisor';
 
 // Saved tasks: one committed file per task in `.quiver/runner/<id>.json`, read by the supervisor with the same schema.
 
@@ -69,6 +70,20 @@ function relativeCwd(ws: WorkspaceApi, cwd: string): string {
   return back.split(path.sep).join('/');
 }
 
+/**
+ * The folder a saved task or script runs in, as it is stored (`relativeCwd`). An agent's is checked by real path too:
+ * a link inside the project does not lead its task out of it.
+ */
+export async function placedCwd(ctx: CommandContext, given: string): Promise<string> {
+  const w = ctx.workspace!;
+  const cwd = relativeCwd(w, given);
+  if (ctx.caller === 'mcp' && cwd) {
+    const placed = await resolveProjectPath(w.path, cwd);
+    if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only run tasks inside the workspace folder: ${placed.refused}`);
+  }
+  return cwd;
+}
+
 /** What a saved task and a discovered script are matched on. */
 function scriptKey(t: Pick<RunnerTask, 'source' | 'command' | 'cwd'>): string {
   return `${t.source}\u0000${t.command}\u0000${t.cwd}`;
@@ -83,14 +98,14 @@ function savedAs(task: RunnerTask, script: Pick<RunnerTask, 'source' | 'command'
   return scriptKey(task) === scriptKey(script) && task.env.length === 0 && !task.envProfile;
 }
 
-/** Workspace id -> the last task write in line. */
+/** Workspace id -> the last task or script write in line. */
 const writes = new Map<string, Promise<unknown>>();
 
 /**
  * Runs the task writes of one workspace one after another, so two saves of the same discovered script cannot both
  * miss the other and add two tasks, and an update reads what the write before it left.
  */
-function inLine<T>(wsId: string, job: () => Promise<T>): Promise<T> {
+export function inLine<T>(wsId: string, job: () => Promise<T>): Promise<T> {
   const result = (writes.get(wsId) ?? Promise.resolve()).then(job);
   const tail = result.catch(() => undefined);
   writes.set(wsId, tail);
@@ -111,12 +126,7 @@ export function saveTask(ctx: CommandContext, draft: RunnerTaskDraft): Promise<R
   return inLine(w.id, async () => {
     const { port, readyPattern, envProfile, ...rest } = draft;
     const fields = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined)) as Partial<RunnerTask>;
-    if (fields.cwd !== undefined) fields.cwd = relativeCwd(w, fields.cwd);
-    // An agent's folder is checked by real path too: a link inside the project does not lead its task out of it.
-    if (ctx.caller === 'mcp' && fields.cwd) {
-      const placed = await resolveProjectPath(w.path, fields.cwd);
-      if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Agents may only run tasks inside the workspace folder: ${placed.refused}`);
-    }
+    if (fields.cwd !== undefined) fields.cwd = await placedCwd(ctx, fields.cwd);
     let existing = draft.id ? await getTask(w, draft.id) : undefined;
     if (!existing && fields.source && fields.source !== 'saved') {
       existing = (await listTasks(w)).find((t) => savedAs(t, { source: fields.source!, command: fields.command ?? '', cwd: fields.cwd ?? '' }));
@@ -138,6 +148,12 @@ export function saveTask(ctx: CommandContext, draft: RunnerTaskDraft): Promise<R
   });
 }
 
+/** The run a delete stopped, or null when nothing was running: `before` the delete, and `after` its stop. */
+export function stoppedBy(before: RunnerProcInfo | null, after: RunnerProcInfo | null): RunnerProcInfo | null {
+  const wasLive = before !== null && (!['exited', 'crashed'].includes(before.state) || before.restartAt !== undefined);
+  return after && (wasLive || after.runId !== before?.runId) ? after : null;
+}
+
 /**
  * Deletes a task and stops its process tree when it is running, waiting to restart or being started. The file goes
  * first, so a start that comes in while the tree is stopped finds no task rather than starting it again.
@@ -149,10 +165,7 @@ export function deleteTask(ctx: CommandContext, id: string): Promise<{ deleted: 
     const deleted = await w.store.remove(TASKS_COLLECTION, id);
     if (deleted) ctx.host.emit('runner.changed', { workspaceId: w.id, reason: 'tasks', taskId: id });
     // Also waits for a start in flight and stops what it started.
-    const after = await stopTask(w, id);
-    const wasLive = before !== null && (!['exited', 'crashed'].includes(before.state) || before.restartAt !== undefined);
-    const stopped = after && (wasLive || after.runId !== before?.runId) ? after : null;
-    return { deleted, stopped };
+    return { deleted, stopped: stoppedBy(before, await stopTask(w, id)) };
   });
 }
 

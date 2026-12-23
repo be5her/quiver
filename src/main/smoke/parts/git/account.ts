@@ -163,14 +163,14 @@ const section: SmokeSection = async (t) => {
     );
 
     // A Runner task started in the workspace gets the same account, for the git and gh it runs.
-    const node = `"${process.execPath}"`;
+    const node = `"${findNode()}"`;
     await t.host.workspaces.get(id)!.store.put('runner', {
       id: 'smoke-account',
       name: 'smoke-account',
       cwd: '',
       autoRestart: false,
       source: 'saved',
-      env: [{ id: 'n', key: 'ELECTRON_RUN_AS_NODE', value: '1', enabled: true }],
+      env: [],
       command: `${node} -e "const e=process.env,n=Number(e.GIT_CONFIG_COUNT)-1;console.log('token='+e.GH_TOKEN+' ok='+(e.GH_TOKEN==='fake-token-smoke-home')+' git='+e['GIT_CONFIG_VALUE_'+n])"`,
     } satisfies RunnerTask);
     await run('runner.proc.start', { taskId: 'smoke-account' }, id);

@@ -1,9 +1,10 @@
 import { Component, computed, inject, input, signal } from '@angular/core';
-import { dbDataCollection, type DbColumn, type DbForeignKey, type DbTableDetail, type SqlKind } from '@quiver/core';
+import { dbDataCollection, qualifiedName, type DbColumn, type DbForeignKey, type DbTableDetail, type SqlKind } from '@quiver/core';
 import { Badge, Button, CodeEditor, Segment, Segmented, Spinner, invokeResource, type SQLNamespace, type Tab, type TabComponent } from '@quiver/ui';
 import { Terminal } from 'lucide';
 import { DbActions, type DbConnectionRow } from './db-actions';
 import { DbError } from './db-error';
+import { tabDatabase } from './db-format';
 import { KindIcon } from './kind-icon';
 import { TableDataView } from './table-data-view';
 
@@ -64,13 +65,16 @@ export class TableTab implements TabComponent {
 
   protected openQuery(): void {
     const table = this.table();
-    this.db.openQueryTab({ connectionId: this.connectionId(), database: this.database(), text: `SELECT * FROM ${table} LIMIT 100;`, title: table });
+    const database = this.database();
+    // A SQLite script has no default database: a table of another one than main is named with it.
+    const attached = this.kind() === 'sqlite' && database;
+    this.db.openQueryTab({ connectionId: this.connectionId(), database: attached ? null : database, text: `SELECT * FROM ${attached ? qualifiedName('sqlite', table, database) : table} LIMIT 100;`, title: table });
   }
 
   /** Open the table on the other side of a key. */
   protected openKeyTable(key: DbForeignKey, side: 'table' | 'refTable'): void {
     const table = side === 'table' ? key.table : key.refTable;
     const database = side === 'table' ? key.database : key.refDatabase;
-    this.db.openTableTab(this.connectionId(), table, this.kind() === 'sqlite' ? null : database);
+    this.db.openTableTab(this.connectionId(), table, tabDatabase(this.kind(), database));
   }
 }

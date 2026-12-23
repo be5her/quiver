@@ -1,8 +1,10 @@
+import { QuiverError } from './errors';
 import { maskCookie, maskCookieHeader } from './history-response';
 import type { ApiAuth, ApiCollection, ApiRequest, FormField, KeyValue, RequestBody } from './models/api';
 import type { McpServer, McpServerDraft } from './models/mcp';
 import type { MockCapturedRequest, MockFallback, MockReplayResult, MockRoute, MockRouteDraft, MockServer, MockServerDraft } from './models/mock';
 import type { RealtimeConnection, RealtimeConnectionDraft } from './models/realtime';
+import type { RunnerScript } from './models/runner';
 import {
   REDACTED,
   isSecretName,
@@ -11,6 +13,7 @@ import {
   redactLiteral,
   redactStoredRequest,
   redactUrl,
+  scrubCode,
   scrubDeep,
   scrubSecrets,
   scrubText,
@@ -19,7 +22,7 @@ import {
 } from './redact';
 
 // What agents read of the definitions saved with a project (requests, collections, MCP servers, realtime connections,
-// mock servers, runner tasks) and of what a mock server captured: the credentials typed into them masked, and the way
+// mock servers, runner tasks and scripts) and of what a mock server captured: the credentials typed into them masked, and the way
 // back (`restoreMasked*`): a definition an agent read and saves again keeps the credentials it could not see, as long
 // as nothing that decides where they go or what uses them changed.
 
@@ -203,6 +206,19 @@ export function redactRunnerTask<T extends { command?: string; env?: KeyValue[] 
   return out;
 }
 
+/**
+ * A runner script as an agent reads it: the URL credentials in its code, arguments and interpreter command masked, and
+ * what only names one (`?token=${token}`, `$TOKEN`, `%s`, `{token}`) left alone (`scrubCode`).
+ */
+export function redactRunnerScript<T extends { code?: string; args?: string[]; interpreter?: string[] }>(script: T): T {
+  if (!script || typeof script !== 'object') return script;
+  const out: T = { ...script };
+  if (typeof script.code === 'string') out.code = scrubCode(script.code);
+  if (Array.isArray(script.args)) out.args = script.args.map(scrubCode);
+  if (Array.isArray(script.interpreter)) out.interpreter = script.interpreter.map(scrubCode);
+  return out;
+}
+
 // ---------- the way back ----------
 //
 // One rule for every kind of definition: what an agent saves back is compared with what it was shown (the redacted
@@ -210,7 +226,8 @@ export function redactRunnerTask<T extends { command?: string; env?: KeyValue[] 
 // (the URL, the collection, the command, the kind of auth and its token URL...), each mask still sitting in the same
 // slot (the same row, by id and position among rows of that id, under the same key and not newly enabled; the same
 // auth field) gets the stored value back. When any of it changed, nothing is restored: the masks are saved as written
-// and the user enters those credentials again. The save commands' descriptions tell agents so.
+// and the user enters those credentials again. The save commands' descriptions tell agents so. Runner scripts are the
+// exception (`restoreMaskedRunnerScript`): a save that would put a mask in place of code is refused.
 
 /** JSON with the keys of every object sorted: a file written with another key order is the same item. */
 function canonical(value: unknown): string {
@@ -411,6 +428,37 @@ export function restoreMaskedRunnerTask<T extends { id?: string; command?: strin
   if (incoming.command !== undefined) out.command = existing.command;
   if (incoming.env) out.env = restoreRows(existing.env, shown.env, incoming.env);
   return out;
+}
+
+/**
+ * A runner script draft an agent saves, unlike the other definitions never with a mask in place of what the user had:
+ * code has no history here, so a credential written over is gone. A field it did not send stays out of the draft (the
+ * save keeps the stored one), one it sends back as it was shown is the stored one, and one that would put a mask
+ * somewhere new is refused.
+ */
+export function restoreMaskedRunnerScript<T extends Partial<RunnerScript>>(existing: RunnerScript | undefined, incoming: T): T {
+  const stored = existing && incoming.id === existing.id ? existing : undefined;
+  const shown = stored && redactRunnerScript(stored);
+  const out: Record<string, unknown> = { ...incoming };
+  for (const field of ['code', 'args', 'interpreter'] as const) {
+    if (incoming[field] === undefined) continue;
+    if (stored && same(incoming[field], shown![field])) out[field] = stored[field];
+    // Masks the user's own text holds (a script that prints some) may stay on their line.
+    else if (maskedLines(incoming[field]!).some((line) => !maskedLines(stored?.[field] ?? []).includes(line))) {
+      throw new QuiverError(
+        'INVALID_INPUT',
+        `Not saved: ${field} holds the mask ${REDACTED}, which stands for a credential you were not shown, and saving it would replace the credential with the mask. ${
+          stored ? `Leave ${field} out to keep it as it is, or write that part without the credential, such as a variable of an env profile` : 'Write the script without the credential, such as with a variable of an env profile'
+        }; or ask the user to make this change in Quiver.`,
+      );
+    }
+  }
+  return out as T;
+}
+
+/** The lines (of code) or entries (of a list) that hold a mask. */
+function maskedLines(value: string | string[]): string[] {
+  return (typeof value === 'string' ? value.split(/\r?\n/) : value).filter((line) => line.includes(REDACTED));
 }
 
 /** A proxy URL an agent saves: the stored one when it is exactly what the agent was shown (its password masked), otherwise as written. */

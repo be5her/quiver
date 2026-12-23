@@ -1,13 +1,15 @@
-import { promises as fs } from 'node:fs';
+import { promises as fs, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { BrowserWindow, Notification, app, dialog, safeStorage, shell } from 'electron';
-import { QuiverError, launchedHidden, quitsWhenMainWindowCloses, trayVisible, type PendingApproval, type SecretsApi } from '@quiver/core';
+import { BrowserWindow, Notification, app, clipboard, dialog, safeStorage, shell } from 'electron';
+import { QuiverError, guardSecrets, launchedHidden, quitsWhenMainWindowCloses, trayVisible, type PendingApproval, type SecretsApi } from '@quiver/core';
 import { hardenProgramSearch } from '@quiver/core/node';
 import { LoginItems, electronLoginItemDriver } from './background';
+import { checkedClipboard } from './clipboard';
 import { Host } from './host';
 import { registerIpc } from './ipc';
 import { runSmokeTest } from './smoke';
+import { fakeClipboard } from './smoke/fake-clipboard';
 import { fakeLoginItemDriver } from './smoke/fake-login-item';
 import { runUpdateSmoke } from './smoke-update';
 import { Updater } from './updater';
@@ -27,6 +29,33 @@ if (process.env.QUIVER_SMOKE) {
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
   app.commandLine.appendSwitch('disable-renderer-backgrounding');
+  // Electron answers an uncaught exception with a dialog and waits for someone to close it; a smoke has nobody there, so
+  // it would hang, and every other smoke on the machine would wait for it. It fails with the error instead. Until here,
+  // scripts/smoke-crash.cjs did the same for an error while the modules above loaded.
+  process.on('uncaughtException', (err) => void endSmoke(`SMOKE FAILED: uncaught exception in the main process: ${err?.stack ?? String(err)}`));
+  (globalThis as { quiverSmokeLoaded?: () => void }).quiverSmokeLoaded?.();
+  // scripts/smoke.mjs is gone (stopped, or killed): the next smoke may start, so this one must not run on beside it.
+  if (process.channel) process.once('disconnect', () => void endSmoke('SMOKE FAILED: the script that started it is gone'));
+}
+
+let smokeEnding = false;
+/** Ends a smoke run that cannot go on: what it started is stopped, for a few seconds at most, and its app folder removed. */
+async function endSmoke(message: string): Promise<void> {
+  if (smokeEnding) return app.exit(1);
+  smokeEnding = true;
+  setTimeout(() => app.exit(1), 5000);
+  try {
+    writeSync(2, `${message}\n`);
+  } catch {
+    // Nobody reads the output any more.
+  }
+  try {
+    await host?.stop();
+    if (host) await fs.rm(app.getPath('userData'), { recursive: true, force: true });
+  } catch {
+    // The run has failed either way.
+  }
+  app.exit(1);
 }
 
 /**
@@ -34,11 +63,11 @@ if (process.env.QUIVER_SMOKE) {
  * With one, anything that is not an `enc:` value was not stored by this machine: `.quiver/local` sits in the project
  * folder, where a repository or an archive can ship it, so a `plain:` or unprefixed value there is someone else's
  * choice of password, token or cookie. It is refused (SECRET_UNAVAILABLE, reason `not-encrypted-here`), and readers
- * treat it as no secret.
+ * treat it as no secret. `guardSecrets` refuses the same way a value encrypted for one place of a secret set.
  */
 function makeSecrets(): SecretsApi {
   const available = safeStorage.isEncryptionAvailable();
-  return {
+  return guardSecrets({
     available,
     encrypt: (plain) => (available ? `enc:${safeStorage.encryptString(plain).toString('base64')}` : `plain:${plain}`),
     decrypt: (cipher) => {
@@ -54,7 +83,7 @@ function makeSecrets(): SecretsApi {
       if (cipher.startsWith('plain:')) return cipher.slice(6);
       return cipher;
     },
-  };
+  });
 }
 
 function broadcast(message: { event: string; payload: unknown }): void {
@@ -121,7 +150,13 @@ async function pickFile(options: { title?: string; filters?: { name: string; ext
 
 async function pickSavePath(options: { title?: string; filters?: { name: string; extensions: string[] }[]; defaultPath?: string } = {}): Promise<string | undefined> {
   const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
-  const result = await dialog.showSaveDialog(win, { title: options.title, filters: options.filters, defaultPath: options.defaultPath });
+  const result = await dialog.showSaveDialog(win, {
+    title: options.title,
+    filters: options.filters,
+    defaultPath: options.defaultPath,
+    // Windows and macOS ask by themselves; Linux only when told to.
+    properties: ['showOverwriteConfirmation'],
+  });
   return result.canceled ? undefined : result.filePath;
 }
 
@@ -170,6 +205,8 @@ async function main(): Promise<void> {
     pickFolder,
     pickFile,
     pickSavePath,
+    // The smoke must never touch what the user has copied: a recorder stands in for the system clipboard.
+    clipboard: process.env.QUIVER_SMOKE ? fakeClipboard : checkedClipboard(clipboard),
     revealFolder: process.env.QUIVER_SMOKE ? undefined : revealFolder,
     updates,
     // The smoke signs in against a local fake that needs no hands, so its window stays hidden.
@@ -184,7 +221,7 @@ async function main(): Promise<void> {
 
   if (process.env.QUIVER_SMOKE) {
     const code =
-      updates && process.env.QUIVER_UPDATE_FEED ? await runUpdateSmoke(updates) : await runSmokeTest(host, () => createMainWindow({ show: Boolean(process.env.QUIVER_SMOKE_SHOTS) }));
+      updates && process.env.QUIVER_UPDATE_FEED ? await runUpdateSmoke(updates) : await runSmokeTest(host, () => createMainWindow({ show: false }));
     await host.stop();
     await fs.rm(app.getPath('userData'), { recursive: true, force: true }).catch(() => {});
     // Piped stdout is asynchronous on Windows; give the final summary line a moment to leave the process.

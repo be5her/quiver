@@ -55,6 +55,9 @@ export default definePart({
         res.writeHead(200, { 'content-type': 'text/html' });
         // A page that opens a popup of its own, as Google's sign-in button does.
         if (req.url === '/opener') return void res.end('<!doctype html><title>Opener</title><script>window.open("/child")</script>');
+        // One that asks for a popup without a title bar, tiny and above everything; and one that asks not to be left.
+        if (req.url === '/bare') return void res.end('<!doctype html><title>Bare</title><script>window.open("/child","","frame=no,titleBarStyle=hidden,alwaysOnTop=yes,minWidth=1,minHeight=1,width=20,height=20")</script>');
+        if (req.url === '/stay') return void res.end('<!doctype html><title>Stay</title><script>addEventListener("beforeunload",(e)=>{e.preventDefault();e.returnValue="stay"})</script>');
         if (req.url === '/child') return void res.end('<!doctype html><title>Child</title><p>child</p>');
         // A frame that navigates itself away from https/loopback, and a page that starts a download.
         if (req.url === '/frames') return void res.end('<!doctype html><title>Frames</title><iframe src="/inner"></iframe><script>setTimeout(()=>{const a=document.createElement("a");a.href="/file";a.download="planted.bin";document.body.appendChild(a);a.click()},50)</script>');
@@ -81,17 +84,22 @@ export default definePart({
           }
         };
         let title = '';
-        let popups = 0;
         const watcher = setInterval(() => {
-          const wins = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed() && w.getTitle().startsWith('Smoke guard'));
-          if (wins[0]) title = wins[0].getTitle();
-          popups = Math.max(popups, wins.length - 1);
+          const shown = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.getTitle().startsWith('Smoke guard'));
+          if (shown) title = shown.getTitle();
         }, 50);
+        // Counted as they are created, not as they are open: a sign-in answers before its window has finished closing, so
+        // the next one can open beside it. Each of the two sign-ins opens its own window; any more is a popup.
+        let opened = 0;
+        const onWindow = () => void opened++;
+        app.on('browser-window-created', onWindow);
         await signIn(`${base}/page`, 1500);
         // A followed redirect would fail to load the unknown host and end the sign-in with that error; stopped, it waits.
         const redirected = await signIn(`${base}/redirect`, 800);
         clearInterval(watcher);
         const refused = await signIn('http://evil.example.invalid/login', 500);
+        app.off('browser-window-created', onWindow);
+        const popups = opened - 2;
         check(
           'sign-in window: navigation, redirects and popups to anything but https or loopback http are stopped, the title names the origin and the page cannot change it, and a plain http address is not opened',
           seen.length > 0 && seen.every((u) => u.startsWith(base)) && title === `Smoke guard — ${base}` && popups === 0 && redirected === 'closed' && refused.includes('must be https'),
@@ -152,6 +160,33 @@ export default definePart({
           'sign-in window: cancelling a sign-in or closing its window while its popup is open closes both, without an error',
           Object.values(ended).every((e) => JSON.stringify(e) === JSON.stringify({ popup: true, result: 'false', gone: true })),
           ended,
+        );
+        // The page chooses neither how its popup looks (its title says where it is from) nor whether its window closes.
+        const shown: BrowserWindow[] = [];
+        const onOpened = (_event: unknown, w: BrowserWindow) => void shown.push(w);
+        app.on('browser-window-created', onOpened);
+        const bare = new AbortController();
+        const bareOutcome = web.signIn({ partition: 'smoke-guard', url: `${base}/bare`, title: 'Smoke guard', done: () => false, signal: bare.signal }).catch(() => false);
+        const popupUp = await until(() => shown.length === 2 && shown[1].webContents.getURL() === `${base}/child`, 10_000);
+        const look = popupUp
+          ? { onTop: shown[1].isAlwaysOnTop(), titleBar: shown[1].getBounds().height > shown[1].getContentBounds().height, wide: shown[1].getBounds().width >= 300, title: shown[1].getTitle() }
+          : null;
+        bare.abort();
+        await bareOutcome;
+        const stay = new AbortController();
+        const stayOutcome = web.signIn({ partition: 'smoke-guard', url: `${base}/stay`, title: 'Smoke guard', done: () => false, signal: stay.signal }).catch(() => false);
+        const stayUp = await until(() => shown.length === 3 && !shown[2].webContents.isLoading() && shown[2].webContents.getURL() === `${base}/stay`, 10_000);
+        // Chromium only asks about leaving a page the user did something on: `true` counts as that.
+        if (stayUp) await shown[2].webContents.executeJavaScript('document.body.click()', true);
+        stay.abort();
+        await stayOutcome;
+        const left = await until(() => shown.every((w) => w.isDestroyed()), 5000);
+        app.off('browser-window-created', onOpened);
+        for (const w of shown) if (!w.isDestroyed()) w.destroy();
+        check(
+          'sign-in window: a popup keeps its title bar and size whatever the page asks for, and a page cannot keep its window open',
+          look !== null && !look.onTop && look.titleBar && look.wide && look.title === `Smoke guard — ${base}` && stayUp && left,
+          { look, stayUp, left },
         );
       } finally {
         server.close();

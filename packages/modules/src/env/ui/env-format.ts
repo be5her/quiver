@@ -1,4 +1,4 @@
-import type { EnvFileContent, EnvFileSummary } from '@quiver/core';
+import { DOTENV_LINE_BREAK, type EnvFileContent, type EnvFileSummary } from '@quiver/core';
 import type { IconNode } from '@quiver/ui';
 import { File, FileKey, FileLock2, FileSliders, FileText } from 'lucide';
 
@@ -17,7 +17,7 @@ export const WARNING_TITLE: Record<NonNullable<EnvFileSummary['warning']>, strin
 
 /** The raw text with secret values replaced, computed from the parsed entries so the view matches what the Keys table hides. */
 export function maskedText(content: EnvFileContent): string {
-  const lines = content.text.split(/\r?\n/);
+  const lines = content.text.split(DOTENV_LINE_BREAK);
   for (const e of content.entries) {
     if (!e.secret || !e.value) continue;
     const index = e.line - 1;

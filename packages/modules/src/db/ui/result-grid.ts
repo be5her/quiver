@@ -1,5 +1,5 @@
 import { Component, DestroyRef, ElementRef, afterNextRender, afterRenderEffect, booleanAttribute, computed, inject, input, linkedSignal, output, signal, viewChild } from '@angular/core';
-import { coerceCellInput, sqlLiteral, type DbForeignKey, type DbResultColumn, type SqlKind } from '@quiver/core';
+import { coerceCellInput, dbPathKeyHolds, dbRowPath, dbTablePath, sqlLiteral, type DbForeignKey, type DbPathTable, type DbResultColumn, type SqlKind } from '@quiver/core';
 import { Autofocus, ContextMenu, Icon, IconButton, Toasts, type ContextMenuItem } from '@quiver/ui';
 import { ArrowDown, ArrowUp, ArrowUpRight, Copy, PanelRight } from 'lucide';
 import { formatCell, formatCellFull } from './db-format';
@@ -30,6 +30,12 @@ export interface FollowKey {
 export interface FilterBy {
   column: string;
   value: unknown;
+}
+
+/** The table the rows are stored in, for "Copy path". */
+export interface GridTable extends DbPathTable {
+  /** The primary key's columns in key order, empty without one; null while not known yet. */
+  primaryKey: readonly string[] | null;
 }
 
 interface CellRef {
@@ -68,6 +74,8 @@ export class ResultGrid {
   readonly filterable = input(false, { transform: booleanAttribute });
   /** For "copy as SQL literal"; null hides it. */
   readonly sqlKind = input<SqlKind | null>(null);
+  /** The one table the rows come from; null (a query result, Redis, Metabase) offers no "Copy path". */
+  readonly source = input<GridTable | null>(null);
   /** Foreign keys of the table shown; cells of their columns get a follow arrow. */
   readonly foreignKeys = input<DbForeignKey[]>([]);
   /** Pending edits: row index to column index to the new value. */
@@ -339,6 +347,8 @@ export class ResultGrid {
       { label: 'Copy row as JSON', select: () => this.toasts.copy(JSON.stringify(Object.fromEntries(this.columns().map((c, i) => [c.name, this.valueAt(row, i) ?? null])), null, 2)) },
     ];
     if (kind) items.push({ label: 'Copy as SQL literal', select: () => this.toasts.copy(sqlLiteral(kind, value)) });
+    const source = this.source();
+    if (source) items.push(this.pathItem(source, row));
     if (this.filterable() || key) items.push('separator');
     if (this.filterable()) items.push({ label: `Filter by ${column.name} = this value`, select: () => this.filterBy.emit({ column: column.name, value }) });
     if (key) items.push({ label: `Open ${key.refTable} row`, disabled: this.isNull(value), select: () => this.followKey(row, key) });
@@ -351,6 +361,17 @@ export class ResultGrid {
     }
     items.push('separator', { label: this.detailOpen() ? 'Hide row detail' : 'Show row detail', select: () => this.toggleDetail() });
     this.contextMenu.open(event, items);
+  }
+
+  /** "Copy path" by the stored key, whatever is pending on it; off for a new row, which has none yet, and for a key that names no one row (`dbRowPath`). Without a primary key, the table's path. */
+  private pathItem(source: GridTable, row: number): ContextMenuItem {
+    if (source.primaryKey?.length === 0) return { label: 'Copy table path', select: () => this.toasts.copy(dbTablePath(source)) };
+    const names = this.columns().map((c) => c.name);
+    const key = (source.primaryKey ?? []).map((column) => ({ column, at: names.indexOf(column) }));
+    const known = !this.isInserted(row) && key.every(({ at }) => at >= 0);
+    const kind = this.sqlKind();
+    const path = known ? dbRowPath(source, key.map(({ column, at }) => ({ column, value: this.rows()[row]?.[at], holds: kind ? dbPathKeyHolds(kind, this.columns()[at].type) : undefined }))) : null;
+    return { label: 'Copy path', disabled: path === null, select: () => path !== null && this.toasts.copy(path) };
   }
 
   protected followKey(row: number, key: DbForeignKey): void {

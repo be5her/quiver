@@ -1,4 +1,5 @@
 import type { MockServer } from './models/mock';
+import type { RunnerScript } from './models/runner';
 import type { WorkspaceInfo } from './types';
 import { listDynamicVariables } from './variables';
 
@@ -22,10 +23,14 @@ import { listDynamicVariables } from './variables';
  * each file's path and content), since `.quiver/local/certificates.json` sits in the project folder where a repository
  * or an archive can ship one: an entry or file not as the user saved it here is not applied.
  *
+ * `runner-script` records a Runner script (its code, interpreter, arguments, folder and env profile) as it was last
+ * saved through Quiver here or as the user confirmed it, so one that a pull or another program changed does not run
+ * before the user has seen it (`runnerScriptSpec`).
+ *
  * `db-sqlite-path` records that the user opened a SQLite connection's file outside the project here (its real path,
  * `{{variables}}` resolved), so a committed connection cannot point Quiver at any other file on the machine.
  */
-export const AUTO_RUN_KINDS = ['mcp-server', 'mock-server', 'realtime-connection', 'db-tunnel', 'db-sqlite-path', 'db-ssl-ca', 'api-certificate', 'git-config', 'secret-origin', 'db-secret', 'logs-secret', 'metabase-secret', 'queue-secret'] as const;
+export const AUTO_RUN_KINDS = ['mcp-server', 'mock-server', 'realtime-connection', 'db-tunnel', 'db-sqlite-path', 'db-ssl-ca', 'api-certificate', 'git-config', 'runner-script', 'secret-origin', 'db-secret', 'logs-secret', 'metabase-secret', 'queue-secret'] as const;
 export type AutoRunKind = (typeof AUTO_RUN_KINDS)[number];
 
 /** The approvals of this machine, kept by the host in its data folder (never in the project). */
@@ -111,4 +116,12 @@ export function mockAutoRunSpec(server: MockServer): unknown {
     fallback: server.fallback,
     routes: server.routes.map((r) => ({ enabled: r.enabled, method: r.method, path: r.path, status: r.status, headers: r.headers, body: r.body, delayMs: r.delayMs })),
   };
+}
+
+/** The fields of a Runner script that decide what it does; its name is not one. */
+export const RUNNER_SCRIPT_SPEC_FIELDS = ['language', 'code', 'interpreter', 'args', 'cwd', 'envProfile', 'extension'] as const;
+
+/** What a Runner script runs. */
+export function runnerScriptSpec(script: RunnerScript): unknown {
+  return Object.fromEntries(RUNNER_SCRIPT_SPEC_FIELDS.map((field) => [field, script[field] || undefined]));
 }

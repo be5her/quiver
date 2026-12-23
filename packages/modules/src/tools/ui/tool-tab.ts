@@ -4,6 +4,7 @@ import { Button, Checkbox, CodeEditor, HostBridge, Select, type Tab, type TabCom
 import { DnsLookup } from './dns-lookup';
 import { NetScan } from './net-scan';
 import { QrOutput, type QrResult } from './qr-output';
+import { RandomString } from './random-string';
 import { TOOLS, coerce, type ToolOption, type ToolSummary } from './tools';
 
 type OptionValue = string | boolean | number;
@@ -11,7 +12,7 @@ type OptionValue = string | boolean | number;
 /** One converter: the input on the left, the output on the right, options in the header. */
 @Component({
   selector: 'q-tool-tab',
-  imports: [Button, Checkbox, CodeEditor, DnsLookup, NetScan, QrOutput, Select],
+  imports: [Button, Checkbox, CodeEditor, DnsLookup, NetScan, QrOutput, RandomString, Select],
   templateUrl: './tool-tab.html',
   host: { class: 'flex flex-col h-full min-h-0' },
 })

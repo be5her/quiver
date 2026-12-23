@@ -3,6 +3,7 @@ import type { DbSchemaMatch } from '@quiver/core';
 import { Autofocus, EmptyState, Icon, Input, Spinner, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { Columns3, Search, Table2 } from 'lucide';
 import { DbActions } from './db-actions';
+import { tabDatabase } from './db-format';
 import { KindIcon } from './kind-icon';
 
 interface SearchResult {
@@ -69,6 +70,6 @@ export class SearchTab implements TabComponent {
   }
 
   protected open(match: DbSchemaMatch): void {
-    this.db.openTableTab(match.connectionId, match.table, match.kind === 'sqlite' ? null : match.database);
+    this.db.openTableTab(match.connectionId, match.table, tabDatabase(match.kind, match.database));
   }
 }

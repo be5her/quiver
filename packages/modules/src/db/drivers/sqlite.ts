@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { realPathOf } from '@quiver/core/node';
-import { QuiverError, assertOneStatement, qualifiedName, quoteIdentifier, splitStatements, tableFilterClause, type DbColumn, type DbConnection, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
+import { QuiverError, assertOneStatement, qualifiedName, quoteIdentifier, splitStatements, tableDatabase, tableFilterClause, type DbColumn, type DbConnection, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
 import { columnsEntry, emptyResult, normalizeValue, type Driver, type RunOptions, type TableRowsOptions } from './types';
 
 interface ColumnMeta {
@@ -102,8 +102,13 @@ export class SqliteDriver implements Driver {
     return this.all('PRAGMA database_list').map((r) => String(r.name));
   }
 
+  /** Every table is named with its database, `main` when none is given: unqualified, a temporary or attached table of that name could answer. */
+  private schemaFor(database?: string | null): string {
+    return `${quoteIdentifier('sqlite', tableDatabase('sqlite', database)!)}.`;
+  }
+
   async tables(database?: string | null): Promise<DbTable[]> {
-    const master = database && database !== 'main' ? `${quoteIdentifier('sqlite', database)}.sqlite_master` : 'sqlite_master';
+    const master = `${this.schemaFor(database)}sqlite_master`;
     return this.all(`SELECT name, type FROM ${master} WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name`).map((r) => ({
       name: String(r.name),
       type: r.type === 'view' ? 'view' : 'table',
@@ -113,7 +118,7 @@ export class SqliteDriver implements Driver {
   }
 
   async table(name: string, database?: string | null): Promise<DbTableDetail> {
-    const schema = database && database !== 'main' ? `${quoteIdentifier('sqlite', database)}.` : '';
+    const schema = this.schemaFor(database);
     const info = this.all(`PRAGMA ${schema}table_info(${quoteIdentifier('sqlite', name)})`);
     if (!info.length) throw new QuiverError('NOT_FOUND', `Table ${name} not found`);
     const columns: DbColumn[] = info.map((r) => ({
@@ -129,8 +134,7 @@ export class SqliteDriver implements Driver {
       unique: Number(idx.unique) === 1,
       columns: this.all(`PRAGMA ${schema}index_info(${quoteIdentifier('sqlite', String(idx.name))})`).map((c) => String(c.name)),
     }));
-    const master = schema ? `${schema}sqlite_master` : 'sqlite_master';
-    const ddl = this.all(`SELECT sql FROM ${master} WHERE name = ?`, name)[0]?.sql;
+    const ddl = this.all(`SELECT sql FROM ${schema}sqlite_master WHERE name = ?`, name)[0]?.sql;
     const primaryKey = info
       .filter((r) => Number(r.pk) > 0)
       .sort((a, b) => Number(a.pk) - Number(b.pk))
@@ -165,7 +169,7 @@ export class SqliteDriver implements Driver {
   }
 
   async columns(database?: string | null): Promise<DbTableColumns[]> {
-    const schema = database && database !== 'main' ? `${quoteIdentifier('sqlite', database)}.` : '';
+    const schema = this.schemaFor(database);
     return (await this.tables(database)).map((t) =>
       columnsEntry(
         t.name,
@@ -213,7 +217,8 @@ export class SqliteDriver implements Driver {
   }
 
   async tableRows(name: string, options: TableRowsOptions): Promise<DbTableRows> {
-    const target = qualifiedName('sqlite', name, options.database && options.database !== 'main' ? options.database : null);
+    const attached = options.database && options.database !== 'main' ? options.database : null;
+    const target = qualifiedName('sqlite', name, tableDatabase('sqlite', options.database));
     const where = tableFilterClause('sqlite', options.where);
     const order = options.orderBy ? ` ORDER BY ${quoteIdentifier('sqlite', options.orderBy)} ${options.direction === 'desc' ? 'DESC' : 'ASC'}` : '';
     const select = `SELECT * FROM ${target}${where}${order} LIMIT ${options.limit} OFFSET ${options.offset}`;
@@ -230,7 +235,7 @@ export class SqliteDriver implements Driver {
     } catch (err) {
       throw wrapError(err);
     }
-    return { columns, rows, total, approximate: false, limit: options.limit, offset: options.offset, durationMs: performance.now() - started };
+    return { location: { database: attached, schema: null }, columns, rows, total, approximate: false, limit: options.limit, offset: options.offset, durationMs: performance.now() - started };
   }
 }
 

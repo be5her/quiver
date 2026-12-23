@@ -158,9 +158,14 @@ const USERINFO = /^(\s*[A-Za-z][A-Za-z0-9+.-]*:\/\/)([^/?#\\]*)@/;
 export function redactUrl(url: string, options: RedactUrlOptions = {}): string {
   if (!url) return url;
   const names = new Set((options.names ?? []).map((n) => n.trim().toLowerCase()).filter(Boolean));
+  return scrubSecrets(maskUrlParts(url, redactLiteral, names), options.matcher ?? options.values);
+}
+
+/** A URL with `mask` applied to each of its credentials: a password or token before `@`, credential query parameters. */
+function maskUrlParts(url: string, mask: (value: string) => string, names: ReadonlySet<string> = new Set()): string {
   let out = url.replace(USERINFO, (_whole, scheme: string, info: string) => {
     const colon = info.indexOf(':');
-    return colon < 0 ? `${scheme}${redactLiteral(info)}@` : `${scheme}${info.slice(0, colon + 1)}${redactLiteral(info.slice(colon + 1))}@`;
+    return colon < 0 ? `${scheme}${mask(info)}@` : `${scheme}${info.slice(0, colon + 1)}${mask(info.slice(colon + 1))}@`;
   });
 
   const queryAt = out.indexOf('?');
@@ -173,13 +178,12 @@ export function redactUrl(url: string, options: RedactUrlOptions = {}): string {
         const eq = pair.indexOf('=');
         if (eq < 0) return pair;
         const name = decoded(pair.slice(0, eq));
-        return isSecretName(name) || names.has(name.trim().toLowerCase()) ? `${pair.slice(0, eq + 1)}${redactLiteral(pair.slice(eq + 1))}` : pair;
+        return isSecretName(name) || names.has(name.trim().toLowerCase()) ? `${pair.slice(0, eq + 1)}${mask(pair.slice(eq + 1))}` : pair;
       })
       .join('&');
     out = out.slice(0, queryAt + 1) + masked + (hashAt < 0 ? '' : out.slice(hashAt));
   }
-
-  return scrubSecrets(out, options.matcher ?? options.values);
+  return out;
 }
 
 /**
@@ -221,10 +225,18 @@ export function urlScrubValues(url: string): string[] {
   return [...new Set(out)];
 }
 
-/** The URL credentials (`urlScrubValues`) of every URL inside a text: a header `X-Upstream: postgres://u:pw@db/app`. */
+/**
+ * The URL credentials (`urlScrubValues`) of every URL inside a text: a header `X-Upstream: postgres://u:pw@db/app`. Of
+ * a credential written around a placeholder (`token=abcdefgh${id}`) the literal parts, when long enough to be one.
+ */
 export function textUrlScrubValues(text: string): string[] {
   if (!text) return [];
-  return [...text.matchAll(URL_IN_TEXT)].flatMap((m) => urlScrubValues(m[0]));
+  return urlsInText(text).flatMap(({ from, to, held }) => {
+    if (!held.length) return urlScrubValues(text.slice(from, to));
+    const inner = held.flatMap((span) => textUrlScrubValues(text.slice(span.from, span.to)));
+    const values = urlScrubValues(withHoles(text, from, to, held));
+    return [...inner, ...values.flatMap((v) => (v.includes(HOLE) ? v.split(HOLE).filter((part) => part.length >= USERINFO_TOKEN_LENGTH) : [v]))];
+  });
 }
 
 function base64Utf8(text: string): string {
@@ -375,11 +387,141 @@ export function redactHistoryEntry(entry: HistoryEntry, known: RedactUrlOptions 
 
 function textUrlSecretValues(text: string): string[] {
   if (!text) return [];
-  return [...text.matchAll(URL_IN_TEXT)].flatMap((m) => urlSecretValues(m[0]));
+  return urlsInText(text, false).flatMap(({ from, to }) => urlSecretValues(text.slice(from, to)));
 }
 
-/** A URL inside free text: an error message, a log line. Ends at whitespace, a quote or a bracket. */
-const URL_IN_TEXT = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>()[\]{}`]+/g;
+interface Span {
+  from: number;
+  to: number;
+}
+
+/** A URL found in a text, and the placeholders in it (`${host}`, `{host}`, `%(host)s`, `$(host)`). */
+interface UrlSpan extends Span {
+  held: Span[];
+}
+
+/** What ends a URL inside free text: whitespace, a quote or a bracket. */
+const URL_END = /[\s"'<>()[\]{}`]/;
+/** The longest scheme looked for: without a limit a long run of letters is read again from each of them. */
+const MAX_SCHEME = 31;
+/** The longest placeholder looked for, for the same reason. */
+const MAX_PLACEHOLDER = 300;
+
+/**
+ * The URLs inside free text (an error message, a log line, code). With `placeholders`, one that a program fills in
+ * (`https://${host}/?token=x`, a Python f-string, `%(name)s`) goes on after it; otherwise its bracket ends the URL. One
+ * pass over the text, whatever is in it: this runs on the main process over whole scripts and responses.
+ */
+function urlsInText(text: string, placeholders = true): UrlSpan[] {
+  const out: UrlSpan[] = [];
+  let done = 0;
+  for (let at = text.indexOf('://'); at >= 0; at = text.indexOf('://', Math.max(done, at + 3))) {
+    let from = -1;
+    for (let i = at - 1; i >= Math.max(done, at - MAX_SCHEME) && /[A-Za-z0-9+.-]/.test(text[i]); i--) if (/[A-Za-z]/.test(text[i])) from = i;
+    if (from < 0) continue;
+    const held: Span[] = [];
+    let to = at + 3;
+    while (to < text.length) {
+      // The stand-in character itself, should the text have it, is held too, so each one is put back where it was.
+      const end = !placeholders ? -1 : text[to] === HOLE ? to + 1 : placeholderEnd(text, to);
+      if (end > 0) {
+        held.push({ from: to, to: end });
+        to = end;
+      } else if (URL_END.test(text[to])) break;
+      else to++;
+    }
+    done = to;
+    if (to > at + 3) out.push({ from, to, held });
+  }
+  return out;
+}
+
+/** Where a placeholder that starts here ends, or -1: `{...}`, `${...}`, `#{...}`, `$(...)` with its brackets paired on one line, or `%(name)s`. */
+function placeholderEnd(text: string, at: number): number {
+  const c = text[at];
+  if (c !== '{' && c !== '$' && c !== '#' && c !== '%') return -1;
+  if (c === '%') {
+    if (text[at + 1] !== '(') return -1;
+    const named = /^%\(\w{1,100}\)[a-z]/.exec(text.slice(at, at + 105));
+    return named ? at + named[0].length : -1;
+  }
+  const open = c === '{' ? at : at + 1;
+  const bracket = text[open];
+  if (bracket !== '{' && !(c === '$' && bracket === '(')) return -1;
+  const close = bracket === '{' ? '}' : ')';
+  let depth = 0;
+  for (let i = open; i < Math.min(text.length, open + MAX_PLACEHOLDER) && text[i] !== '\n'; i++) {
+    if (text[i] === bracket) depth++;
+    else if (text[i] === close && --depth === 0) return i + 1;
+  }
+  return -1;
+}
+
+/** Stands for one placeholder while the URL around it is taken apart: a `?`, `@` or `&` inside one is not the URL's. */
+const HOLE = '\uE000';
+
+/** A URL of a text with each placeholder as a `HOLE`. */
+function withHoles(text: string, from: number, to: number, held: readonly Span[]): string {
+  let out = '';
+  let at = from;
+  for (const span of held) {
+    out += text.slice(at, span.from) + HOLE;
+    at = span.to;
+  }
+  return out + text.slice(at, to);
+}
+
+/** Masks the literal text of a credential around the placeholders in it. */
+function maskAroundHoles(value: string): string {
+  return value.split(HOLE).map(redactLiteral).join(HOLE);
+}
+
+/** A text with the credentials of every URL in it masked by `mask`, which keeps each `HOLE`. */
+function maskUrlsInText(text: string, mask: (value: string) => string): string {
+  let out = '';
+  let at = 0;
+  for (const { from, to, held } of urlsInText(text)) {
+    let next = 0;
+    // A placeholder's own text may hold a URL again (`${base ?? 'https://u:pw@h'}`).
+    const inside = ({ from: start, to: end }: Span) => maskUrlsInText(text.slice(start, end), mask);
+    out += text.slice(at, from) + maskUrlParts(withHoles(text, from, to, held), mask).replace(/\uE000/g, () => inside(held[next++]));
+    at = to;
+  }
+  return out + text.slice(at);
+}
+
+/** What a program fills in without brackets: `$TOKEN`, `%TOKEN%`, `%s`. */
+const PLAIN_PLACEHOLDER = /\$[A-Za-z_]\w*|%[A-Za-z_]\w*%|%[sdr]/g;
+
+/**
+ * Code as an agent reads it: the credentials of its URLs masked and what stands for one left alone: `${token}`,
+ * `{token}`, `%(token)s`, and a value that is nothing but `$TOKEN`, `%TOKEN%` or `%s` (`pa$word` is a password).
+ */
+export function scrubCode(text: string): string {
+  if (!text) return text;
+  const onlyPlaceholders = (value: string) => PLAIN_PLACEHOLDER.test(value) && /^[-_.:\uE000]*$/.test(value.replace(PLAIN_PLACEHOLDER, ''));
+  return maskUrlsInText(text, (value) => {
+    PLAIN_PLACEHOLDER.lastIndex = 0;
+    return onlyPlaceholders(value) ? value : maskAroundHoles(value);
+  });
+}
+
+/** Where a shell would end a word or run something: what follows in a credential's place may be a command. */
+const COMMAND_START = /[;|&`<>\n]|\$\(/;
+
+/**
+ * An argument as the user is asked about it: the credentials of its URLs masked, but never what a shell would read as
+ * a command after one (`https://h/?token=x;curl...`), since the user decides by what is shown.
+ */
+export function scrubShown(text: string): string {
+  if (!text) return text;
+  const mask = (value: string) => {
+    const end = value.search(COMMAND_START);
+    return end < 0 ? maskAroundHoles(value) : maskAroundHoles(value.slice(0, end)) + value.slice(end);
+  };
+  // A URL by itself is one to its end, brackets and quotes in its password included.
+  return /^\s*[A-Za-z][A-Za-z0-9+.-]{0,30}:\/\/\S+\s*$/.test(text) ? maskUrlParts(text, mask) : maskUrlsInText(text, mask);
+}
 
 /**
  * A free text (an error message, a log line) with the credentials of every URL in it masked (`redactUrl`: a password
@@ -387,7 +529,7 @@ const URL_IN_TEXT = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>()[\]{}`]+/g;
  */
 export function scrubText(text: string, values: SecretValues = []): string {
   if (!text) return text;
-  return scrubSecrets(text.replace(URL_IN_TEXT, (url) => redactUrl(url)), values);
+  return scrubSecrets(maskUrlsInText(text, maskAroundHoles), values);
 }
 
 /**

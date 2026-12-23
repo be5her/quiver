@@ -1,0 +1,55 @@
+<input
+  #field
+  qInput
+  class="h-7 text-xs font-mono"
+  role="combobox"
+  aria-autocomplete="list"
+  aria-haspopup="listbox"
+  [attr.aria-label]="label()"
+  [attr.aria-expanded]="open()"
+  [attr.aria-controls]="open() ? listId : null"
+  [attr.aria-activedescendant]="open() && active() >= 0 ? optionId(active()) : null"
+  [attr.aria-invalid]="!!error()"
+  [attr.data-testid]="testId()"
+  [class.border-danger]="!!error()"
+  [value]="value()"
+  [placeholder]="placeholder()"
+  [title]="error() ?? hint()"
+  (input)="typed($event)"
+  (compositionend)="typed()"
+  (keydown)="keydown($event)"
+  (keyup)="caretMoved($event)"
+  (click)="caretMoved()"
+  (blur)="close()"
+/>
+@if (open()) {
+  <div
+    #panel
+    class="fixed z-50 min-w-56 max-w-[min(32rem,calc(100vw-8px))] flex flex-col rounded-md border border-edge bg-elevated shadow-lg text-xs text-fg select-none"
+    style="visibility: hidden"
+    [attr.data-testid]="testId() + '-popup'"
+    (mousedown)="$event.preventDefault()"
+  >
+    <div class="max-h-60 overflow-y-auto py-1" role="listbox" [id]="listId" [attr.aria-label]="label() + ' suggestions'" [attr.data-testid]="testId() + '-list'">
+      @for (item of items(); track $index) {
+        <div
+          role="option"
+          class="flex items-center gap-4 px-2.5 py-1 cursor-pointer"
+          [class.bg-accent/20]="$index === active()"
+          [id]="optionId($index)"
+          [attr.aria-selected]="$index === active()"
+          [attr.data-testid]="testId() + '-option'"
+          [title]="item.label"
+          (pointermove)="active.set($index)"
+          (click)="accept(item)"
+        >
+          <span class="flex-1 min-w-0 truncate font-mono" data-label>{{ item.label }}</span>
+          <span class="shrink-0 max-w-40 truncate text-[11px] text-muted">{{ item.detail }}</span>
+        </div>
+      }
+    </div>
+    @if (more()) {
+      <div class="px-2.5 py-1 border-t border-edge text-[11px] text-muted" [attr.data-testid]="testId() + '-more'">There is more: type to narrow the list</div>
+    }
+  </div>
+}

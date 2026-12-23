@@ -1,4 +1,4 @@
-import { jsonPath } from './json-path';
+import { jsonPath, jsonTypeOf } from './json-path';
 import type { ApiResponse, Check, CheckOp, CheckResult, CheckTarget } from './models/api';
 import { MIN_SCRUB_LENGTH, REDACTED, scrubSecrets } from './redact';
 
@@ -125,12 +125,6 @@ function read(check: Pick<Check, 'on' | 'path'>, response: CheckSourceResponse):
   }
 }
 
-function typeOf(value: unknown): string {
-  if (value === null) return 'null';
-  if (Array.isArray(value)) return 'array';
-  return typeof value;
-}
-
 function asText(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value);
 }
@@ -233,7 +227,7 @@ export function evaluateCheck(check: Check, response: CheckSourceResponse): Chec
       return result(ok, ok || text.length <= MATCH_TEXT_LIMIT ? undefined : `Expected ${want} in its first ${MATCH_TEXT_LIMIT / 1024} KB, got ${shown(check, actual)}`);
     }
     case 'isType':
-      return result(typeOf(actual) === expected.trim().toLowerCase(), `Expected ${want}, got ${typeOf(actual)}`);
+      return result(jsonTypeOf(actual) === expected.trim().toLowerCase(), `Expected ${want}, got ${jsonTypeOf(actual)}`);
   }
 }
 

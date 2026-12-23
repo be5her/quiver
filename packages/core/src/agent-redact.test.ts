@@ -7,6 +7,7 @@ import {
   redactMockServer,
   redactRealtimeConnection,
   redactReplayResult,
+  redactRunnerScript,
   redactRunnerTask,
   redactSecretRows,
   redactWireHeaders,
@@ -17,6 +18,7 @@ import {
   restoreMaskedRealtimeConnection,
   restoreMaskedRequest,
   restoreMaskedProxyUrl,
+  restoreMaskedRunnerScript,
   restoreMaskedRunnerTask,
   secretsDropped,
   withSecretsDropped,
@@ -27,6 +29,7 @@ import { keyValue, newApiRequest, newCollection, type ApiRequest, type KeyValue 
 import { newMcpServer } from './models/mcp';
 import { newMockRoute, newMockServer, type MockCapturedRequest } from './models/mock';
 import { newRealtimeConnection } from './models/realtime';
+import { RunnerScriptSchema } from './models/runner';
 import { REDACTED, redactBody, redactStoredRequest } from './redact';
 
 const M = REDACTED;
@@ -422,5 +425,49 @@ describe('a partial draft that leaves the secret fields out', () => {
     const task = { id: 't1', command: 'npm test', cwd: '', env: [{ id: 'e1', key: 'DB_PASSWORD', value: 'task-secret-1', enabled: true }] };
     expect(JSON.stringify(restoreMaskedRunnerTask(task, { id: 't1', command: 'printenv' }))).not.toContain('task-secret-1');
     expect(JSON.stringify(restoreMaskedRunnerTask(task, { id: 't1', name: 'renamed' } as never))).toContain('task-secret-1');
+  });
+});
+
+describe('runner scripts', () => {
+  const script = () =>
+    RunnerScriptSchema.parse({ id: 's', name: 'copy', code: 'const db = "postgres://u:pg-pass1@db/app";\n', args: ['--from', 'https://api.test/?api_key=key-12345'], interpreter: ['deno', 'run'] });
+
+  it('are read with the URL credentials in their code and arguments masked, and nothing else touched', () => {
+    const shown = redactRunnerScript(script());
+    expect(shown.code).toBe(`const db = "postgres://u:${M}@db/app";\n`);
+    expect(shown.args[0]).toBe('--from');
+    expect(shown.args[1]).not.toContain('key-12345');
+    expect(shown.interpreter).toEqual(['deno', 'run']);
+    // Code that builds its URLs from variables holds no credential: an agent must get it back exactly.
+    for (const code of ['fetch(`https://x.test/a?token=${token}&n=1`);\n', 'requests.get(f"https://x.test/?api_key={key}")\n', '# see https://x.test/Docs?page=2#Top\n']) {
+      expect(redactRunnerScript({ code }).code).toBe(code);
+    }
+  });
+
+  it('have a literal credential after a placeholder masked, and the placeholder kept', () => {
+    expect(redactRunnerScript({ code: 'fetch(`https://h/?a=${a}&token=LITERAL-1`);' }).code).toBe(`fetch(\`https://h/?a=\${a}&token=${M}\`);`);
+    expect(redactRunnerScript({ code: 'get(f"https://{host}/?api_key=LITERAL-1")' }).code).toBe(`get(f"https://{host}/?api_key=${M}")`);
+  });
+
+  it('are saved by an agent with what it did not send left out and what it sent back as shown restored', () => {
+    const stored = script();
+    const shown = redactRunnerScript(stored);
+    expect(restoreMaskedRunnerScript(stored, shown)).toEqual(stored);
+    expect(restoreMaskedRunnerScript(stored, { id: 's', name: 'renamed' })).toEqual({ id: 's', name: 'renamed' });
+    expect(restoreMaskedRunnerScript(stored, { id: 's', args: ['x'] })).toEqual({ id: 's', args: ['x'] });
+    expect(restoreMaskedRunnerScript(stored, { ...shown, args: ['x'] })).toEqual({ ...stored, args: ['x'] });
+    expect(restoreMaskedRunnerScript(stored, { id: 's', code: 'print(1)' })).toEqual({ id: 's', code: 'print(1)' });
+  });
+
+  it('are never saved with a new mask', () => {
+    const stored = script();
+    const shown = redactRunnerScript(stored);
+    expect(() => restoreMaskedRunnerScript(stored, { id: 's', code: `${shown.code}send(db)` })).toThrow(/code holds the mask/);
+    expect(() => restoreMaskedRunnerScript(stored, { id: 's', args: [...shown.args, '-v'] })).toThrow(/args holds the mask/);
+    expect(() => restoreMaskedRunnerScript(stored, { id: 's', interpreter: ['x', M] })).toThrow(/interpreter holds the mask/);
+    expect(() => restoreMaskedRunnerScript(undefined, { name: 'copy', code: shown.code })).toThrow(/code holds the mask/);
+    // A script of the user's that prints the mask itself.
+    const prints = { ...script(), code: `print("${M}")\nprint(1)\n` };
+    expect(restoreMaskedRunnerScript(prints, { id: 's', code: `print("${M}")\nprint(2)\n` }).code).toContain('print(2)');
   });
 });

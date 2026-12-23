@@ -25,6 +25,7 @@ import {
   type AgentPermissionRule,
   type BackgroundStatus,
   type Caller,
+  type ClipboardApi,
   type ErrorPayload,
   type GlobalConfig,
   type HostApi,
@@ -54,6 +55,8 @@ export interface HostOptions {
   pickFile?(options?: { title?: string; filters?: { name: string; extensions: string[] }[]; defaultPath?: string }): Promise<string | undefined>;
   /** Native "save as" dialog; returns the chosen path, which may not exist yet. */
   pickSavePath?(options?: { title?: string; filters?: { name: string; extensions: string[] }[]; defaultPath?: string }): Promise<string | undefined>;
+  /** The system clipboard, write-only; absent for the headless CLI. */
+  clipboard?: ClipboardApi;
   /** Show a folder in the OS file manager; absent in smoke runs. */
   revealFolder?(folder: string): Promise<void>;
   /** In-app updates; absent in development and smoke runs. */
@@ -161,6 +164,7 @@ export class Host {
       web: opts.web,
       emit: (event, payload) => this.emit(event, payload),
       dialogs: opts.pickFile ? { pickFile: opts.pickFile } : undefined,
+      clipboard: opts.clipboard,
       revealFolder: opts.revealFolder,
       approvals: { request: (request, signal) => this.approvals.request(request, signal) },
       autoRun: new AutoRunApprovals(path.join(opts.userDataDir, AUTO_RUN_FILE), opts.autoRun !== false),
@@ -766,7 +770,7 @@ export class Host {
         id: 'mcp.approval.respond',
         title: 'Answer an agent call waiting for approval',
         description:
-          'Allows the call once, allows the tool for this agent until Quiver restarts (session), allows the tool for good by adding an allow rule (always: in the workspace rules when one of them matches the tool, otherwise the global ones; with scope "action", the rule names only the action of this call, db.query.run#select), or denies the call. Only the UI answers.',
+          'Allows the call once, allows the tool for this agent until Quiver restarts (session; for a tool with actions, only the action of this call), allows the tool for good by adding an allow rule (always: in the workspace rules when one of them matches the tool, otherwise the global ones; with scope "action", the rule names only the action of this call, db.query.run#select), or denies the call. Only the UI answers.',
         scope: 'global',
         hidden: true,
         input: z.object({ id: z.string(), choice: z.enum(['once', 'session', 'always', 'deny']), scope: z.enum(['tool', 'action']).default('tool') }),
@@ -788,7 +792,7 @@ export class Host {
       defineCommand({
         id: 'mcp.approval.clearGrants',
         title: 'Forget tools allowed until restart',
-        description: 'Takes back every "allow this tool for this agent until Quiver restarts", so those calls ask again.',
+        description: 'Takes back every "allow this tool (or this action of it) for this agent until Quiver restarts", so those calls ask again.',
         scope: 'global',
         hidden: true,
         input: z.object({}),

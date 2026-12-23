@@ -35,6 +35,11 @@ export class ShellStartup {
         const other = workspaceId !== this.app.activeWorkspaceId() ? this.app.workspaces().find((w) => w.id === workspaceId)?.name : undefined;
         this.toasts.notify(`Agents may now send ${other ? `the secrets of ${other}` : "this workspace's secrets"} to ${origin}`, 'info');
       }),
+      // An agent's generated secret replaced whatever the user had copied; the value itself never comes this way.
+      this.host.on('tools.random.copied', ({ agent, length, strengthBits }) => {
+        const who = agent === 'unknown' ? 'An agent' : agent;
+        this.toasts.notify(`${who} put a generated value (${length} characters, ${strengthBits} bits) in your clipboard, replacing what was there`, 'info', { replaces: 'tools.random.copied' });
+      }),
       this.actions.register(),
     ];
     this.destroyRef.onDestroy(() => offs.forEach((off) => off()));

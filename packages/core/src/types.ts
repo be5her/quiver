@@ -230,6 +230,12 @@ export interface SecretsApi {
  */
 export type ConfigUpdate = Partial<GlobalConfig> | ((current: GlobalConfig) => Partial<GlobalConfig>);
 
+/** The system clipboard, to put something there for the user. Write-only on purpose: nothing in Quiver may read what the user copied. */
+export interface ClipboardApi {
+  /** Replaces what the clipboard holds. */
+  writeText(text: string): Promise<void>;
+}
+
 /** What the host (Electron main process, or a CLI) gives to commands. */
 export interface HostApi {
   readonly version: string;
@@ -239,6 +245,8 @@ export interface HostApi {
   dialogs?: {
     pickFile(options?: { title?: string; filters?: { name: string; extensions: string[] }[]; defaultPath?: string }): Promise<string | undefined>;
   };
+  /** Present in the app; absent in the headless CLI. */
+  clipboard?: ClipboardApi;
   /** Opens a folder in the system's file manager; present when the host has a window. */
   revealFolder?(folder: string): Promise<void>;
   config: {
@@ -309,6 +317,8 @@ export interface CommandDefinition<S extends AnyZodObject = AnyZodObject, O = un
    * Throws to refuse the call without asking.
    */
   beforeApproval?(input: z.infer<S>, ctx: CommandContext): Promise<void>;
+  /** What an agent should do instead when the permissions or the user refuse its call, added to the message it gets. */
+  refusalHint?(input: z.infer<S>): string | undefined;
   /**
    * What one call does, for a command that does several things (a query runner runs a SELECT or a DROP TABLE), so an
    * agent rule can name it: `db.query.run#ddl`. Optional; a command without it is matched by its id alone.
@@ -468,12 +478,14 @@ export interface HostEvents {
   'todo.changed': { workspaceId: string };
   /** Git: the working tree, index or HEAD changed (`status`), branches or refs moved (`branches`), the stashes changed (`stashes`), the pull request list was refreshed (`prs`), or worktrees were added, removed, locked or switched (`worktrees`). */
   'git.changed': { workspaceId: string; reason: 'status' | 'branches' | 'stashes' | 'prs' | 'worktrees' };
-  /** Process runner: saved tasks changed (`tasks`), a process changed state (`state`), or a run printed output (`output`, throttled). */
+  /** Process runner: saved tasks or scripts changed (`tasks`), a process changed state (`state`), or a run printed output (`output`, throttled). `taskId` is `script:<id>` for a script. */
   'runner.changed': { workspaceId: string; reason: 'tasks' | 'state' | 'output'; taskId?: string; runId?: string };
   /** Queues: connections changed (`connections`), messages were produced or purged (`messages`), or a live consumer got messages or ended (`consumer`); `destination` when one topic or queue was touched. */
   'queues.changed': { workspaceId: string; reason: 'connections' | 'messages' | 'consumer'; connectionId?: string; consumerId?: string; destination?: string };
   /** Tools: a network scan got through more addresses (`done` of `total`), with the host just found, if any. */
   'tools.netscan.progress': { scanId: string; done: number; total: number; host?: NetScanHost };
+  /** Tools: an agent had a random string generated into the user's clipboard. Its length and strength, never the value. */
+  'tools.random.copied': { agent: string; length: number; strengthBits: number };
   /** The in-app updater moved: checking, a version found, download progress, downloaded, or an error. */
   'app.update': UpdateState;
 }

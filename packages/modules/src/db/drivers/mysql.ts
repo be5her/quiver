@@ -283,6 +283,7 @@ export class MySqlDriver implements Driver {
       }
     }
     return {
+      location: { database: db, schema: null },
       columns: (fields ?? []).map((f) => ({ name: f.name, type: typeName(f) })),
       rows: (rows as unknown[][]).slice(0, options.limit).map((r) => r.map(normalizeValue)),
       total,
