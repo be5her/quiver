@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { killTree, pathDirs, runToEnd, spawnTree, userExeSearchEnv, whichProgram, whichSync } from './process';
+import { envValue, killTree, mergeEnv, pathDirs, runToEnd, spawnTree, userExeSearchEnv, whichProgram, whichSync } from './process';
 
 const node = process.execPath;
 
@@ -196,5 +196,19 @@ describe('process helpers', () => {
     const env = { NoDefaultCurrentDirectoryInExePath: '1', QUIVER_SET_NO_CWD_EXE: '1', A: 'b' };
     expect(userExeSearchEnv(env)).toEqual({ A: 'b' });
     expect(userExeSearchEnv({ NoDefaultCurrentDirectoryInExePath: '1' })).toEqual({ NoDefaultCurrentDirectoryInExePath: '1' });
+  });
+});
+
+describe('environments', () => {
+  const windows = process.platform === 'win32';
+
+  it('merge without two spellings of one variable on Windows, the later one winning', () => {
+    const merged = mergeEnv<NodeJS.ProcessEnv>({ Path: 'a', KEEP: '1' }, { PATH: 'b' }, { x: '1', X: '2' });
+    expect(merged).toEqual(windows ? { KEEP: '1', PATH: 'b', X: '2' } : { Path: 'a', KEEP: '1', PATH: 'b', x: '1', X: '2' });
+  });
+
+  it('are read whatever case a name was set in on Windows', () => {
+    expect(envValue({ PythonPath: 'a' }, 'PYTHONPATH')).toBe(windows ? 'a' : undefined);
+    expect(envValue({ PYTHONPATH: '' }, 'PYTHONPATH')).toBe('');
   });
 });

@@ -1,4 +1,6 @@
-import { maskArguments, type AgentCallDecision } from './approvals';
+import type { z } from 'zod';
+import { maskArguments, type AgentCallDecision, type ApprovalDetails, type ApprovalSubject } from './approvals';
+import { canonicalJson } from './auto-run';
 import { QuiverError } from './errors';
 import { decideAgentPermission, workspaceRulesFor } from './permissions';
 import { scrubDeep, scrubText } from './redact';
@@ -144,7 +146,8 @@ export class CommandRegistry {
     const mcp = ctx.host.config.get().mcp;
     const refuse = (decision: AgentCallDecision, reason: string, message: string, extra: Record<string, unknown> = {}): never => {
       trace.decision = decision;
-      throw new QuiverError('MUTATION_BLOCKED', message, { reason, ...extra });
+      const hint = command.refusalHint?.(input as never);
+      throw new QuiverError('MUTATION_BLOCKED', hint ? `${message} ${hint}` : message, { reason, ...extra });
     };
     if (mcp.paused) refuse('paused', 'paused', 'Agents are paused in Quiver. The user can resume them from the status bar or Settings > MCP.');
 
@@ -196,12 +199,20 @@ export class CommandRegistry {
     }
     const workspace = ctx.workspace ? { id: ctx.workspace.id, name: ctx.workspace.name, path: ctx.workspace.path } : null;
     const agent = ctx.agent ?? { name: 'unknown', version: null, userAgent: null };
-    const outcome = await ctx.host.approvals!.request({ agent, workspace, commandId: id, title: command.title, input: maskArguments(input), mutating: mutates, ...actionDetails }, ctx.signal);
+    const about = await aboutCall(command, input, ctx);
+    const outcome = await ctx.host.approvals!.request(
+      { agent, workspace, commandId: id, title: command.title, input: maskArguments(input), mutating: mutates, ...actionDetails, ...(about ? { about } : {}) },
+      ctx.signal,
+    );
     if (outcome.approved) {
       // The user may have paused agents or made the permissions stricter while the call waited; that wins.
       const now = ctx.host.config.get().mcp;
       if (now.paused) refuse('paused', 'paused', `Command "${id}" was waiting for the user's approval when agents were paused.`);
       refuseDenied(decide(now));
+      // What the user read must still be what runs: it may have been saved or pulled anew while the call waited.
+      if (about && canonicalJson(await aboutCall(command, input, ctx)) !== canonicalJson(about)) {
+        refuse('refused', 'changed', `${about.title} changed while the call waited for the user's approval, so what they allowed is not what would run. Try again, and the user is asked about it as it is now.`, actionDetails);
+      }
       trace.decision = 'approved';
       return mutates;
     }
@@ -209,6 +220,15 @@ export class CommandRegistry {
     if (outcome.reason === 'paused') refuse('paused', 'paused', `Command ${what} was waiting for the user's approval when agents were paused.`, actionDetails);
     if (outcome.reason === 'cancelled') refuse('cancelled', 'cancelled', `Command ${what} stopped waiting for the user's approval because the call was cancelled.`, actionDetails);
     return refuse('denied', 'denied', `The user denied ${what}.`, actionDetails);
+  }
+}
+
+/** What a command says its call acts on, for the approval dialog. A call it cannot describe (nothing saved under that id) is asked about by its arguments alone. */
+async function aboutCall(command: CommandDefinition & ApprovalDetails, input: unknown, ctx: CommandContext): Promise<ApprovalSubject | undefined> {
+  try {
+    return await command.about?.(input as never, ctx);
+  } catch {
+    return undefined;
   }
 }
 
@@ -232,7 +252,7 @@ export function scrubAgentError(err: unknown, values: string[] = []): unknown {
 }
 
 /** Typed helper so module authors get inference on `handler` from `input`. */
-export function defineCommand<S extends AnyZodObject, O>(def: CommandDefinition<S, O>): CommandDefinition {
+export function defineCommand<S extends AnyZodObject, O>(def: CommandDefinition<S, O> & ApprovalDetails<z.infer<S>>): CommandDefinition {
   return def as unknown as CommandDefinition;
 }
 

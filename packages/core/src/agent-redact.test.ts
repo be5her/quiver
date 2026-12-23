@@ -444,13 +444,30 @@ describe('runner scripts', () => {
     }
   });
 
-  it('get their credentials back only while nothing but the name changed', () => {
+  it('have a literal credential after a placeholder masked, and the placeholder kept', () => {
+    expect(redactRunnerScript({ code: 'fetch(`https://h/?a=${a}&token=LITERAL-1`);' }).code).toBe(`fetch(\`https://h/?a=\${a}&token=${M}\`);`);
+    expect(redactRunnerScript({ code: 'get(f"https://{host}/?api_key=LITERAL-1")' }).code).toBe(`get(f"https://{host}/?api_key=${M}")`);
+  });
+
+  it('are saved by an agent with what it did not send left out and what it sent back as shown restored', () => {
     const stored = script();
     const shown = redactRunnerScript(stored);
     expect(restoreMaskedRunnerScript(stored, shown)).toEqual(stored);
-    expect(restoreMaskedRunnerScript(stored, { id: 's', name: 'renamed' })).toEqual({ ...stored, name: 'renamed' });
-    for (const change of [{ code: `${shown.code}send(db)` }, { interpreter: ['curl'] }, { args: ['x'] }, { language: 'python' as const }, { cwd: 'other' }, { envProfile: 'prod' }, { extension: 'ts' }]) {
-      expect(JSON.stringify(restoreMaskedRunnerScript(stored, { id: 's', ...change }))).not.toMatch(/pg-pass1|key-12345/);
-    }
+    expect(restoreMaskedRunnerScript(stored, { id: 's', name: 'renamed' })).toEqual({ id: 's', name: 'renamed' });
+    expect(restoreMaskedRunnerScript(stored, { id: 's', args: ['x'] })).toEqual({ id: 's', args: ['x'] });
+    expect(restoreMaskedRunnerScript(stored, { ...shown, args: ['x'] })).toEqual({ ...stored, args: ['x'] });
+    expect(restoreMaskedRunnerScript(stored, { id: 's', code: 'print(1)' })).toEqual({ id: 's', code: 'print(1)' });
+  });
+
+  it('are never saved with a new mask', () => {
+    const stored = script();
+    const shown = redactRunnerScript(stored);
+    expect(() => restoreMaskedRunnerScript(stored, { id: 's', code: `${shown.code}send(db)` })).toThrow(/code holds the mask/);
+    expect(() => restoreMaskedRunnerScript(stored, { id: 's', args: [...shown.args, '-v'] })).toThrow(/args holds the mask/);
+    expect(() => restoreMaskedRunnerScript(stored, { id: 's', interpreter: ['x', M] })).toThrow(/interpreter holds the mask/);
+    expect(() => restoreMaskedRunnerScript(undefined, { name: 'copy', code: shown.code })).toThrow(/code holds the mask/);
+    // A script of the user's that prints the mask itself.
+    const prints = { ...script(), code: `print("${M}")\nprint(1)\n` };
+    expect(restoreMaskedRunnerScript(prints, { id: 's', code: `print("${M}")\nprint(2)\n` }).code).toContain('print(2)');
   });
 });

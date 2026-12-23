@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { keyValue, newApiRequest, type ApiRequest, type HistoryEntry } from './models/api';
-import { REDACTED, isSecretName, redactHistoryEntry, redactLiteral, redactRequest, redactSent, redactUrl, requestSecretValues, scrubDeep, scrubResponse, scrubSecrets, scrubText, secretMatcher, urlSecretValues, urlScrubValues, textUrlScrubValues, basicAuthForms } from './redact';
+import { REDACTED, isSecretName, redactHistoryEntry, redactLiteral, redactRequest, redactSent, redactUrl, requestSecretValues, scrubDeep, scrubCode, scrubResponse, scrubSecrets, scrubShown, scrubText, secretMatcher, urlSecretValues, urlScrubValues, textUrlScrubValues, basicAuthForms } from './redact';
 
 const M = REDACTED;
 
@@ -385,5 +385,56 @@ describe('what agents read is scrubbed of every form a credential takes', () => 
   it('redactSent masks URL credentials in other headers and the body', () => {
     const sent = redactSent({ method: 'POST', url: 'https://api.test/', headers: [['X-Upstream', 'postgres://u:pw-upstream@db/app']], bodyPreview: 'go to https://u:pw-body12@h.test' });
     expect(JSON.stringify(sent)).not.toMatch(/pw-upstream|pw-body12/);
+  });
+});
+
+describe('URLs in a text', () => {
+  const M = REDACTED;
+
+  it('are read in one pass, however long a run of letters is', () => {
+    const started = performance.now();
+    for (const text of ['a'.repeat(1_000_000), 'a://'.repeat(250_000), 'a://{'.repeat(200_000), `https://h/${'{'.repeat(1_000_000)}`, `https://h/?token=${'x'.repeat(1_000_000)}`, '\uE000'.repeat(1_000_000)]) {
+      scrubText(text);
+      scrubCode(text);
+      scrubShown(text);
+      textUrlScrubValues(text);
+    }
+    // Quadratic, one of these took minutes.
+    expect(performance.now() - started).toBeLessThan(20_000);
+    expect(scrubText(`${'a'.repeat(1_000_000)}://u:secret-1@h`)).toContain(`://u:${M}@h`);
+  }, 30_000);
+
+  it('go on after a placeholder, which stays, with the literal credentials masked', () => {
+    for (const [text, shown] of [
+      ['`https://h/?a=${a}&token=LITERAL-1`', `\`https://h/?a=\${a}&token=${M}\``],
+      ['`https://${host}/?api_key=LITERAL-1&n=2`', `\`https://\${host}/?api_key=${M}&n=2\``],
+      ['`https://${user}:LITERAL-1@h/${x ? "a?b" : "c@d"}?sig=${sig}`', `\`https://\${user}:${M}@h/\${x ? "a?b" : "c@d"}?sig=\${sig}\``],
+      ['f"https://{host}/v1?env={env}&token=LITERAL-1"', `f"https://{host}/v1?env={env}&token=${M}"`],
+      ['"https://%(host)s/?token=LITERAL-1&a=%(token)s"', `"https://%(host)s/?token=${M}&a=%(token)s"`],
+      ['curl https://h/$(date +%s)?token=LITERAL-1', `curl https://h/$(date +%s)?token=${M}`],
+      ["`${base ?? 'https://u:LITERAL-1@h'}/x`", `\`\${base ?? 'https://u:${M}@h'}/x\``],
+      ["`https://h/${base ?? 'https://u:LITERAL-1@h'}`", `\`https://h/\${base ?? 'https://u:${M}@h'}\``],
+    ]) {
+      expect(scrubCode(text)).toBe(shown);
+      expect(scrubText(text)).toBe(shown);
+      expect(textUrlScrubValues(text)).toEqual(text.includes('LITERAL-1') ? expect.arrayContaining(['LITERAL-1']) : []);
+    }
+    // The text's own character that stands for a placeholder meanwhile.
+    expect(scrubCode('https://h/\uE000${a}\uE000?token=x-1234 \uE000')).toBe(`https://h/\uE000\${a}\uE000?token=${M} \uE000`);
+  });
+
+  it('keep $NAME, %NAME% and %s in code, but not a password that only looks a little like one', () => {
+    for (const code of ['https://api.test/?token=$TOKEN', 'postgres://$USER:$PASS@db/app', 'postgres://u:%s@h', 'https://h/?api_key=%s&x=1', 'https://h/?token=%TOKEN%', 'https://$TOKEN@h', 'https://h/?token={}']) {
+      expect(scrubCode(code), code).toBe(code);
+    }
+    expect(scrubCode('postgres://u:pa$word@h')).toBe(`postgres://u:${M}@h`);
+    expect(scrubCode('postgres://u:x%sy@h')).toBe(`postgres://u:${M}@h`);
+    // A message or a log line holds no code: there a value that begins with $ may be the password.
+    expect(scrubText('postgres://u:$ecret1@h')).toBe(`postgres://u:${M}@h`);
+  });
+
+  it('collect only the long literal parts of a credential written around a placeholder', () => {
+    expect(textUrlScrubValues('`https://h/?key=user-${id}`')).toEqual([]);
+    expect(textUrlScrubValues('`https://h/?key=live-abcdef12${id}`')).toEqual(['live-abcdef12']);
   });
 });

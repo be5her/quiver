@@ -1,8 +1,8 @@
-import { promises as fs, readlinkSync } from 'node:fs';
+import { promises as fs, readlinkSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 import { QuiverError, joinCommandLine, type RunnerScript, type WorkspaceApi } from '@quiver/core';
-import { pathDirs, realPathOf, whichProgram, whichSync } from '@quiver/core/node';
+import { envValue, mergeEnv, pathDirs, realPathOf, whichProgram, whichSync } from '@quiver/core/node';
 import { leavesFolder } from './paths';
 
 // What starting a script takes: its interpreter found, its code written to a file of its own, and the argument list
@@ -22,12 +22,25 @@ export interface ScriptStart {
 
 // ---------- the interpreter ----------
 
+/** A folder as the file system knows it: links and short names (`RUNNER~1`) followed, in one case where case means nothing. */
+function realFolder(dir: string): string {
+  let real = path.resolve(dir);
+  try {
+    real = realpathSync.native(real);
+  } catch {
+    // Not there: then no program is in it either.
+  }
+  return process.platform === 'win32' || process.platform === 'darwin' ? real.toLowerCase() : real;
+}
+
 /**
  * The environment a program is looked up in: PATH without the workspace's own folders, which npm puts there
- * (`node_modules/.bin`) and where whoever wrote the repository could plant a `python.exe`.
+ * (`node_modules/.bin`) and where whoever wrote the repository could plant a `python.exe`. Compared by real path, so
+ * a folder of the project under another spelling is one too.
  */
 function searchEnv(root: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const outside = pathDirs(env.PATH ?? env.Path ?? '').filter((dir) => leavesFolder(path.relative(root, dir)));
+  const realRoot = realFolder(root);
+  const outside = pathDirs(envValue(env, 'PATH') ?? '').filter((dir) => leavesFolder(path.relative(root, dir)) && leavesFolder(path.relative(realRoot, realFolder(dir))));
   return { ...env, PATH: outside.map((dir) => (dir.includes(path.delimiter) ? `"${dir}"` : dir)).join(path.delimiter) };
 }
 
@@ -53,6 +66,15 @@ export function isStorePython(target: string): boolean {
   return /\\WindowsApps\\/i.test(target) && !/\\AppInstallerPythonRedirector\.exe$/i.test(target);
 }
 
+/**
+ * What the Windows launcher (`py.exe`) is told besides: without a version it reads the script's first line, and a `#!`
+ * there may name any program to start instead of Python.
+ */
+function launcherArgs(program: string, args: string[]): string[] {
+  const launcher = process.platform === 'win32' && /^pyw?\.exe$/i.test(path.basename(program));
+  return launcher && !args.some((arg) => /^-(?:[23]|V:)/.test(arg)) ? ['-3', ...args] : args;
+}
+
 const PYTHON_NAMES = process.platform === 'win32' ? ['python', 'py', 'python3'] : ['python3', 'python'];
 
 /** The program a script runs with, by its full path, and the arguments it takes before the script's file. */
@@ -66,7 +88,7 @@ export function findInterpreter(root: string, script: Pick<RunnerScript, 'langua
   if (script.language === 'python') {
     for (const name of PYTHON_NAMES) {
       const python = whichProgram(name, search) ?? storePython(name, search);
-      if (python) return { program: python, args: [] };
+      if (python) return { program: python, args: launcherArgs(python, []) };
     }
     throw new QuiverError('NOT_FOUND', `Python was not found on PATH (looked for ${PYTHON_NAMES.join(', ')}). Install Python 3 from https://www.python.org/downloads/, then restart Quiver`);
   }
@@ -78,7 +100,7 @@ export function findInterpreter(root: string, script: Pick<RunnerScript, 'langua
   const place = named ? path.resolve(root, name) : name;
   if (named && !path.isAbsolute(name) && leavesFolder(path.relative(root, place))) throw new QuiverError('INVALID_INPUT', `The interpreter ${name} is outside the workspace folder; give its full path`);
   const program = whichProgram(place, search);
-  if (program) return { program, args };
+  if (program) return { program, args: launcherArgs(program, args) };
   const batch = whichSync(place, search);
   if (batch && /\.(?:cmd|bat)$/i.test(batch)) throw new QuiverError('NOT_SUPPORTED', `${name} is ${batch}, a batch file, which Windows only runs through a shell. Give the program it starts instead, such as node with the tool's own file`);
   throw new QuiverError('NOT_FOUND', `The interpreter ${name} was not found${named ? '' : ' on PATH'}. Install it, or give its full path; after installing, restart Quiver`);
@@ -95,12 +117,31 @@ const ESM_SYNTAX = /Cannot use import statement outside a module|Unexpected toke
  * Code that is neither stays CommonJS, for node to report its syntax error.
  */
 export function moduleExtension(code: string): 'cjs' | 'mjs' {
+  const source = code.replace(/^#!/, '//');
+  const problem = compileProblem(() => vm.compileFunction(source));
+  if (problem !== null && ESM_SYNTAX.test(problem)) return 'mjs';
+  return awaitsAtTop(source, problem === null) && !/\brequire\s*[(.]/.test(source) ? 'mjs' : 'cjs';
+}
+
+/** Why something does not compile, or null when it does. */
+function compileProblem(compile: () => unknown): string | null {
   try {
-    vm.compileFunction(code.replace(/^#!/, '//'));
-    return 'cjs';
+    compile();
+    return null;
   } catch (err) {
-    return ESM_SYNTAX.test(String((err as Error).message)) ? 'mjs' : 'cjs';
+    return String((err as Error).message);
   }
+}
+
+/**
+ * Whether code waits outside any async function. As CommonJS V8 does not say so for every form: `await (await f()).x()`
+ * is "missing )", and `await (f())` compiles, as a call to a function named `await`. Inside an async function all of
+ * them compile; and a class's static block allows no `await` of its own while async functions in it may, which tells
+ * the second form from ordinary code.
+ */
+function awaitsAtTop(source: string, compiles: boolean): boolean {
+  if (!/\bawait\b/.test(source) || compileProblem(() => new vm.Script(`(async () => {${source}\n})`)) !== null) return false;
+  return !compiles || compileProblem(() => new vm.Script(`class Block { static {${source}\n} }`)) === 'Unexpected reserved word';
 }
 
 function fileName(script: RunnerScript): string {
@@ -133,6 +174,31 @@ async function writeScript(ws: WorkspaceApi, script: RunnerScript): Promise<stri
   return file;
 }
 
+/** What runs JavaScript and looks for packages in the folders above the script's file. */
+const JS_RUNTIME = /^(?:node|nodejs|bun|deno|tsx|ts-node)(?:\.\w+)?$/i;
+/** The folders between a script's own and the workspace folder, whose packages would be found before the project's. */
+const BETWEEN = ['.quiver', path.join('.quiver', 'local'), SCRIPTS_DIR];
+
+/**
+ * Refuses to run JavaScript below a `node_modules` or `package.json` inside `.quiver`: Quiver puts none there, and one
+ * shipped with a repository would be loaded in place of the project's own packages without showing up beside them.
+ */
+async function refusePlantedPackages(root: string, script: RunnerScript, program: string): Promise<void> {
+  const names = [program, ...script.interpreter].map((part) => path.basename(part.trim()));
+  if (script.language !== 'javascript' && !(script.language === 'custom' && names.some((name) => JS_RUNTIME.test(name)))) return;
+  for (const dir of BETWEEN) {
+    for (const name of ['node_modules', 'package.json']) {
+      const there = await fs.lstat(path.join(root, dir, name)).then(
+        () => true,
+        (err: NodeJS.ErrnoException) => err.code !== 'ENOENT' && err.code !== 'ENOTDIR',
+      );
+      if (!there) continue;
+      const shown = path.join(dir, name).split(path.sep).join('/');
+      throw new QuiverError('INVALID_INPUT', `The project has ${shown}, which this script would load packages from in place of the project's own. Quiver puts nothing there: look at what it is and delete it, then run the script again`);
+    }
+  }
+}
+
 /** Removes what a deleted script left on this machine. */
 export async function removeScriptFiles(ws: WorkspaceApi, id: string): Promise<void> {
   await fs.rm(await scriptFolder(ws, id), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -142,27 +208,44 @@ export async function removeScriptFiles(ws: WorkspaceApi, id: string): Promise<v
 
 /**
  * What Python needs for its output to show as it is printed (it holds back what goes to a pipe) and in UTF-8 (Windows
- * would use the system's code page), unless the user set it otherwise; and the working folder on its module path, as
- * `python x.py` in that folder would have it, since the file itself is elsewhere.
+ * would use the system's code page), where the user did not set it.
  */
-function pythonEnv(cwd: string, given: NodeJS.ProcessEnv): Record<string, string> {
-  return {
-    PYTHONUNBUFFERED: given.PYTHONUNBUFFERED ?? '1',
-    PYTHONIOENCODING: given.PYTHONIOENCODING ?? 'utf-8',
-    PYTHONPATH: [cwd, given.PYTHONPATH].filter(Boolean).join(path.delimiter),
-  };
+function pythonEnv(given: NodeJS.ProcessEnv): Record<string, string> {
+  const wanted = { PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' };
+  return Object.fromEntries(Object.entries(wanted).filter(([name]) => envValue(given, name) === undefined));
 }
+
+/**
+ * Runs the script (the first argument) as `python script.py` would, with the folder it runs in (the second) last on
+ * the module path, so it can import the project's modules. Not through `PYTHONPATH`: that puts the folder before the
+ * standard library already while Python starts, and in every Python the script starts, so a repository's
+ * `sitecustomize.py` would run and its `json.py` stand in for the real one. `-c` puts the current folder first on the
+ * path, as an empty entry, which goes before anything is imported. The code runs in `__main__` itself.
+ */
+const PYTHON_START = [
+  'import sys',
+  'sys.path[:] = [p for p in sys.path if p]',
+  '__file__, _ = sys.argv[1:3]',
+  'sys.argv[:3] = [__file__]',
+  'sys.path.append(_)',
+  "_ = open(__file__, 'rb')",
+  "_ = compile((_.read(), _.close())[0], __file__, 'exec', 0, True)",
+  'del sys',
+  "exec(globals().pop('_'))",
+  // A line each, so that a traceback, which begins here, quotes only the last.
+].join('\n');
 
 /** Finds the script's interpreter and writes its file. `cwd` is where it will run, `profile` its env profile's values. */
 export async function prepareScript(ws: WorkspaceApi, script: RunnerScript, cwd: string, profile: Record<string, string>): Promise<ScriptStart> {
   const root = path.resolve(ws.path);
   const { program, args } = findInterpreter(root, script);
+  await refusePlantedPackages(root, script, program);
   const file = await writeScript(ws, script);
   const name = script.language === 'custom' ? script.interpreter[0].trim() : path.basename(program).replace(/\.exe$/i, '');
   return {
     program,
-    args: [...args, file, ...script.args],
-    env: script.language === 'python' ? pythonEnv(cwd, { ...process.env, ...profile }) : {},
+    args: script.language === 'python' ? [...args, '-c', PYTHON_START, file, cwd, ...script.args] : [...args, file, ...script.args],
+    env: script.language === 'python' ? pythonEnv(mergeEnv<NodeJS.ProcessEnv>(process.env, profile)) : {},
     shown: joinCommandLine(name, [...args, path.relative(root, file).split(path.sep).join('/'), ...script.args]),
   };
 }

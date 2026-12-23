@@ -2,8 +2,6 @@ import {
   RunnerScriptIdSchema,
   defineCommand,
   redactRunnerScript,
-  restoreMaskedRunnerScript,
-  withSecretsDropped,
   type CommandDefinition,
   type RunnerScriptRow,
 } from '@quiver/core';
@@ -38,16 +36,11 @@ const scriptSave = defineCommand({
   id: 'runner.script.save',
   title: 'Save script',
   description:
-    'Creates a script (omit id) or updates one (the fields given replace the saved ones; an empty envProfile clears it). `language` python runs with the Python on PATH, javascript with node (import and require both work, and packages come from the project\'s node_modules), custom with `interpreter`: the program and its own arguments as a list (["deno", "run"]), which gets the script\'s file, named with `extension` when given. `args` is what the script gets, one entry per argument; no shell reads any of it. The script is committed with the project in plain text: put secrets in an env file and name it with `envProfile`. Saving runs nothing. For agents, URL credentials shown masked (••••••••) keep their stored values only while everything but the name is unchanged; otherwise the masks are saved as written (`secretsDropped` in the answer names the fields whose stored secret they replaced, for the user to enter again).',
+    'Creates a script (omit id) or updates one (the fields given replace the saved ones; an empty envProfile clears it). `language` python runs with the Python on PATH, javascript with node (import and require both work, and packages come from the project\'s node_modules), custom with `interpreter`: the program and its own arguments as a list (["deno", "run"]), which gets the script\'s file, named with `extension` when given. `args` is what the script gets, one entry per argument; no shell reads any of it. The script is committed with the project in plain text: put secrets in an env file and name it with `envProfile`. Saving runs nothing. For agents: send only the fields to change. A field sent back exactly as it was read keeps its stored value, URL credentials shown masked (••••••••) included; a changed `code`, `args` or `interpreter` that holds such a mask is refused, so a credential is never replaced by one. Changing only some fields of a script the user has not confirmed on this machine leaves it unconfirmed (see runner.proc.start).',
   scope: 'workspace',
   mutating: true,
   input: z.object({ script: RunnerScriptDraftSchema }),
-  handler: async ({ script }, ctx) => {
-    const existing = ctx.caller === 'mcp' && script.id ? await readScript(ctx.workspace!, script.id).catch(() => undefined) : undefined;
-    const restored = restoreMaskedRunnerScript(existing, script);
-    const saved = await saveScript(ctx, restored);
-    return existing ? withSecretsDropped(saved, existing, restored) : saved;
-  },
+  handler: async ({ script }, ctx) => saveScript(ctx, script),
   redact: redactRunnerScript,
 });
 

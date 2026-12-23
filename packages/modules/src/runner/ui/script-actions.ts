@@ -1,10 +1,17 @@
 import { Service, inject, untracked } from '@angular/core';
-import { scriptRef, scriptTemplate, type RunnerScript, type RunnerScriptLanguage, type RunnerScriptRow } from '@quiver/core';
+import { QuiverError, scriptRef, scriptTemplate, type RunnerScript, type RunnerScriptLanguage, type RunnerScriptRow, type RunnerScriptUnconfirmed } from '@quiver/core';
 import { AppState, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
-import { RunnerActions, pickByName } from './runner-actions';
+import { RunnerActions, pickByName, type Place } from './runner-actions';
 import { SCRIPT_LANGUAGE, isLive, type TaskState } from './runner-format';
+import { ScriptConfirm } from './script-confirm';
 
 type ScriptItem = Pick<RunnerScript, 'id' | 'name'>;
+
+/** What a start refused for want of the user's confirmation says about the script, or null for any other failure. */
+function unconfirmed(err: unknown): RunnerScriptUnconfirmed | null {
+  const details = err instanceof QuiverError ? (err.details as Partial<RunnerScriptUnconfirmed> | undefined) : undefined;
+  return details?.reason === 'script-unconfirmed' && details.script && details.digest ? (details as RunnerScriptUnconfirmed) : null;
+}
 
 /** Creates, opens, runs, renames, duplicates and deletes scripts; their runs are a task's, under `script:<id>`. */
 @Service()
@@ -15,10 +22,11 @@ export class ScriptActions {
   private readonly dialogs = inject(Dialogs);
   private readonly toasts = inject(Toasts);
   private readonly tasks = inject(RunnerActions);
+  private readonly confirmation = inject(ScriptConfirm);
 
   /** The workspace on screen, taken before anything is awaited (see `RunnerActions.here`). */
-  private here(): { scope: string; workspaceId: string | null } {
-    return { scope: untracked(this.app.scope), workspaceId: untracked(this.app.activeWorkspaceId) };
+  here(): Place {
+    return this.tasks.here();
   }
 
   open(script: ScriptItem, scope = this.here().scope): void {
@@ -49,13 +57,33 @@ export class ScriptActions {
   }
 
   /** Runs the script as it is saved and shows it; its own tab saves first instead, so edits left there are pointed out. */
-  async run(script: ScriptItem): Promise<void> {
-    const { scope } = this.here();
+  async run(script: ScriptItem, at = this.here()): Promise<void> {
+    const { scope } = at;
     const edited = untracked(() => this.tabs.scope(scope).tabs.some((t) => t.type === 'runner.script' && t.data?.['id'] === script.id && t.dirty));
     if (edited) this.toasts.notify(`"${script.name}" has unsaved changes: this runs the saved version`);
-    const ran = this.tasks.start({ id: scriptRef(script.id), name: script.name });
+    const ran = this.launch('start', script, at);
     this.open(script, scope);
     await ran;
+  }
+
+  /**
+   * Starts or restarts the saved script. One that nobody saved or confirmed on this machine as it is now is shown
+   * first; the confirmation names exactly what was shown, so when it changed meanwhile the host refuses again and it
+   * is shown again.
+   */
+  async launch(how: 'start' | 'restart', script: ScriptItem, { workspaceId }: Place): Promise<void> {
+    let confirm: string | undefined;
+    for (;;) {
+      try {
+        await this.host.invoke(`runner.proc.${how}`, { taskId: scriptRef(script.id), confirm }, workspaceId);
+        return;
+      } catch (err) {
+        const ask = unconfirmed(err);
+        if (!ask) return this.toasts.error(err);
+        if (!(await this.confirmation.ask(ask))) return;
+        confirm = ask.digest;
+      }
+    }
   }
 
   stop(script: ScriptItem): Promise<void> {
@@ -103,7 +131,8 @@ export class ScriptActions {
 
   /** The palette's "Run script". */
   async pickAndRun(): Promise<void> {
-    const { workspaceId } = this.here();
+    const at = this.here();
+    const { workspaceId } = at;
     try {
       const scripts = await this.host.invoke<RunnerScriptRow[]>('runner.script.list', {}, workspaceId);
       if (!scripts.length) {
@@ -112,7 +141,7 @@ export class ScriptActions {
         return;
       }
       const script = await pickByName(this.dialogs, scripts.map((s) => ({ ...s, text: SCRIPT_LANGUAGE[s.language].label })), 'script', 'run');
-      if (script) await this.run(script);
+      if (script) await this.run(script, at);
     } catch (err) {
       this.toasts.error(err);
     }

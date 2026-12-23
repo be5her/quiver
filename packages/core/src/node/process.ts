@@ -13,8 +13,6 @@ export interface SpawnTreeOptions {
   stdio?: StdioOptions;
   /** Run through the platform shell, for user-written command lines such as `npm run dev`. */
   shell?: boolean;
-  /** A program of the user's own (a script's interpreter, given by its full path): it gets the environment as the user had it, as a shell does. */
-  userEnv?: boolean;
 }
 
 /**
@@ -24,8 +22,8 @@ export interface SpawnTreeOptions {
 export function spawnTree(program: string, args: readonly string[], options: SpawnTreeOptions = {}): ChildProcess {
   // A user-written command line runs in the shell as it would in the user's terminal, so cmd.exe finds a script in
   // the task's folder (`gradlew build`) unless the user's own environment says otherwise, or the task's own env does.
-  const base = options.shell || options.userEnv ? userExeSearchEnv(process.env) : process.env;
-  const env = options.env ? { ...withoutNames(base, Object.keys(options.env)), ...options.env } : base;
+  const base = options.shell ? userExeSearchEnv(process.env) : process.env;
+  const env = options.env ? mergeEnv<NodeJS.ProcessEnv>(base, options.env) : base;
   return spawn(program, [...args], {
     cwd: options.cwd,
     stdio: options.stdio ?? ['ignore', 'pipe', 'pipe'],
@@ -65,6 +63,26 @@ function withoutNames(env: NodeJS.ProcessEnv, names: readonly string[]): NodeJS.
   const fold = (name: string) => (process.platform === 'win32' ? name.toLowerCase() : name);
   const drop = new Set(names.map(fold));
   return Object.fromEntries(Object.entries(env).filter(([name]) => !drop.has(fold(name))));
+}
+
+/** Whether two names are the same variable to this system: Windows does not tell `Path` from `PATH`. */
+function sameEnvName(a: string, b: string): boolean {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/** A variable's value, whatever case its name was set in on Windows: a copy of `process.env` is an ordinary object. */
+export function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  return env[name] ?? Object.entries(env).find(([key, value]) => value !== undefined && sameEnvName(key, name))?.[1];
+}
+
+/** Environments one over another, the later one winning, without two spellings of one variable on Windows (which would pass on only one of them, not always the last). */
+export function mergeEnv<T extends NodeJS.ProcessEnv>(...layers: T[]): T {
+  return layers.reduce<NodeJS.ProcessEnv>((under, over) => {
+    const names = Object.keys(over);
+    // Also two spellings within one layer: the last one stays.
+    const own = Object.entries(over).filter(([name], i) => !names.slice(i + 1).some((later) => sameEnvName(name, later)));
+    return { ...withoutNames(under, names), ...Object.fromEntries(own) };
+  }, {}) as T;
 }
 
 /** Stop a process spawned with `spawnTree` and everything it started. Nothing happens once it has exited, so a pid reused by another process is never signalled. */

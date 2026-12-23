@@ -3,16 +3,16 @@ import { scriptRef, type RunnerProcInfo, type RunnerScript } from '@quiver/core'
 import { Button, ContextMenu, IconButton, Icon, TabsState, Toasts, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { Ellipsis, Play, RotateCw, Save, Square } from 'lucide';
 import { RunnerOutput } from './output-pane';
-import { RunnerActions } from './runner-actions';
 import { injectRunnerChanged } from './runner-events';
-import { STATE_LABEL, formatUptime, isLive, stateDot, taskState } from './runner-format';
+import { SCRIPT_LANGUAGE, STATE_LABEL, formatUptime, isLive, stateDot, taskState } from './runner-format';
 import { ScriptActions } from './script-actions';
-import { RunnerScriptEditor, type ScriptDraft } from './script-editor';
+import { RunnerScriptEditor, type ScriptDraft, type UnsavedScript } from './script-editor';
 
-/** The edits a tab kept, when they are whole (they may come from a file of an older Quiver). */
+/** A draft a tab kept, when it is whole: the file it comes from may be an older Quiver's, or have come with the project. */
 function keptDraft(value: unknown): ScriptDraft | null {
-  const d = value as ScriptDraft | undefined;
-  return d && ['language', 'code', 'args', 'cwd', 'envProfile', 'interpreter', 'extension'].every((key) => typeof d[key as keyof ScriptDraft] === 'string') ? d : null;
+  const d = value as ScriptDraft | null | undefined;
+  const whole = d && ['language', 'code', 'args', 'cwd', 'envProfile', 'interpreter', 'extension'].every((key) => typeof d[key as keyof ScriptDraft] === 'string');
+  return whole && Object.hasOwn(SCRIPT_LANGUAGE, d.language) ? d : null;
 }
 
 /** A saved script: Run and Stop with the run's state, how it runs and its code, and its output below. Ctrl+S saves, Ctrl+Enter saves and runs. */
@@ -65,7 +65,6 @@ export class RunnerScriptTab implements TabComponent {
   private readonly tabs = inject(TabsState);
   private readonly toasts = inject(Toasts);
   private readonly contextMenu = inject(ContextMenu);
-  private readonly tasks = inject(RunnerActions);
   private readonly actions = inject(ScriptActions);
   protected readonly editor = viewChild(RunnerScriptEditor);
 
@@ -87,7 +86,11 @@ export class RunnerScriptTab implements TabComponent {
   /** Told by the editor, whose inputs are not set yet when this template first asks. */
   protected readonly dirty = signal(false);
   protected readonly busy = signal(false);
-  protected readonly kept = computed(() => keptDraft(this.tab().data?.['unsaved']));
+  protected readonly kept = computed<UnsavedScript | null>(() => {
+    const data = this.tab().data;
+    const draft = keptDraft(data?.['unsaved']);
+    return draft && { draft, base: keptDraft(data?.['unsavedBase']) };
+  });
 
   /** When the proc list was read, so the time counts on between reads. */
   private readonly readAt = linkedSignal(() => (this.procs.value(), Date.now()));
@@ -118,7 +121,7 @@ export class RunnerScriptTab implements TabComponent {
   }
 
   /** Marks the tab and keeps the unsaved edits in it, a moment after the last key. */
-  protected keep(unsaved: ScriptDraft | null): void {
+  protected keep(unsaved: UnsavedScript | null): void {
     this.dirty.set(unsaved !== null);
     const { id, dirty } = untracked(this.tab);
     const scope = untracked(this.scope);
@@ -126,7 +129,7 @@ export class RunnerScriptTab implements TabComponent {
     clearTimeout(this.keepTimer);
     const write = () => {
       const data = this.tabs.scope(scope).tabs.find((t) => t.id === id)?.data;
-      if (data && (unsaved || data['unsaved'])) this.tabs.updateTab(scope, id, { data: { ...data, unsaved: unsaved ?? undefined } });
+      if (data && (unsaved || data['unsaved'])) this.tabs.updateTab(scope, id, { data: { ...data, unsaved: unsaved?.draft, unsavedBase: unsaved?.base ?? undefined } });
     };
     this.keepTimer = setTimeout(() => untracked(write), 300);
   }
@@ -146,16 +149,18 @@ export class RunnerScriptTab implements TabComponent {
 
   protected async save(): Promise<void> {
     const editor = this.editor();
-    if (editor?.dirty() && (await editor.save())) this.toasts.notify('Saved', 'success');
+    if (editor?.dirty() && (await editor.save(this.actions.here().workspaceId))) this.toasts.notify('Saved', 'success');
   }
 
   /** Saves, then runs. One that is running already is left to finish unless `again` says to start over. */
   protected async start(s: RunnerScript, again = false): Promise<void> {
     const editor = this.editor();
     if (!editor || this.busy()) return;
+    // Once: the user may switch to another checkout, with the same script, while it is saved or asked about.
+    const at = this.actions.here();
     this.busy.set(true);
     try {
-      if (!(await editor.save())) return;
+      if (!(await editor.save(at.workspaceId))) return;
       const { language, interpreter } = editor.draft();
       if (language === 'custom' && !interpreter.trim()) {
         this.toasts.notify('Give the interpreter that runs the script, such as bash', 'error');
@@ -165,7 +170,7 @@ export class RunnerScriptTab implements TabComponent {
         this.toasts.notify('It is still running: stop it, or use Restart');
         return;
       }
-      await this.tasks[again ? 'restart' : 'start']({ id: scriptRef(s.id), name: s.name });
+      await this.actions.launch(again ? 'restart' : 'start', s, at);
       this.procs.reload();
     } finally {
       this.busy.set(false);

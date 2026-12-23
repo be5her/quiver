@@ -1,7 +1,7 @@
 import { Component, computed, effect, inject, input, linkedSignal, output, signal, untracked } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import { joinCommandLine, splitCommandLine, type EnvProfileGroup, type RunnerScript, type RunnerScriptLanguage } from '@quiver/core';
-import { CodeEditor, HostBridge, Input, Label, Select, Toasts, invokeResource, type CodeLanguage } from '@quiver/ui';
+import { Button, CodeEditor, Dialogs, HostBridge, Input, Label, Select, Toasts, invokeResource, type CodeLanguage } from '@quiver/ui';
 import { SCRIPT_LANGUAGE } from './runner-format';
 
 /** What the fields edit: the script with its arguments and interpreter command as typed. Its name is changed by Rename. */
@@ -15,6 +15,12 @@ export interface ScriptDraft {
   extension: string;
 }
 
+/** Edits not saved yet, and the saved version they were made on (null when that is not known). */
+export interface UnsavedScript {
+  draft: ScriptDraft;
+  base: ScriptDraft | null;
+}
+
 function draftOf(s: RunnerScript): ScriptDraft {
   return { language: s.language, code: s.code, args: joinCommandLine('', s.args), cwd: s.cwd, envProfile: s.envProfile ?? '', interpreter: joinCommandLine('', s.interpreter), extension: s.extension };
 }
@@ -25,13 +31,21 @@ const EDITOR_LANGUAGE: Record<RunnerScriptLanguage, CodeLanguage> = { python: 'p
 
 /**
  * A script's code and how it runs, saved through `runner.script.save`. A change made elsewhere (MCP, a git pull)
- * replaces the fields while they hold no unsaved edits. The tab holds what is not saved (`unsaved`, `unsavedChange`),
- * so switching workspaces or restarting loses no code.
+ * replaces the fields while they hold no unsaved edits; otherwise it says so, and nothing is saved over it (or run)
+ * before the user chose. The tab holds what is not saved (`unsaved`, `unsavedChange`), so switching workspaces or
+ * restarting loses no code.
  */
 @Component({
   selector: 'q-runner-script-editor',
-  imports: [CodeEditor, FormField, Input, Label, Select],
+  imports: [Button, CodeEditor, FormField, Input, Label, Select],
   template: `
+    @if (conflict()) {
+      <div class="flex items-center gap-2 px-3 py-1.5 border-b border-edge bg-warning/10 text-xs shrink-0" role="status" data-testid="runner-script-conflict">
+        <span class="flex-1 min-w-0">The saved script changed since you began these edits (a pull, an agent or another program). Saving or running replaces that version.</span>
+        <button qButton size="sm" variant="ghost" data-testid="runner-script-conflict-theirs" title="Drops your unsaved edits" (click)="revert()">Use the saved version</button>
+        <button qButton size="sm" variant="secondary" data-testid="runner-script-conflict-mine" (click)="keepMine()">Keep my edits</button>
+      </div>
+    }
     <div class="flex flex-wrap items-end gap-x-2 gap-y-1.5 px-3 py-2 border-b border-edge shrink-0">
       <div>
         <label qLabel [attr.for]="id('language')">Language</label>
@@ -76,11 +90,12 @@ const EDITOR_LANGUAGE: Record<RunnerScriptLanguage, CodeLanguage> = { python: 'p
 export class RunnerScriptEditor {
   private readonly host = inject(HostBridge);
   private readonly toasts = inject(Toasts);
+  private readonly dialogs = inject(Dialogs);
 
   readonly script = input.required<RunnerScript>();
   /** Edits the tab kept from before this component was made. */
-  readonly unsaved = input<ScriptDraft | null>(null);
-  readonly unsavedChange = output<ScriptDraft | null>();
+  readonly unsaved = input<UnsavedScript | null>(null);
+  readonly unsavedChange = output<UnsavedScript | null>();
   /** Ctrl+Enter in the code. */
   readonly run = output<void>();
 
@@ -90,19 +105,32 @@ export class RunnerScriptEditor {
   readonly draft = linkedSignal<ScriptDraft, ScriptDraft>({
     source: this.saved,
     computation: (saved, previous) => {
-      if (!previous) return untracked(this.unsaved) ?? saved;
+      if (!previous) return untracked(this.unsaved)?.draft ?? saved;
       return same(previous.value, previous.source) ? saved : previous.value;
+    },
+  });
+  /** The saved version the draft was started from: the current one until there are edits, then it stays. */
+  private readonly base = linkedSignal<ScriptDraft, ScriptDraft | null>({
+    source: this.saved,
+    computation: (saved, previous) => {
+      if (same(untracked(this.draft), saved)) return saved;
+      return previous ? previous.value : (untracked(this.unsaved)?.base ?? null);
     },
   });
   protected readonly scriptForm = form(this.draft);
   readonly dirty = computed(() => !same(this.draft(), this.saved()));
+  /** The edits were made on another version than the one saved now. */
+  readonly conflict = computed(() => {
+    const base = this.base();
+    return this.dirty() && (!base || !same(base, this.saved()));
+  });
   readonly saving = signal(false);
   protected readonly editorLanguage = computed(() => EDITOR_LANGUAGE[this.draft().language]);
   private readonly profileGroups = invokeResource<EnvProfileGroup[]>('env.profile.list', () => ({}));
   protected readonly profiles = computed(() => [...new Set((this.profileGroups.value() ?? []).flatMap((g) => g.profiles.map((p) => p.name)))].sort());
 
   constructor() {
-    effect(() => this.unsavedChange.emit(this.dirty() ? this.draft() : null));
+    effect(() => this.unsavedChange.emit(this.dirty() ? { draft: this.draft(), base: this.base() } : null));
   }
 
   /** Several script tabs are in the page at once, so a field's id names its script. */
@@ -112,22 +140,40 @@ export class RunnerScriptEditor {
 
   revert(): void {
     this.draft.set(this.saved());
+    this.base.set(this.saved());
   }
 
-  /** Saves what is not saved yet; false when that failed. */
-  async save(): Promise<boolean> {
+  /** The user knows about the newer saved version and goes on with their own. */
+  protected keepMine(): void {
+    this.base.set(this.saved());
+  }
+
+  /** Saves what is not saved yet, in the workspace the action began in; false when that failed or the user kept the newer saved version. */
+  async save(workspaceId: string | null): Promise<boolean> {
     if (this.saving()) return false;
     if (!this.dirty()) return true;
+    if (this.conflict()) {
+      const over = this.saved();
+      const replace = await this.dialogs.confirm({
+        title: 'Replace the saved script?',
+        message: 'It changed since you began these edits: a pull, an agent or another program saved another version, which yours would replace.',
+        danger: true,
+        confirmLabel: 'Replace it with mine',
+      });
+      // One that came in while the question was open has not been asked about.
+      if (!replace || !same(over, this.saved())) return false;
+      this.keepMine();
+    }
     const sent = this.draft();
     this.saving.set(true);
     try {
       const { args, interpreter, ...rest } = sent;
-      const stored = await this.host.invoke<RunnerScript>('runner.script.save', {
-        script: { id: this.script().id, ...rest, extension: rest.extension.trim().replace(/^\./, ''), args: splitCommandLine(args), interpreter: splitCommandLine(interpreter) },
-      });
+      const script = { id: this.script().id, ...rest, extension: rest.extension.trim().replace(/^\./, ''), args: splitCommandLine(args), interpreter: splitCommandLine(interpreter) };
+      const stored = await this.host.invoke<RunnerScript>('runner.script.save', { script }, workspaceId);
       // What was typed while it was being saved stays, as unsaved.
       const untouched = same(this.draft(), sent);
       this.saved.set(draftOf(stored));
+      this.base.set(draftOf(stored));
       if (untouched) this.draft.set(draftOf(stored));
       return true;
     } catch (err) {

@@ -1,5 +1,5 @@
 import { Component, computed, inject, input } from '@angular/core';
-import type { AgentActivityEntry } from '@quiver/core';
+import { ruleMatchFor, type AgentActivityEntry } from '@quiver/core';
 import { Badge, Button, Checkbox, EmptyState, UiActions, formatMs, type Tab, type TabComponent } from '@quiver/ui';
 import { AgentsState, DECISION_LABEL } from './agents-state';
 
@@ -72,7 +72,7 @@ export class AgentActivityTab implements TabComponent {
   readonly tab = input.required<Tab>();
   readonly scope = input.required<string>();
 
-  protected readonly grantsTitle = computed(() => this.agents.grants().map((g) => `${g.agent}: ${g.commandId}`).join('\n'));
+  protected readonly grantsTitle = computed(() => this.agents.grants().map((g) => `${g.agent}: ${ruleMatchFor(g.commandId, g.action)}`).join('\n'));
 
   protected decision(call: AgentActivityEntry): { label: string; color: string } {
     return call.decision ? DECISION_LABEL[call.decision] : { label: 'invalid call', color: 'text-muted' };

@@ -6,6 +6,12 @@ import { isLive, taskState } from './runner-format';
 type TaskRef = Pick<RunnerTask, 'id' | 'name'>;
 export type TaskView = 'output' | 'settings';
 
+/** The workspace an action began in, and the tabs that go with it. */
+export interface Place {
+  scope: string;
+  workspaceId: string | null;
+}
+
 /** Something to pick by name in the palette's dialogs: `text` is what else of it typing finds. */
 interface Pickable {
   id: string;
@@ -63,7 +69,7 @@ export class RunnerActions {
    * The workspace on screen, taken before a command is awaited: the user may switch to another checkout of the project
    * meanwhile, which shares task ids, and the command and the tabs it opens belong to the one it started in.
    */
-  private here(): { scope: string; workspaceId: string | null } {
+  here(): Place {
     return { scope: this.scope(), workspaceId: untracked(this.app.activeWorkspaceId) };
   }
 
@@ -76,9 +82,9 @@ export class RunnerActions {
 
   /** Ask for the command, save the task and open its settings for the rest. */
   async createTask(): Promise<void> {
+    const { scope, workspaceId } = this.here();
     const command = await this.dialogs.prompt({ title: 'New task', label: 'Command', placeholder: 'npm run dev', confirmLabel: 'Create' });
     if (!command?.trim()) return;
-    const { scope, workspaceId } = this.here();
     try {
       const created = await this.host.invoke<RunnerTask>('runner.task.save', { task: { command: command.trim() } }, workspaceId);
       this.openTask(created, 'settings', scope);
@@ -98,16 +104,18 @@ export class RunnerActions {
   }
 
   async stop(task: TaskRef): Promise<void> {
+    const { workspaceId } = this.here();
     try {
-      await this.host.invoke('runner.proc.stop', { taskId: task.id });
+      await this.host.invoke('runner.proc.stop', { taskId: task.id }, workspaceId);
     } catch (err) {
       this.toasts.error(err);
     }
   }
 
   async restart(task: TaskRef): Promise<void> {
+    const { workspaceId } = this.here();
     try {
-      await this.host.invoke('runner.proc.restart', { taskId: task.id });
+      await this.host.invoke('runner.proc.restart', { taskId: task.id }, workspaceId);
     } catch (err) {
       this.toasts.error(err);
     }
@@ -133,6 +141,7 @@ export class RunnerActions {
   }
 
   async deleteTask(task: TaskRef, running: boolean): Promise<boolean> {
+    const { scope, workspaceId } = this.here();
     if (
       !(await this.dialogs.confirm({
         title: `Delete task "${task.name}"?`,
@@ -142,7 +151,6 @@ export class RunnerActions {
       }))
     )
       return false;
-    const { scope, workspaceId } = this.here();
     try {
       await this.host.invoke('runner.task.delete', { id: task.id }, workspaceId);
       this.tabs.closeWhere(scope, (t) => t.type === 'runner.task' && t.data?.['id'] === task.id);

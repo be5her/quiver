@@ -770,7 +770,7 @@ export class Host {
         id: 'mcp.approval.respond',
         title: 'Answer an agent call waiting for approval',
         description:
-          'Allows the call once, allows the tool for this agent until Quiver restarts (session), allows the tool for good by adding an allow rule (always: in the workspace rules when one of them matches the tool, otherwise the global ones; with scope "action", the rule names only the action of this call, db.query.run#select), or denies the call. Only the UI answers.',
+          'Allows the call once, allows the tool for this agent until Quiver restarts (session; for a tool with actions, only the action of this call), allows the tool for good by adding an allow rule (always: in the workspace rules when one of them matches the tool, otherwise the global ones; with scope "action", the rule names only the action of this call, db.query.run#select), or denies the call. Only the UI answers.',
         scope: 'global',
         hidden: true,
         input: z.object({ id: z.string(), choice: z.enum(['once', 'session', 'always', 'deny']), scope: z.enum(['tool', 'action']).default('tool') }),
@@ -792,7 +792,7 @@ export class Host {
       defineCommand({
         id: 'mcp.approval.clearGrants',
         title: 'Forget tools allowed until restart',
-        description: 'Takes back every "allow this tool for this agent until Quiver restarts", so those calls ask again.',
+        description: 'Takes back every "allow this tool (or this action of it) for this agent until Quiver restarts", so those calls ask again.',
         scope: 'global',
         hidden: true,
         input: z.object({}),

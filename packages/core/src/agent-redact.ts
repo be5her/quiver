@@ -1,3 +1,4 @@
+import { QuiverError } from './errors';
 import { maskCookie, maskCookieHeader } from './history-response';
 import type { ApiAuth, ApiCollection, ApiRequest, FormField, KeyValue, RequestBody } from './models/api';
 import type { McpServer, McpServerDraft } from './models/mcp';
@@ -12,6 +13,7 @@ import {
   redactLiteral,
   redactStoredRequest,
   redactUrl,
+  scrubCode,
   scrubDeep,
   scrubSecrets,
   scrubText,
@@ -205,15 +207,15 @@ export function redactRunnerTask<T extends { command?: string; env?: KeyValue[] 
 }
 
 /**
- * A runner script as an agent reads it: the URL credentials in its code, arguments and interpreter command masked. In
- * code, `?token=${token}` names a variable and holds no credential, so its `$` (where the URL ends) is left alone.
+ * A runner script as an agent reads it: the URL credentials in its code, arguments and interpreter command masked, and
+ * what only names one (`?token=${token}`, `$TOKEN`, `%s`, `{token}`) left alone (`scrubCode`).
  */
 export function redactRunnerScript<T extends { code?: string; args?: string[]; interpreter?: string[] }>(script: T): T {
   if (!script || typeof script !== 'object') return script;
   const out: T = { ...script };
-  if (typeof script.code === 'string') out.code = script.code.split(/(?<==)(?=\$\{)/).map((part) => scrubText(part)).join('');
-  if (Array.isArray(script.args)) out.args = script.args.map((arg) => scrubText(arg));
-  if (Array.isArray(script.interpreter)) out.interpreter = script.interpreter.map((part) => scrubText(part));
+  if (typeof script.code === 'string') out.code = scrubCode(script.code);
+  if (Array.isArray(script.args)) out.args = script.args.map(scrubCode);
+  if (Array.isArray(script.interpreter)) out.interpreter = script.interpreter.map(scrubCode);
   return out;
 }
 
@@ -224,7 +226,8 @@ export function redactRunnerScript<T extends { code?: string; args?: string[]; i
 // (the URL, the collection, the command, the kind of auth and its token URL...), each mask still sitting in the same
 // slot (the same row, by id and position among rows of that id, under the same key and not newly enabled; the same
 // auth field) gets the stored value back. When any of it changed, nothing is restored: the masks are saved as written
-// and the user enters those credentials again. The save commands' descriptions tell agents so.
+// and the user enters those credentials again. The save commands' descriptions tell agents so. Runner scripts are the
+// exception (`restoreMaskedRunnerScript`): a save that would put a mask in place of code is refused.
 
 /** JSON with the keys of every object sorted: a file written with another key order is the same item. */
 function canonical(value: unknown): string {
@@ -428,18 +431,34 @@ export function restoreMaskedRunnerTask<T extends { id?: string; command?: strin
 }
 
 /**
- * A runner script draft an agent saves: the credentials in its code, arguments and interpreter back only while
- * everything that decides what runs with them (its language, code, arguments, interpreter, extension, folder and env
- * profile) is as shown, so in practice when only its name changes. Otherwise it is saved as written, masks and all.
+ * A runner script draft an agent saves, unlike the other definitions never with a mask in place of what the user had:
+ * code has no history here, so a credential written over is gone. A field it did not send stays out of the draft (the
+ * save keeps the stored one), one it sends back as it was shown is the stored one, and one that would put a mask
+ * somewhere new is refused.
  */
 export function restoreMaskedRunnerScript<T extends Partial<RunnerScript>>(existing: RunnerScript | undefined, incoming: T): T {
-  if (!existing || !incoming || incoming.id !== existing.id) return incoming;
-  const shown = redactRunnerScript(existing);
-  incoming = whole(shown, incoming);
-  const unchanged =
-    (['language', 'code', 'args', 'interpreter', 'extension', 'cwd'] as const).every((field) => kept(incoming[field], shown[field])) &&
-    (incoming.envProfile === undefined || (incoming.envProfile.trim() || undefined) === (existing.envProfile || undefined));
-  return unchanged ? { ...incoming, code: existing.code, args: existing.args, interpreter: existing.interpreter } : incoming;
+  const stored = existing && incoming.id === existing.id ? existing : undefined;
+  const shown = stored && redactRunnerScript(stored);
+  const out: Record<string, unknown> = { ...incoming };
+  for (const field of ['code', 'args', 'interpreter'] as const) {
+    if (incoming[field] === undefined) continue;
+    if (stored && same(incoming[field], shown![field])) out[field] = stored[field];
+    // Masks the user's own text holds (a script that prints some) may stay on their line.
+    else if (maskedLines(incoming[field]!).some((line) => !maskedLines(stored?.[field] ?? []).includes(line))) {
+      throw new QuiverError(
+        'INVALID_INPUT',
+        `Not saved: ${field} holds the mask ${REDACTED}, which stands for a credential you were not shown, and saving it would replace the credential with the mask. ${
+          stored ? `Leave ${field} out to keep it as it is, or write that part without the credential, such as a variable of an env profile` : 'Write the script without the credential, such as with a variable of an env profile'
+        }; or ask the user to make this change in Quiver.`,
+      );
+    }
+  }
+  return out as T;
+}
+
+/** The lines (of code) or entries (of a list) that hold a mask. */
+function maskedLines(value: string | string[]): string[] {
+  return (typeof value === 'string' ? value.split(/\r?\n/) : value).filter((line) => line.includes(REDACTED));
 }
 
 /** A proxy URL an agent saves: the stored one when it is exactly what the agent was shown (its password masked), otherwise as written. */

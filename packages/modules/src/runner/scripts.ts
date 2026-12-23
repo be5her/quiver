@@ -1,8 +1,10 @@
-import { QuiverError, RunnerScriptIdSchema, RunnerScriptSchema, newId, scriptRef, type CommandContext, type RunnerProcInfo, type RunnerScript, type WorkspaceApi } from '@quiver/core';
+import { QuiverError, RunnerScriptIdSchema, RunnerScriptSchema, newId, restoreMaskedRunnerScript, scriptRef, type CommandContext, type RunnerProcInfo, type RunnerScript, type WorkspaceApi } from '@quiver/core';
 import { z } from 'zod';
+import { forgetAutoRun } from '../auto-run';
 import { SCRIPTS_COLLECTION, getProc, readScript, stopTask } from './supervisor';
 import { inLine, placedCwd, stoppedBy } from './tasks';
 import { removeScriptFiles } from './script-run';
+import { trustSaved } from './script-trust';
 
 // Saved scripts: one committed file per script in `.quiver/runner-scripts/<id>.json`, code included, read by the
 // supervisor with the same schema each time one starts.
@@ -36,10 +38,12 @@ export async function listScripts(ws: WorkspaceApi): Promise<RunnerScript[]> {
 export function saveScript(ctx: CommandContext, draft: RunnerScriptDraft): Promise<RunnerScript> {
   const w = ctx.workspace!;
   return inLine(w.id, async () => {
-    const { envProfile, ...rest } = draft;
+    // Read in line with the other writes, so a save works from what the one before it left.
+    const existing = draft.id ? await readScript(w, draft.id) : undefined;
+    // An agent saves what it was shown: its masks go back to what they stand for, or the save is refused.
+    const { envProfile, ...rest } = ctx.caller === 'mcp' ? restoreMaskedRunnerScript(existing, draft) : draft;
     const fields = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined)) as Partial<RunnerScript>;
     if (fields.cwd !== undefined) fields.cwd = await placedCwd(ctx, fields.cwd);
-    const existing = draft.id ? await readScript(w, draft.id) : undefined;
     const merged: Record<string, unknown> = { ...(existing ?? {}), ...fields, id: existing?.id ?? newId() };
     if (envProfile !== undefined) merged['envProfile'] = envProfile.trim() || undefined;
     merged['name'] = (typeof merged['name'] === 'string' ? merged['name'].trim() : '') || 'Script';
@@ -47,6 +51,7 @@ export function saveScript(ctx: CommandContext, draft: RunnerScriptDraft): Promi
     // No program can be given one, so it would only fail once started.
     if ([...script.args, ...script.interpreter].some((part) => part.includes('\0'))) throw new QuiverError('INVALID_INPUT', 'An argument cannot hold a NUL character');
     await w.store.put(SCRIPTS_COLLECTION, script);
+    await trustSaved(ctx, existing, draft, script);
     ctx.host.emit('runner.changed', { workspaceId: w.id, reason: 'tasks', taskId: scriptRef(script.id) });
     return script;
   });
@@ -60,6 +65,7 @@ export function deleteScript(ctx: CommandContext, id: string): Promise<{ deleted
     const before = getProc(w, ref);
     const deleted = await w.store.remove(SCRIPTS_COLLECTION, id);
     if (deleted) ctx.host.emit('runner.changed', { workspaceId: w.id, reason: 'tasks', taskId: ref });
+    if (deleted) await forgetAutoRun(ctx, 'runner-script', id);
     const stopped = stoppedBy(before, await stopTask(w, ref));
     await removeScriptFiles(w, id).catch(() => undefined);
     return { deleted, stopped };

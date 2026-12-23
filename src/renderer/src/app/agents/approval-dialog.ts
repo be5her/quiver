@@ -1,4 +1,5 @@
 import { Component, computed, effect, inject, signal } from '@angular/core';
+import { ruleMatchFor, visibleCode, type PendingApproval } from '@quiver/core';
 import { Autofocus, Button, Icon } from '@quiver/ui';
 import { ShieldAlert } from 'lucide';
 import { AgentsState } from './agents-state';
@@ -21,7 +22,8 @@ const ARM_DELAY_MS = 400;
     @for (pending of shown(); track pending.id) {
       <div class="fixed inset-0 z-[60] flex items-start justify-center bg-black/40 pt-[14vh]">
         <div
-          class="w-[520px] max-w-[92vw] rounded-lg border border-warning/50 bg-canvas shadow-xl p-4 flex flex-col gap-3 outline-none"
+          class="max-w-[92vw] max-h-[82vh] overflow-auto rounded-lg border border-warning/50 bg-canvas shadow-xl p-4 flex flex-col gap-3 outline-none"
+          [class]="codeOf(pending) === null ? 'w-[520px]' : 'w-[720px]'"
           tabindex="-1"
           qAutofocus
           role="alertdialog"
@@ -56,10 +58,27 @@ const ARM_DELAY_MS = 400;
           @if (pending.workspace) {
             <p class="text-[11px] text-muted font-mono truncate -mt-1" [title]="pending.workspace.path">{{ pending.workspace.path }}</p>
           }
+          @if (pending.about; as about) {
+            <div data-testid="agent-approval-about">
+              <p class="text-xs font-semibold break-all">{{ visible(about.title) }}</p>
+              <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-xs mt-1 max-h-40 overflow-auto">
+                @for (fact of about.facts; track fact.label) {
+                  <dt class="text-muted">{{ fact.label }}</dt>
+                  <dd class="font-mono whitespace-pre-wrap break-all">{{ visible(fact.value) }}</dd>
+                }
+              </dl>
+            </div>
+          }
           <div>
             <p class="text-[11px] text-muted mb-1">Arguments (credentials masked)</p>
-            <pre class="text-xs font-mono bg-surface border border-edge rounded-md px-2 py-1.5 max-h-56 overflow-auto whitespace-pre-wrap break-all" data-testid="agent-approval-input">{{ json(pending.input) }}</pre>
+            <pre class="text-xs font-mono bg-surface border border-edge rounded-md px-2 py-1.5 overflow-auto whitespace-pre-wrap break-all" [class]="codeOf(pending) === null ? 'max-h-56' : 'max-h-28'" data-testid="agent-approval-input">{{ json(pending) }}</pre>
           </div>
+          @if (codeOf(pending); as code) {
+            <div>
+              <p class="text-[11px] text-muted mb-1">Code, {{ lineCount(code) }} {{ lineCount(code) === 1 ? 'line' : 'lines' }} (credentials masked)</p>
+              <pre class="text-xs font-mono bg-surface border border-edge rounded-md px-2 py-1.5 max-h-[36vh] overflow-auto whitespace-pre-wrap break-all" tabindex="0" data-testid="agent-approval-code">{{ visible(code) }}</pre>
+            </div>
+          }
           <div class="flex items-center gap-2 text-[11px] text-muted">
             <span data-testid="agent-approval-countdown">Refused in {{ secondsLeft() }} s without an answer.</span>
             @if (waiting() > 0) {
@@ -87,7 +106,7 @@ const ARM_DELAY_MS = 400;
             } @else {
               <button qButton data-testid="agent-approval-always" [disabled]="busy()" title="Adds a rule that allows this tool for every agent, in Settings > MCP" (click)="agents.respond(pending, 'always')">Always allow</button>
             }
-            <button qButton data-testid="agent-approval-session" [disabled]="busy()" [title]="'Allows ' + pending.commandId + ' for ' + pending.agent.name + ' until Quiver restarts: for any client that gives that name'" (click)="agents.respond(pending, 'session')">
+            <button qButton data-testid="agent-approval-session" [disabled]="busy()" [title]="'Allows ' + match(pending) + ' for ' + pending.agent.name + ' until Quiver restarts: for any client that gives that name'" (click)="agents.respond(pending, 'session')">
               Allow until restart
             </button>
             <button qButton variant="primary" data-testid="agent-approval-once" [disabled]="busy()" (click)="agents.respond(pending, 'once')">Allow once</button>
@@ -139,7 +158,27 @@ export class ApprovalDialog {
     });
   }
 
-  protected json(value: unknown): string {
-    return JSON.stringify(value, null, 2) ?? '';
+  protected readonly visible = visibleCode;
+
+  /** What a grant until restart covers: for a tool with actions, only the action of this call. */
+  protected match(pending: PendingApproval): string {
+    return ruleMatchFor(pending.commandId, pending.action);
+  }
+
+  /** The code the call saves or runs, shown by itself as lines: null for a call without any. */
+  protected codeOf(pending: PendingApproval): string | null {
+    const script = (pending.input as { script?: { code?: unknown } } | null)?.script;
+    return pending.about?.code ?? (typeof script?.code === 'string' ? script.code : null);
+  }
+
+  protected lineCount(code: string): number {
+    return code.replace(/\n$/, '').split('\n').length;
+  }
+
+  /** The arguments, without the code that is shown below them. */
+  protected json({ input }: PendingApproval): string {
+    const script = (input as { script?: { code?: unknown } } | null)?.script;
+    const shown = script && typeof script.code === 'string' && script.code ? { ...(input as object), script: { ...script, code: '(below)' } } : input;
+    return visibleCode(JSON.stringify(shown, null, 2) ?? '');
   }
 }

@@ -10,7 +10,6 @@ import {
   RunnerTaskSchema,
   dotenvToMap,
   hasNestedRepetition,
-  isSecretName,
   textUrlScrubValues,
   newId,
   nowIso,
@@ -28,9 +27,10 @@ import {
   type RunnerWaitResult,
   type WorkspaceApi,
 } from '@quiver/core';
-import { killTree, resolveProjectPath, spawnTree } from '@quiver/core/node';
+import { killTree, mergeEnv, resolveProjectPath, spawnTree } from '@quiver/core/node';
 import { findProfileFile, readEnvFile } from '../env/files';
 import { githubAccountEnv } from '../git/pr';
+import { secretVariables } from './agent-secrets';
 import { leavesFolder } from './paths';
 import { prepareScript } from './script-run';
 
@@ -375,15 +375,13 @@ async function launch(run: Run): Promise<void> {
     // The GitHub account the workspace chose comes first, so a task's own GH_TOKEN or git settings still win.
     const accountEnv = await githubAccountEnv(ws, cwd, (line) => record(run, 'system', line));
     const profile = task.envProfile ? await profileEnv(ws, cwd, task.envProfile) : {};
-    const env: Record<string, string> = { ...accountEnv, ...profile };
-    for (const kv of task.env) if (kv.enabled && kv.key) env[kv.key] = kv.value;
+    const own = Object.fromEntries(task.env.filter((kv) => kv.enabled && kv.key).map((kv) => [kv.key, kv.value]));
+    const env = mergeEnv<Record<string, string>>(accountEnv, profile, own);
     if (accountEnv.GH_TOKEN) run.secrets = [accountEnv.GH_TOKEN];
     // The values of credential-named variables (from the env profile or the task's own env): scrubbed from what an
     // agent reads of the output, never from what is recorded (a short `PASSWORD=root` would mask every "root" the
     // user reads, and ready patterns would stop matching).
-    run.agentSecrets = Object.entries({ ...profile, ...Object.fromEntries(task.env.filter((kv) => kv.enabled && kv.key).map((kv) => [kv.key, kv.value])) })
-      .filter(([key, value]) => isSecretName(key) && value.trim() !== '')
-      .map(([, value]) => value);
+    run.agentSecrets = secretVariables({ ...profile, ...own });
     // A token used as a URL's whole userinfo in the command (or script) or any env value, which the task may print outside a URL.
     const written = task.script ? [task.script.code, ...task.script.args, ...task.script.interpreter] : [task.command];
     run.agentSecrets.push(...[...written, ...Object.values(env)].flatMap((text) => textUrlScrubValues(text)));
@@ -401,7 +399,8 @@ async function launch(run: Run): Promise<void> {
     record(run, 'system', `$ ${script ? script.shown : task.command}${task.cwd ? `  (in ${task.cwd})` : ''}`);
     if (portHeld) record(run, 'system', `Port ${task.port} is already in use by another process, so it cannot tell when this task is ready`);
     child = script
-      ? spawnTree(script.program, script.args, { cwd, env: { ...env, ...script.env }, userEnv: true, stdio: ['pipe', 'pipe', 'pipe'] })
+      ? // Not the user's own program search, as a task's shell gets: a script that starts `git` must not find one in its folder.
+        spawnTree(script.program, script.args, { cwd, env: { ...env, ...script.env }, stdio: ['pipe', 'pipe', 'pipe'] })
       : spawnTree(task.command, [], { cwd, env, shell: true, stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (err) {
     fail(run, (err as Error).message);
@@ -540,16 +539,21 @@ function killAllOnExit(): void {
   });
 }
 
+/** Throws when the script may not start as it is saved now; what it lets through is what starts. */
+export type ScriptGate = (script: RunnerScript) => Promise<void>;
+
 /** Starts the saved task or script; one that is already running (or waiting to restart) is left as it is. */
-export function startTask(ws: WorkspaceApi, host: HostApi, taskId: string): Promise<RunnerProcInfo> {
+export function startTask(ws: WorkspaceApi, host: HostApi, taskId: string, gate: ScriptGate): Promise<RunnerProcInfo> {
   killAllOnExit();
   const key = `${ws.id}\u0000${taskId}`;
   const pending = starting.get(key);
-  if (pending) return pending;
+  // Another start's refusal is not this one's: that one may not have had the user's confirmation.
+  if (pending) return pending.catch(() => startTask(ws, host, taskId, gate));
   const job = (async () => {
     const existing = currentRun(ws.id, taskId);
     if (existing && isLive(existing) && !existing.stopping) return info(existing);
     const task = await readRunTask(ws, taskId);
+    if (task.script) await gate(task.script);
     const run = newRun(ws, host, task);
     const entry = tasksOf(ws.id).get(taskId) ?? { runs: [] };
     entry.runs.push(run);
@@ -572,9 +576,12 @@ export async function stopTask(ws: WorkspaceApi, taskId: string): Promise<Runner
 }
 
 /** Stops the task and starts it again as a new run, with the saved task as it is now. */
-export async function restartTask(ws: WorkspaceApi, host: HostApi, taskId: string): Promise<RunnerProcInfo> {
+export async function restartTask(ws: WorkspaceApi, host: HostApi, taskId: string, gate: ScriptGate): Promise<RunnerProcInfo> {
+  // Asked before anything is stopped, so a refusal leaves what runs alone.
+  const scriptId = scriptIdOf(taskId);
+  if (scriptId !== null) await gate(await readScript(ws, scriptId));
   await stopTask(ws, taskId);
-  return startTask(ws, host, taskId);
+  return startTask(ws, host, taskId, gate);
 }
 
 export function readOutput(ws: WorkspaceApi, taskId: string, opts: { runId?: string; after: number; limit: number }): RunnerOutputChunk {

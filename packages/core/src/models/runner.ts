@@ -151,6 +151,17 @@ export interface RunnerWaitResult {
 /** A saved task's id, which names its file (`.quiver/runner/<id>.json`); anything else is invalid input. */
 export const RunnerTaskIdSchema = z.string().regex(/^[A-Za-z0-9._-]+$/, 'A task id has only letters, digits, dots, dashes and underscores');
 
+/** `details` of the refusal to start a script that is not as it was last saved or confirmed here: what the user is shown and confirms. */
+export interface RunnerScriptUnconfirmed {
+  reason: 'script-unconfirmed';
+  /** Passed back as `confirm`. */
+  digest: string;
+  script: RunnerScript;
+}
+
+/** The actions agent rules can name for starting, stopping and writing to a run: `runner.proc.start#script`. */
+export const RUNNER_RUN_ACTIONS = ['task', 'script'] as const;
+
 /** What the `runner.proc.*` commands take: a saved task's id, or `script:<id>` for a script. */
 export const RunnerProcRefSchema = z
   .string()
@@ -158,6 +169,9 @@ export const RunnerProcRefSchema = z
   .describe('Id of a saved task (runner.task.list), or script:<id> for a script (runner.script.list)');
 
 export const RunnerTaskRefInputSchema = z.object({ taskId: RunnerProcRefSchema });
+export const RunnerStartInputSchema = RunnerTaskRefInputSchema.extend({
+  confirm: z.string().max(100).optional().describe('Only for the user: the digest of a changed script as they were shown it, which confirms running exactly that. Refused from agents'),
+});
 export const RunnerOutputInputSchema = z.object({
   taskId: RunnerProcRefSchema,
   /** A past run; default the latest. */
