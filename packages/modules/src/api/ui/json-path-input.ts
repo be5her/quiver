@@ -45,8 +45,11 @@ export class JsonPathInput {
   protected readonly items = computed(() => this.suggestions()?.items ?? []);
   protected readonly more = computed(() => this.suggestions()?.more ?? false);
   protected readonly open = computed(() => this.items().length > 0);
-  /** The highlighted suggestion, -1 for none: the first of every new list, unless the path is whole without it. */
-  protected readonly active = linkedSignal<number>(() => (this.suggestions()?.complete && !this.asked()?.explicit ? -1 : 0));
+  /** The highlighted suggestion, -1 for none: the first of every new list, unless the path is whole without it, or may be. */
+  protected readonly active = linkedSignal<number>(() => {
+    const suggestions = this.suggestions();
+    return (suggestions?.complete || suggestions?.exhausted) && !this.asked()?.explicit ? -1 : 0;
+  });
   protected readonly listId = `json-path-suggestions-${instances++}`;
 
   constructor() {
@@ -81,15 +84,17 @@ export class JsonPathInput {
     return `${this.listId}-${index}`;
   }
 
-  protected typed(): void {
+  protected typed(event?: Event): void {
     const field = this.field().nativeElement;
     this.value.set(field.value);
-    if (field.value.trim()) this.suggest(false);
+    // Half a word of an input method is no path yet, and its own list of candidates is open there.
+    if (field.value.trim() && !(event as InputEvent | undefined)?.isComposing) this.suggest(false);
     else this.close();
   }
 
   /** While the list is open it follows the caret; a selection closes it. */
-  protected caretMoved(): void {
+  protected caretMoved(event?: Event): void {
+    if ((event as KeyboardEvent | undefined)?.isComposing) return;
     const asked = this.asked();
     const { selectionStart, selectionEnd } = this.field().nativeElement;
     if (!asked || (selectionStart === asked.caret && selectionEnd === asked.caret)) return;
@@ -104,7 +109,12 @@ export class JsonPathInput {
   protected accept(item: JsonPathSuggestion): void {
     const field = this.field().nativeElement;
     const caret = item.from + item.insert.length;
-    field.value = field.value.slice(0, item.from) + item.insert + field.value.slice(item.to);
+    const next = field.value.slice(0, item.from) + item.insert + field.value.slice(item.to);
+    // As if it were typed, so Ctrl+Z takes it back; setting the value would throw away the field's undo history.
+    field.focus();
+    field.setSelectionRange(item.from, item.to);
+    document.execCommand('insertText', false, item.insert);
+    if (field.value !== next) field.value = next;
     field.setSelectionRange(caret, caret);
     if (caret === field.value.length) field.scrollLeft = field.scrollWidth;
     this.value.set(field.value);

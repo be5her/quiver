@@ -2562,6 +2562,9 @@ export default definePart({
               clicked.value === "$.items[*]['unit price']" && clicked.focused && clicked.expanded === 'false' && quotedCount === '1 match',
               { clicked, quotedCount },
             );
+            await press('Z', ['control']);
+            const undone = await state();
+            check('ui: Ctrl+Z takes an accepted suggestion back', undone.value === '$.items[*].unit' && undone.focused, undone);
 
             await focusFilter('$.items[0]');
             await js(`(() => { window.__escapes = 0; window.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.__escapes++; }); })()`);

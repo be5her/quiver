@@ -15,6 +15,8 @@ export interface JsonPathSuggestions {
   items: JsonPathSuggestion[];
   /** Not everything that fits is listed: there is more than the limit, or the document was too big to look through. */
   more: boolean;
+  /** The search stopped before it had seen everything, so a better match may be missing: nothing should be picked by default. */
+  exhausted: boolean;
   /** What is typed already names something, so going on is optional and nothing should be picked by default. */
   complete: boolean;
 }
@@ -24,10 +26,15 @@ export const MAX_JSON_PATH_SUGGEST_VISITS = 50_000;
 /** Suggestions in one list, at most. */
 export const MAX_JSON_PATH_SUGGESTIONS = 100;
 
+/** A key longer than this is left out: nobody completes it by hand, and a list of keys of many KB each would freeze the window. */
+export const MAX_JSON_PATH_SUGGEST_KEY = 500;
+/** A path longer than this gets no suggestions. */
+const MAX_PATH = 10_000;
+
 /** Items of a long array or object taken at a time when looking at any depth. */
 const CHUNK = 100;
 
-const NONE: JsonPathSuggestions = { items: [], more: false, complete: false };
+const NONE: JsonPathSuggestions = { items: [], more: false, exhausted: false, complete: false };
 
 /** The step the caret is in, which a suggestion replaces. */
 interface OpenStep {
@@ -106,13 +113,26 @@ function restOfStep(rest: string, open: OpenStep): number {
     const { quote } = open;
     return length(new RegExp(`^(?:\\\\[\\s\\S]|[^\\\\${quote}])*${quote}\\]`)) || length(new RegExp(`^${quote}?\\]?`));
   }
-  return length(/^\s*(?:(['"])(?:\\[\s\S]|(?!\1)[^\\])*\1|[-*\w]*)\s*\]/) || length(/^[-*\w]*/);
+  // To the bracket that closes it, whatever is in between (`[with.dot]` was typed without quotes), unless another opens first.
+  return length(/^\s*(['"])(?:\\[\s\S]|(?!\1)[^\\])*\1\s*\]/) || length(/^[^[\]]*\]/) || length(/^[-*\w]*/);
 }
 
 type Container = Record<string, unknown> | unknown[];
 
 function isContainer(value: unknown): value is Container {
   return value !== null && typeof value === 'object';
+}
+
+/** The keys of large objects, listed once per document: doing it on every keystroke is what takes long, not going through them. */
+const largeKeys = new WeakMap<object, string[]>();
+const LARGE = 1000;
+
+function keysOf(node: Record<string, unknown>): string[] {
+  const known = largeKeys.get(node);
+  if (known) return known;
+  const keys = Object.keys(node);
+  if (keys.length > LARGE) largeKeys.set(node, keys);
+  return keys;
 }
 
 /** Goes through a document within a budget of nodes and keys; what lies past it is left out. */
@@ -128,7 +148,7 @@ class Walker {
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length && this.left-- > 0; i++) visit(node[i], i);
     } else {
-      for (const key in node) {
+      for (const key of keysOf(node)) {
         if (this.left-- <= 0) return;
         visit(node[key], key);
       }
@@ -140,21 +160,25 @@ class Walker {
    * chunk at a time, taking turns with the rest, so listing it does not spend what looking into its items needs.
    */
   within(root: Container, seen: Set<Container>, visit: (node: Container) => void): void {
-    const queue: { node: Container; values?: unknown[]; from: number }[] = [{ node: root, from: 0 }];
+    const queue: { node: Container; from: number }[] = [{ node: root, from: 0 }];
     for (let i = 0; i < queue.length && !this.exhausted; i++) {
       const { node, from } = queue[i];
       if (!from) {
         if (seen.has(node)) continue;
         seen.add(node);
         visit(node);
+        if (this.exhausted) return;
       }
-      const values = queue[i].values ?? (Array.isArray(node) ? node : Object.values(node));
-      const to = Math.min(from + CHUNK, values.length);
+      const keys = Array.isArray(node) ? null : keysOf(node);
+      const length = keys ? keys.length : (node as unknown[]).length;
+      // Listing the keys of an object is work too, however few of them are looked at.
+      if (keys && !from) this.left -= Math.floor(length / CHUNK);
+      const to = Math.min(from + CHUNK, length);
       for (let at = from; at < to && this.left-- > 0; at++) {
-        const value = values[at];
+        const value = keys ? (node as Record<string, unknown>)[keys[at]] : (node as unknown[])[at];
         if (isContainer(value)) queue.push({ node: value, from: 0 });
       }
-      if (to < values.length) queue.push({ node, values, from: to });
+      if (to < length) queue.push({ node, from: to });
     }
   }
 
@@ -211,6 +235,8 @@ interface Found {
   /** Something is selected that `[*]` gives values of. */
   filled: boolean;
   exhausted: boolean;
+  /** Keys that fit were left out: too long, or more than a list shows. */
+  skipped: boolean;
 }
 
 /** What the path leads to: the union of the keys of every object it selects (or, `deep`, holds), and the arrays. */
@@ -220,6 +246,7 @@ function look(root: unknown, segments: JsonPathSegment[], typed: string, deep: b
   const lower = typed.toLowerCase();
   let array: unknown[] | null = null;
   let filled = false;
+  let skipped = false;
   const take = (node: Container): void => {
     if (Array.isArray(node)) {
       if (node.length > (array?.length ?? 0)) array = node;
@@ -229,6 +256,10 @@ function look(root: unknown, segments: JsonPathSegment[], typed: string, deep: b
     walker.each(node, (value, name) => {
       filled = true;
       const key = String(name);
+      if (key.length > MAX_JSON_PATH_SUGGEST_KEY) {
+        skipped = true;
+        return;
+      }
       const known = keys.get(key);
       if (known) {
         known.types.add(jsonTypeOf(value));
@@ -241,11 +272,15 @@ function look(root: unknown, segments: JsonPathSegment[], typed: string, deep: b
   };
   const seen = new Set<Container>();
   walker.select(root, segments, (node) => (deep ? walker.within(node, seen, take) : take(node)));
+  const sorted = [...keys].sort(([, a], [, b]) => a.rank - b.rank);
+  // One more than is listed, and one for what is typed already, which is not offered again.
+  const shown = sorted.slice(0, MAX_JSON_PATH_SUGGESTIONS + 2);
   return {
-    keys: [...keys].map(([key, { rank, types }]) => ({ key, rank, detail: [...types].join(' | ') })).sort((a, b) => a.rank - b.rank),
+    keys: shown.map(([key, { rank, types }]) => ({ key, rank, detail: [...types].join(' | ') })),
     array,
     filled,
     exhausted: walker.exhausted,
+    skipped: skipped || shown.length < sorted.length,
   };
 }
 
@@ -269,6 +304,12 @@ function indexesLike(typed: string, length: number, limit: number): number[] {
 
 function quoted(key: string, quote = "'"): string {
   return `[${quote}${key.replace(/[\\'"]/g, (c) => (c === '\\' || c === quote ? `\\${c}` : c))}${quote}]`;
+}
+
+/** A step as a list shows it: characters that are invisible or reorder the text around them are written out, so no two keys look the same. */
+function shownStep(insert: string): string {
+  // eslint-disable-next-line no-control-regex
+  return insert.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 type Step = Pick<JsonPathSuggestion, 'insert' | 'detail'>;
@@ -316,16 +357,16 @@ function replacements(found: Found, open: OpenStep): Step[] {
  * suggestion put in place reads back as a path. Looks at MAX_JSON_PATH_SUGGEST_VISITS nodes at most.
  */
 export function suggestJsonPath(root: unknown, text: string, caret: number): JsonPathSuggestions {
-  const cut = (items: JsonPathSuggestion[], exhausted: boolean, complete: boolean): JsonPathSuggestions => ({
-    items: items.slice(0, MAX_JSON_PATH_SUGGESTIONS),
-    more: exhausted || items.length > MAX_JSON_PATH_SUGGESTIONS,
-    complete,
-  });
+  if (text.length > MAX_PATH) return NONE;
+  const cut = (items: JsonPathSuggestion[], found: Pick<Found, 'exhausted' | 'skipped'>[], complete: boolean): JsonPathSuggestions => {
+    const exhausted = found.some((f) => f.exhausted);
+    return { items: items.slice(0, MAX_JSON_PATH_SUGGESTIONS), more: exhausted || found.some((f) => f.skipped) || items.length > MAX_JSON_PATH_SUGGESTIONS, exhausted, complete };
+  };
 
   if (!text.trim()) {
     const found = look(root, [], '', false);
-    const items = nextSteps(found).map(({ insert, detail }) => ({ label: `$${insert}`, insert: `$${insert}`, from: 0, to: text.length, detail }));
-    return cut(items, found.exhausted, false);
+    const items = nextSteps(found).map(({ insert, detail }) => ({ label: `$${shownStep(insert)}`, insert: `$${insert}`, from: 0, to: text.length, detail }));
+    return cut(items, [found], false);
   }
 
   const head = text.slice(0, caret);
@@ -335,14 +376,14 @@ export function suggestJsonPath(root: unknown, text: string, caret: number): Jso
   const { segments, open } = steps;
   const following = (path: JsonPathSegment[]) => {
     const found = look(root, path, '', false);
-    return { exhausted: found.exhausted, items: nextSteps(found).map(({ insert, detail }) => ({ label: insert, insert, from: caret, to: caret, detail })) };
+    return { found, items: nextSteps(found).map(({ insert, detail }) => ({ label: shownStep(insert), insert, from: caret, to: caret, detail })) };
   };
 
   if (!open) {
     // Between two finished steps there is nothing to add; before the first one nothing is typed yet.
     if (rest.trim() || !head.trim()) return NONE;
     const next = following(segments);
-    return cut(next.items, next.exhausted, true);
+    return cut(next.items, [next.found], true);
   }
 
   const to = caret + restOfStep(rest, open);
@@ -353,8 +394,8 @@ export function suggestJsonPath(root: unknown, text: string, caret: number): Jso
   const relevant = complete ? { ...found, keys: found.keys.filter((k) => k.rank < 2) } : found;
   const items = replacements(relevant, open)
     .filter((s) => s.insert !== written)
-    .map(({ insert, detail }) => ({ label: insert.replace(/^\.+/, ''), insert, from: open.start, to, detail }));
-  if (!complete || open.kind !== 'name' || rest.trim()) return cut(items, found.exhausted, complete);
+    .map(({ insert, detail }) => ({ label: shownStep(insert.replace(/^\.+/, '')), insert, from: open.start, to, detail }));
+  if (!complete || open.kind !== 'name' || rest.trim()) return cut(items, [found], complete);
   const next = following([...segments, { kind: open.deep ? 'deep' : 'key', key: open.prefix }]);
-  return cut([...items, ...next.items], found.exhausted || next.exhausted, true);
+  return cut([...items, ...next.items], [found, next.found], true);
 }

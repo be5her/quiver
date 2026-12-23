@@ -15,9 +15,10 @@
   [value]="value()"
   [placeholder]="placeholder()"
   [title]="error() ?? hint()"
-  (input)="typed()"
+  (input)="typed($event)"
+  (compositionend)="typed()"
   (keydown)="keydown($event)"
-  (keyup)="caretMoved()"
+  (keyup)="caretMoved($event)"
   (click)="caretMoved()"
   (blur)="close()"
 />

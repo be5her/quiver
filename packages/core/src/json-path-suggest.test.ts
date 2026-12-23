@@ -172,4 +172,41 @@ describe('suggestJsonPath', () => {
     expect(at('$.rows[|', big).items).toHaveLength(MAX_JSON_PATH_SUGGESTIONS);
     expect(performance.now() - started).toBeLessThan(1000);
   });
+
+  it('leaves out keys too long to list, and says so', () => {
+    const long = 'k'.repeat(5_000_000);
+    const huge = { [long]: 1, ["'".repeat(5_000_000)]: 2, id: 3 };
+    const started = performance.now();
+    expect(at('$.|', huge)).toMatchObject({ labels: ['id'], more: true, exhausted: false });
+    expect(at(`$['${long}']|`, huge).items).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it('lists the keys of a very wide object once, not on every keystroke', () => {
+    const wide = Object.fromEntries(Array.from({ length: 300_000 }, (_, i) => [`key${i}`, { v: i }]));
+    at('$..|', wide);
+    const started = performance.now();
+    for (const path of ['$.k|', '$..k|', '$..v|', '$..z.|', '$.*.|']) at(path, wide);
+    expect(performance.now() - started).toBeLessThan(1500);
+  });
+
+  it('says when it stopped before the end, so nothing is picked by default', () => {
+    const rows = Array.from({ length: 60_000 }, (_, i) => (i === 59_000 ? { error: 1 } : { errorCode: 1 }));
+    expect(at('$.rows[*].error|', { rows })).toMatchObject({ complete: false, exhausted: true });
+    expect(at('$.rows[*].error|', { rows: rows.slice(0, 10) })).toMatchObject({ exhausted: false });
+  });
+
+  it('shows the invisible characters of a key, and writes the key itself', () => {
+    const odd = { 'a\u202eb': 1, 'id\u0000': 2 };
+    const { items, labels } = at('$.|', odd);
+    expect(labels).toEqual(["['a\\u202eb']", "['id\\u0000']"]);
+    for (const s of items) expect(jsonPath(odd, `$${s.insert}`)).toHaveLength(1);
+  });
+
+  it('replaces an unquoted key in brackets up to the closing one', () => {
+    expect(at('$.meta[with|.dot]').pick("['with.dot']")).toBe("$.meta['with.dot']");
+    const started = performance.now();
+    at(`$.meta[|${' '.repeat(9000)}`);
+    expect(performance.now() - started).toBeLessThan(200);
+  });
 });
