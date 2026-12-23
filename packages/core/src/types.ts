@@ -317,6 +317,8 @@ export interface CommandDefinition<S extends AnyZodObject = AnyZodObject, O = un
    * Throws to refuse the call without asking.
    */
   beforeApproval?(input: z.infer<S>, ctx: CommandContext): Promise<void>;
+  /** What an agent should do instead when the permissions or the user refuse its call, added to the message it gets. */
+  refusalHint?(input: z.infer<S>): string | undefined;
   /**
    * What one call does, for a command that does several things (a query runner runs a SELECT or a DROP TABLE), so an
    * agent rule can name it: `db.query.run#ddl`. Optional; a command without it is matched by its id alone.
@@ -482,8 +484,8 @@ export interface HostEvents {
   'queues.changed': { workspaceId: string; reason: 'connections' | 'messages' | 'consumer'; connectionId?: string; consumerId?: string; destination?: string };
   /** Tools: a network scan got through more addresses (`done` of `total`), with the host just found, if any. */
   'tools.netscan.progress': { scanId: string; done: number; total: number; host?: NetScanHost };
-  /** Tools: an agent had `count` random strings generated into the user's clipboard. Never carries the value. */
-  'tools.random.copied': { agent: string; count: number };
+  /** Tools: an agent had a random string generated into the user's clipboard. Its length and strength, never the value. */
+  'tools.random.copied': { agent: string; length: number; strengthBits: number };
   /** The in-app updater moved: checking, a version found, download progress, downloaded, or an error. */
   'app.update': UpdateState;
 }

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ClipboardApi } from '@quiver/core';
+import type { ClipboardApi, AgentPermissions } from '@quiver/core';
 import { Host } from '../../../src/main/host';
 import { buildMcpServer } from './index';
 
@@ -23,6 +23,10 @@ describe('tools_random_string', () => {
     },
   };
   const secrets = { available: false, encrypt: (s: string) => s, decrypt: (s: string) => s };
+  const permissions = (value: AgentPermissions, on = host) => {
+    const config = on.config.get();
+    vi.spyOn(on.config, 'get').mockReturnValue({ ...config, mcp: { ...config.mcp, permissions: value } });
+  };
   const make = (withClipboard: boolean) =>
     new Host({ userDataDir: dir, version: 'test', secrets, broadcast: (m) => void events.push(m), serve: false, autoRun: false, ...(withClipboard ? { clipboard } : {}) });
   const host = make(true);
@@ -33,6 +37,7 @@ describe('tools_random_string', () => {
     logged = [];
     fail = false;
     for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) vi.spyOn(console, method).mockImplementation((...args) => void logged.push(args));
+    permissions({ mode: 'allow', rules: [] });
   });
   afterEach(() => vi.restoreAllMocks());
 
@@ -77,8 +82,8 @@ describe('tools_random_string', () => {
     // The events and the activity entry carry times, so they are searched rather than compared.
     for (const value of copied) for (const text of [JSON.stringify(events), JSON.stringify(logged)]) expect(text).not.toContain(JSON.stringify(value).slice(1, -1));
     expect(events.filter((e) => e.event === 'tools.random.copied').map((e) => e.payload)).toEqual([
-      { agent: 'claude-code', count: 1 },
-      { agent: 'claude-code', count: 1 },
+      { agent: 'claude-code', length: 32, strengthBits: 207.7 },
+      { agent: 'claude-code', length: 32, strengthBits: 207.7 },
     ]);
   });
 
@@ -91,18 +96,50 @@ describe('tools_random_string', () => {
     expect(events.some((e) => e.event === 'tools.random.copied')).toBe(false);
   });
 
-  it('refuses a seed, or options with one possible value, with output clipboard', async () => {
-    const seeded = await call({ output: 'clipboard', seed: 'known' });
-    expect([seeded.ok, seeded.answer.code]).toEqual([false, 'INVALID_INPUT']);
-    expect(seeded.answer.message).toContain('A seed cannot be used with output clipboard');
-    const fixed = await call({ output: 'clipboard', lowercase: false, uppercase: false, digits: false, extra: 'x' });
-    expect([fixed.ok, fixed.answer.code]).toEqual([false, 'INVALID_INPUT']);
+  it('refuses what an agent could guess or run with output clipboard, and says what to change', async () => {
+    const none = { lowercase: false, uppercase: false, digits: false };
+    for (const [args, why] of [
+      [{ seed: 'known' }, /A seed cannot be used with output clipboard/],
+      [{ count: 2 }, /Set count to 1/],
+      [{ length: 10 }, /give 59\.5 bits.*at least 64.*longer length/],
+      [{ ...none, extra: 'ab', length: 1024 }, /at least one of lowercase, uppercase, digits and symbols/],
+      [{ extra: ' ' }, /printable ASCII characters without spaces/],
+      [{ extra: '\u2003\uff41' }, /printable ASCII characters without spaces/],
+    ] as const) {
+      const { ok, answer } = await call({ output: 'clipboard', ...args });
+      expect([ok, answer.code]).toEqual([false, 'INVALID_INPUT']);
+      expect(answer.message).toMatch(why);
+    }
     expect(copied).toEqual([]);
+    expect((await call({ output: 'clipboard', length: 11, extra: '"' })).ok).toBe(true);
+    // Returned, the agent sees what it gets.
+    expect((await call({ ...none, extra: 'ab ', length: 2, count: 2 })).ok).toBe(true);
+  });
+
+  it('counts as a change only with output clipboard: refused to read-only agents, asked in ask mode, with a way on that is not output return', async () => {
+    permissions({ mode: 'read-only', rules: [] });
+    expect((await call({})).ok).toBe(true);
+    const refused = await call({ output: 'clipboard' });
+    expect(refused.answer.code).toBe('MUTATION_BLOCKED');
+    expect(refused.answer.message).toMatch(/Do not request the value with output "return" instead.*Tools > Random string/);
+    const asked = vi.spyOn(host.approvals, 'request').mockResolvedValue({ approved: true, how: 'once' });
+    permissions({ mode: 'ask', rules: [] });
+    expect((await call({})).ok).toBe(true);
+    expect(asked).not.toHaveBeenCalled();
+    expect((await call({ output: 'clipboard' })).ok).toBe(true);
+    expect(asked.mock.calls[0][0]).toMatchObject({ commandId: 'tools.random.string', action: 'clipboard', mutating: true });
+    // A rule can name one of the two.
+    permissions({ mode: 'read-only', rules: [{ match: 'tools.random.string#clipboard', action: 'allow' }, { match: 'tools.random.string#return', action: 'deny' }] });
+    expect((await call({ output: 'clipboard' })).ok).toBe(true);
+    const denied = await call({});
+    expect(denied.answer.code).toBe('MUTATION_BLOCKED');
+    expect(denied.answer.message).not.toContain('output "return"');
+    expect(copied).toHaveLength(2);
   });
 
   it('refuses them before an ask rule would ask the user', async () => {
     const asked = vi.spyOn(host.approvals, 'request').mockResolvedValue({ approved: false, reason: 'denied' });
-    vi.spyOn(host.config, 'get').mockReturnValue({ ...host.config.get(), mcp: { ...host.config.get().mcp, permissions: { mode: 'read-only', rules: [{ match: 'tools.random.string', action: 'ask' }] } } });
+    permissions({ mode: 'read-only', rules: [{ match: 'tools.random.string', action: 'ask' }] });
     expect((await call({ output: 'clipboard', seed: 'known' })).answer.code).toBe('INVALID_INPUT');
     expect(asked).not.toHaveBeenCalled();
     expect((await call({ output: 'clipboard' })).answer.code).toBe('MUTATION_BLOCKED');
@@ -111,9 +148,17 @@ describe('tools_random_string', () => {
   });
 
   it('fails without a clipboard instead of returning the value', async () => {
-    const { ok, answer } = await call({ output: 'clipboard' }, make(false));
+    const without = make(false);
+    permissions({ mode: 'allow', rules: [] }, without);
+    const { ok, answer } = await call({ output: 'clipboard' }, without);
     expect([ok, answer.code]).toEqual([false, 'NOT_SUPPORTED']);
     expect(Object.keys(answer).sort()).toEqual(['code', 'message']);
+  });
+
+  it('leaves every option to the user', async () => {
+    const out = await host.invoke('tools.random.string', { output: 'clipboard', lowercase: false, uppercase: false, digits: false, extra: ' é', length: 3, count: 2 }, { caller: 'ui' });
+    expect(out).toMatchObject({ ok: true, result: { copied: true, count: 2, strengthBits: 3 } });
+    expect(copied[0]).toMatch(/^[ é]{3}\n[ é]{3}$/);
   });
 
   it('lets the user put a seeded value in the clipboard, with no notice about an agent', async () => {

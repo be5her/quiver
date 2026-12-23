@@ -1,6 +1,7 @@
 import { QuiverError } from '../errors';
 import { quotePosix, quotePowerShell } from '../shell';
-import { dotenvEntries, isValidDotenvKey, parseDotenv } from './env';
+import type { SecretsApi } from '../types';
+import { dotenvEntries, isValidDotenvKey, parseDotenv, type DotenvDocument } from './env';
 
 /**
  * Secret sets of the Env files module: named key/value sets that exist only encrypted on this machine. This file is
@@ -29,8 +30,10 @@ export interface EnvSecretSetSummary {
 export interface EnvSecretSet {
   id: string;
   name: string;
-  /** Encrypted like the values; the mask for agents. Null when there is none or it cannot be read here. */
+  /** Encrypted like the values; the mask for agents. Null when there is none, and when there is one that cannot be read here (`noteReadable` is false then). */
   note: string | null;
+  /** False for a stored note this machine cannot decrypt. It is kept until it is replaced on purpose. */
+  noteReadable: boolean;
   entries: EnvSecretEntry[];
   createdAt: string;
   updatedAt: string;
@@ -54,18 +57,67 @@ export const ENV_SECRET_FORMAT_LABELS: Record<EnvSecretFormat, string> = {
 
 export const ENV_SECRET_FORMAT_EXTENSIONS: Record<EnvSecretFormat, string> = { dotenv: 'env', json: 'json', yaml: 'yaml', shell: 'sh', powershell: 'ps1' };
 
+// ---------- encryption ----------
+
+const BOUND_MARK = 'quiver-bound-secret:1:';
+
+/** Where an encrypted text belongs: what it is, and the ids of its place. */
+export type SecretPlace = readonly [purpose: string, ...ids: string[]];
+
+/** What each guarded `SecretsApi` stands in front of. Only the two functions below look here. */
+const unguarded = new WeakMap<SecretsApi, SecretsApi>();
+
+const boundHeader = (place: SecretPlace): string => `${BOUND_MARK}${JSON.stringify(place)}\n`;
+
+/**
+ * The `host.secrets` every store shares, refusing what `encryptBound` made. All stores encrypt with one key, so without
+ * this a cipher copied from a secret set over, say, a secret variable of an API environment would be decrypted there,
+ * and that store hands its values to requests and exports.
+ */
+export function guardSecrets(secrets: SecretsApi): SecretsApi {
+  const guarded: SecretsApi = {
+    available: secrets.available,
+    encrypt: (plain) => {
+      if (plain.startsWith(BOUND_MARK)) throw new QuiverError('INVALID_INPUT', 'This text starts like a value of a secret set of Quiver, so it cannot be stored as another secret');
+      return secrets.encrypt(plain);
+    },
+    decrypt: (cipher) => {
+      const plain = secrets.decrypt(cipher);
+      if (!plain.startsWith(BOUND_MARK)) return plain;
+      throw new QuiverError('SECRET_UNAVAILABLE', 'A stored secret belongs to a secret set of the Env files module, not here, so Quiver does not use it. Enter it again in Quiver.', { reason: 'not-encrypted-here' });
+    },
+  };
+  unguarded.set(guarded, secrets);
+  return guarded;
+}
+
+/** Encrypt a text for one place only: its place is encrypted with it, and `decryptBound` reads it nowhere else. */
+export function encryptBound(secrets: SecretsApi, place: SecretPlace, plain: string): string {
+  return (unguarded.get(secrets) ?? secrets).encrypt(boundHeader(place) + plain);
+}
+
+/** The text `encryptBound` encrypted for this place. Throws for any other cipher, one of another place or store included. */
+export function decryptBound(secrets: SecretsApi, place: SecretPlace, cipher: string): string {
+  const plain = (unguarded.get(secrets) ?? secrets).decrypt(cipher);
+  const header = boundHeader(place);
+  if (plain.startsWith(header)) return plain.slice(header.length);
+  throw new QuiverError('SECRET_UNAVAILABLE', 'This secret was stored for another place, so Quiver does not use it here', { reason: 'not-encrypted-here' });
+}
+
 // ---------- export ----------
 
 const DOTENV_BARE = /^[\w./:@%+,=-]+$/;
 
 /**
- * A value the readers of `.env` files agree on (the dotenv packages, `docker compose`, a shell's `source`): bare when
- * it is plain, else in single quotes, where nothing is expanded or unescaped and lines may break. Only a value holding
- * a `'` or a carriage return needs double quotes, with `\`, `"`, `$` and backticks escaped.
+ * A value most readers of `.env` files agree on: bare when it is plain, else in single quotes, where nothing is
+ * expanded and lines may break. Double quotes, with `\`, `"`, `$` and backticks escaped, only for a value holding a `'`
+ * or a carriage return, and for one ending in a backslash: some readers (Python's and Ruby's) take `\'` for an escaped
+ * quote and would read on into the next lines.
  */
 function dotenvValue(value: string): string {
-  if (value === '' || DOTENV_BARE.test(value)) return value;
-  if (!/['\r]/.test(value)) return `'${value}'`;
+  // `KEY==` would be bare too, but importing takes it for the end of a base64 text.
+  if (value === '' || (DOTENV_BARE.test(value) && !/^=+$/.test(value))) return value;
+  if (!/['\r]|\\$/.test(value)) return `'${value}'`;
   return `"${value.replace(/[\\"$`]/g, '\\$&').replace(/\r/g, '\\r')}"`;
 }
 
@@ -81,8 +133,17 @@ function yamlKey(key: string): string {
 
 const SHELL_NAME = /^[A-Za-z_]\w*$/;
 
-/** The set as text in one of the formats, ending with a line break. Throws for a key the format cannot hold. */
+/** A key as a message shows it: one line and short, whatever a file made by someone else holds in its place. */
+export function shownEnvSecretKey(key: string): string {
+  return isValidDotenvKey(key) && key.length <= 80 ? key : JSON.stringify(key.length > 80 ? `${key.slice(0, 80)}…` : key);
+}
+
+/** The set as text in one of the formats, ending with a line break. Throws for a key that is invalid (written as it is, it could run as a command where the text is sourced), given twice, or that the format cannot hold. */
 export function formatEnvSecrets(format: EnvSecretFormat, pairs: readonly EnvSecretPair[]): string {
+  const invalid = pairs.filter((p) => !isValidDotenvKey(p.key));
+  if (invalid.length) throw new QuiverError('INVALID_INPUT', `Cannot export ${invalid.map((p) => shownEnvSecretKey(p.key)).join(', ')}: keys use letters, digits, _ . - only`);
+  const twice = pairs.filter((p, i) => pairs.findIndex((q) => q.key === p.key) !== i);
+  if (twice.length) throw new QuiverError('INVALID_INPUT', `Cannot export ${twice.map((p) => shownEnvSecretKey(p.key)).join(', ')}: given more than once`);
   if (!pairs.length) return format === 'json' || format === 'yaml' ? '{}\n' : '';
   const lines = (line: (p: EnvSecretPair) => string) => pairs.map((p) => `${line(p)}\n`).join('');
   switch (format) {
@@ -152,8 +213,35 @@ function checked(result: EnvSecretsImport): EnvSecretsImport {
   return result;
 }
 
+/**
+ * Refuse a dotenv text that holds a secret pasted without quotes over several lines. Read line by line, only its first
+ * line would be the value, and a base64 line ending in `=` would be a key, stored readable and listed to agents. The
+ * message gives the line, never what is on it.
+ */
+function refusePiecesOfSecrets(doc: DotenvDocument): void {
+  for (const l of doc.lines) {
+    if (l.kind === 'blank' || l.kind === 'comment' || l.quote) continue;
+    const text = l.kind === 'pair' ? l.value! : l.raw[0].trim();
+    if (/^["'`]?-----BEGIN/.test(text) && !text.includes('-----END')) {
+      throw new QuiverError('INVALID_INPUT', `Line ${l.line} starts a key or certificate (-----BEGIN…) without quotes around all of its lines. Nothing was imported: write it as KEY="-----BEGIN…" with the closing quote after the last line, or add it by itself in the set.`);
+    }
+    if (l.kind === 'pair' && looksLikePieceOfSecret(l)) {
+      throw new QuiverError('INVALID_INPUT', `Line ${l.line} looks like a piece of a key or token, not KEY=value, and its start would be stored readable as a key name. Nothing was imported: put quotes around a value of several lines, or write ="" (or ="=") if this really is a key with that value.`);
+    }
+  }
+}
+
+/** `YWJjZA==`: a base64 text ending in its padding, which reads as a key with the value `=`, or as one with none. */
+function looksLikePieceOfSecret({ key = '', value = '', raw }: DotenvDocument['lines'][number]): boolean {
+  if (!/^=*$/.test(value) || !/^[\w-]+$/.test(key) || !raw[0].trim().startsWith(`${key}=`)) return false;
+  const padded = (key.length + 1 + value.length) % 4 === 0;
+  if (value) return padded || key.length >= 16;
+  return padded && key.length >= 20 && /[a-z]/.test(key) && /[A-Z]/.test(key) && /\d/.test(key);
+}
+
 export function parseDotenvSecrets(text: string): EnvSecretsImport {
   const doc = parseDotenv(text.replace(/^\ufeff/, ''));
+  refusePiecesOfSecrets(doc);
   return checked({
     format: 'dotenv',
     pairs: dotenvEntries(doc)

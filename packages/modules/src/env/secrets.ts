@@ -1,32 +1,38 @@
+import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { realPathOf, resolveProjectPath } from '@quiver/core/node';
+import { realPathOf, resolveProjectPath, withRetry } from '@quiver/core/node';
 import {
   ENV_MASK,
   QuiverError,
+  decryptBound,
+  encryptBound,
   envSecretKeyProblem,
   envSecretValueProblem,
   envSecretsFileName,
   newId,
   normalizeEnvPath,
   nowIso,
+  shownEnvSecretKey,
   type EnvGitStatus,
   type EnvSecretFormat,
   type EnvSecretPair,
   type EnvSecretSet,
   type EnvSecretSetSummary,
   type HostApi,
+  type SecretPlace,
   type WorkspaceApi,
 } from '@quiver/core';
 import { z } from 'zod';
-import { gitStatus } from './files';
+import { gitStatus, repositoryAbove } from './files';
 
 /**
  * The secret sets of a project, in `.quiver/local/env-secrets.json`: names and keys readable, every value and note
  * encrypted for this machine with `host.secrets`. No value is ever written there (or anywhere) as plain text: with no
- * encryption nothing is saved, and nothing that is not encrypted here is read. There is no other copy of a value, so a
- * file that cannot be understood is reported and left alone, never replaced.
+ * encryption nothing is saved, and nothing that is not encrypted here is read. Each cipher holds the set and the key it
+ * was made for (`encryptBound`), so one copied to another key, set or store is refused there. There is no other copy of
+ * a value, so a file that cannot be understood is reported and left alone, never replaced.
  */
 const DOC = 'env-secrets';
 /** The collection name `store.changed` carries for the sets. */
@@ -46,19 +52,58 @@ const DocSchema = z.looseObject({ version: z.literal(1), sets: z.array(StoredSet
 type StoredSet = z.infer<typeof StoredSetSchema>;
 type Doc = z.infer<typeof DocSchema>;
 
+const FILE = `.quiver/local/${DOC}.json`;
+const KEEP_A_COPY = 'Quiver leaves the file as it is and there is no other copy of the values, so do not throw it away: to start over, rename it';
+
+/** What went wrong with a file operation, for a message: the system's code, never its text (which holds the whole path). */
+const codeOf = (err: unknown): string => (err as NodeJS.ErrnoException | null)?.code ?? 'unknown error';
+
+/** What Quiver never writes, so someone else did: a key that would run as a command in an export, and two values for one key or id. Null when the sets are sound. */
+function tampered(doc: Doc): string | null {
+  const ids = new Set<string>();
+  for (const set of doc.sets) {
+    const name = JSON.stringify(set.name.slice(0, 100));
+    if (ids.has(set.id)) return `two sets have the same id (the second is ${name})`;
+    ids.add(set.id);
+    const keys = new Set<string>();
+    for (const { key } of set.entries) {
+      if (envSecretKeyProblem(key)) return `the set ${name} has an invalid key, ${shownEnvSecretKey(key)}`;
+      if (keys.has(key)) return `the set ${name} has the key ${shownEnvSecretKey(key)} twice`;
+      keys.add(key);
+    }
+  }
+  return null;
+}
+
 async function load(w: WorkspaceApi): Promise<Doc> {
   let raw: unknown;
   try {
     raw = await w.store.readLocal<unknown>(DOC, null);
-  } catch {
+  } catch (err) {
+    // Another program holding the file says nothing about what is in it.
+    if (!(err instanceof SyntaxError)) {
+      throw new QuiverError('REQUEST_FAILED', `The secret sets of this project could not be read just now: ${FILE} gave ${codeOf(err)}. Another program may be holding it. The file was not changed; try again.`, { reason: 'io', code: codeOf(err) });
+    }
     raw = undefined;
   }
   if (raw === null) return { version: 1, sets: [] };
   const parsed = DocSchema.safeParse(raw);
   if (!parsed.success) {
-    throw new QuiverError('REQUEST_FAILED', `The secret sets of this project cannot be read: .quiver/local/${DOC}.json is damaged or from a newer Quiver. Quiver leaves the file as it is; restore it, or delete it to start over.`);
+    throw new QuiverError('REQUEST_FAILED', `The secret sets of this project cannot be read: ${FILE} is damaged or from a newer Quiver. ${KEEP_A_COPY}.`, { reason: 'damaged' });
+  }
+  const wrong = tampered(parsed.data);
+  if (wrong) {
+    throw new QuiverError('REQUEST_FAILED', `The secret sets of this project are not used: ${FILE} was changed outside Quiver, and ${wrong}. Correct that in the file. ${KEEP_A_COPY}.`, { reason: 'tampered' });
   }
   return parsed.data;
+}
+
+async function save(w: WorkspaceApi, doc: Doc): Promise<void> {
+  try {
+    await w.store.writeLocal(DOC, doc);
+  } catch (err) {
+    throw new QuiverError('REQUEST_FAILED', `The secret sets of this project could not be saved: ${FILE} gave ${codeOf(err)}. Another program may be holding it. Nothing was changed; try again.`, { reason: 'io', code: codeOf(err) });
+  }
 }
 
 /** The last change of each workspace's file: each one reads what the one before it wrote. */
@@ -70,7 +115,7 @@ async function change<T>(w: WorkspaceApi, host: HostApi, apply: (doc: Doc) => T 
     .then(async () => {
       const doc = await load(w);
       const result = await apply(doc);
-      await w.store.writeLocal(DOC, doc);
+      await save(w, doc);
       host.emit('store.changed', { workspaceId: w.id, collection: ENV_SECRETS_CHANGED });
       return result;
     });
@@ -84,15 +129,19 @@ async function change<T>(w: WorkspaceApi, host: HostApi, apply: (doc: Doc) => T 
 
 function assertEncryption(host: HostApi): void {
   if (host.secrets.available) return;
-  throw new QuiverError('SECRET_UNAVAILABLE', 'Quiver cannot encrypt here (the system offers no keychain, or this is a headless run), so secret sets can be neither saved nor read. Nothing was stored.', { reason: 'no-encryption' });
+  throw new QuiverError('SECRET_UNAVAILABLE', 'Quiver cannot encrypt here (the system offers no keychain, or this is a headless run), so secret sets can be neither changed nor read. Nothing was changed.', { reason: 'no-encryption' });
 }
 
-/** The value of a cipher, or null when this machine did not encrypt it (or cannot decrypt it any more). */
-function decrypt(host: HostApi, cipher: string): string | null {
+/** Where a value and a note belong: encrypted with them, so a cipher moved elsewhere is not read. */
+const valueOf = (set: Pick<StoredSet, 'id'>, key: string): SecretPlace => ['env-secrets.value', set.id, key];
+const noteOf = (set: Pick<StoredSet, 'id'>): SecretPlace => ['env-secrets.note', set.id];
+
+/** The text of a cipher, or null when this machine did not encrypt it for this place (or cannot decrypt it any more). */
+function decrypt(host: HostApi, place: SecretPlace, cipher: string): string | null {
   // Without a keychain the host hands back `plain:` values as they are; no such value was stored by this module.
   if (!host.secrets.available || !cipher) return null;
   try {
-    return host.secrets.decrypt(cipher);
+    return decryptBound(host.secrets, place, cipher);
   } catch {
     return null;
   }
@@ -110,13 +159,14 @@ function summaryOf(set: StoredSet): EnvSecretSetSummary {
 
 /** A set with every value masked, whoever asks; for an agent the note too, since anything may be written in one. */
 function viewOf(host: HostApi, set: StoredSet, agent: boolean): EnvSecretSet {
-  const note = set.note === null ? null : decrypt(host, set.note);
+  const note = set.note === null ? null : decrypt(host, noteOf(set), set.note);
   return {
     id: set.id,
     name: set.name,
     note: note && agent ? ENV_MASK : note,
+    noteReadable: set.note === null || note !== null,
     entries: set.entries.map((e) => {
-      const value = decrypt(host, e.value);
+      const value = decrypt(host, valueOf(set, e.key), e.value);
       return { key: e.key, secretValue: ENV_MASK, empty: value === '', readable: value !== null };
     }),
     createdAt: set.createdAt,
@@ -131,10 +181,16 @@ function cleanName(doc: Doc, name: string, except?: string): string {
   return clean;
 }
 
-/** The note as stored: the mask keeps what is there, blank drops it. */
-function encryptNote(host: HostApi, note: string | null | undefined, stored: string | null): string | null {
-  if (note === undefined || note === ENV_MASK) return stored;
-  return note?.trim() ? host.secrets.encrypt(note.trim()) : null;
+/**
+ * Set the note: the mask keeps what is there, blank drops it. A stored note that cannot be read is not replaced or
+ * dropped unless that is asked for: it reads as no note, so whoever writes one may not know there is something to lose.
+ */
+function putNote(host: HostApi, set: StoredSet, note: string | null | undefined, replaceUnreadable = false): void {
+  if (note === undefined || note === ENV_MASK) return;
+  if (set.note !== null && !replaceUnreadable && decrypt(host, noteOf(set), set.note) === null) {
+    throw new QuiverError('CONFLICT', `"${set.name}" has a note this machine cannot read (it was not encrypted here, or not for this set). It was left as it is; pass replaceUnreadableNote to replace it, which cannot be undone.`, { reason: 'note-unreadable' });
+  }
+  set.note = note?.trim() ? encryptBound(host.secrets, noteOf(set), note.trim()) : null;
 }
 
 function newSet(name: string): StoredSet {
@@ -153,7 +209,7 @@ function putPairs(host: HostApi, set: StoredSet, pairs: readonly EnvSecretPair[]
       if (!existing) throw new QuiverError('INVALID_INPUT', `${key} has no stored value to keep: ${ENV_MASK} stands for one`);
       continue;
     }
-    const cipher = host.secrets.encrypt(value);
+    const cipher = encryptBound(host.secrets, valueOf(set, key), value);
     if (existing) existing.value = cipher;
     else entries.push({ key, value: cipher });
   }
@@ -185,7 +241,7 @@ export async function readSecretPairs(w: WorkspaceApi, host: HostApi, id: string
   const unreadable: string[] = [];
   for (const e of set.entries) {
     if (keys && !keys.includes(e.key)) continue;
-    const value = decrypt(host, e.value);
+    const value = decrypt(host, valueOf(set, e.key), e.value);
     if (value === null) unreadable.push(e.key);
     else pairs.push({ key: e.key, value });
   }
@@ -197,28 +253,29 @@ export async function readSecretPairs(w: WorkspaceApi, host: HostApi, id: string
 
 // ---------- changing ----------
 
-export async function createSecretSet(w: WorkspaceApi, host: HostApi, input: { name: string; note?: string | null }, agent: boolean): Promise<EnvSecretSet> {
+export async function createSecretSet(w: WorkspaceApi, host: HostApi, input: { name: string; secretNote?: string | null }, agent: boolean): Promise<EnvSecretSet> {
   assertEncryption(host);
   return change(w, host, (doc) => {
     const set = newSet(cleanName(doc, input.name));
-    set.note = encryptNote(host, input.note, null);
+    putNote(host, set, input.secretNote);
     doc.sets.push(set);
     return viewOf(host, set, agent);
   });
 }
 
-export async function updateSecretSet(w: WorkspaceApi, host: HostApi, id: string, input: { name?: string; note?: string | null }, agent: boolean): Promise<EnvSecretSet> {
+export async function updateSecretSet(w: WorkspaceApi, host: HostApi, id: string, input: { name?: string; secretNote?: string | null; replaceUnreadableNote?: boolean }, agent: boolean): Promise<EnvSecretSet> {
   assertEncryption(host);
   return change(w, host, (doc) => {
     const set = find(doc, id);
     if (input.name !== undefined) set.name = cleanName(doc, input.name, id);
-    set.note = encryptNote(host, input.note, set.note);
+    putNote(host, set, input.secretNote, input.replaceUnreadableNote);
     set.updatedAt = nowIso();
     return viewOf(host, set, agent);
   });
 }
 
 export async function deleteSecretSet(w: WorkspaceApi, host: HostApi, id: string): Promise<{ deleted: true; id: string; name: string }> {
+  assertEncryption(host);
   return change(w, host, (doc) => {
     const set = find(doc, id);
     doc.sets = doc.sets.filter((s) => s !== set);
@@ -235,8 +292,9 @@ export async function setSecretEntries(w: WorkspaceApi, host: HostApi, id: strin
   });
 }
 
-/** Give a value another key, without reading it. */
+/** Give a value another key. It is encrypted for its key, so it is encrypted again, and one that cannot be read cannot move. */
 export async function renameSecretEntry(w: WorkspaceApi, host: HostApi, id: string, key: string, to: string, agent: boolean): Promise<EnvSecretSet> {
+  assertEncryption(host);
   return change(w, host, (doc) => {
     const set = find(doc, id);
     const entry = set.entries.find((e) => e.key === key);
@@ -244,6 +302,9 @@ export async function renameSecretEntry(w: WorkspaceApi, host: HostApi, id: stri
     const problem = envSecretKeyProblem(to);
     if (problem) throw new QuiverError('INVALID_INPUT', problem);
     if (to !== key && set.entries.some((e) => e.key === to)) throw new QuiverError('INVALID_INPUT', `"${set.name}" already has ${to}`);
+    const value = decrypt(host, valueOf(set, key), entry.value);
+    if (value === null) throw new QuiverError('SECRET_UNAVAILABLE', `${key} of "${set.name}" was not encrypted on this machine for this key, so Quiver cannot read it to give it another one. Add ${to} with the value, and remove ${key}.`, { reason: 'not-encrypted-here', keys: [key] });
+    entry.value = encryptBound(host.secrets, valueOf(set, to), value);
     entry.key = to;
     set.updatedAt = nowIso();
     return viewOf(host, set, agent);
@@ -251,6 +312,7 @@ export async function renameSecretEntry(w: WorkspaceApi, host: HostApi, id: stri
 }
 
 export async function unsetSecretEntries(w: WorkspaceApi, host: HostApi, id: string, keys: string[], agent: boolean): Promise<EnvSecretSet & { removed: string[] }> {
+  assertEncryption(host);
   return change(w, host, (doc) => {
     const set = find(doc, id);
     const removed = set.entries.filter((e) => keys.includes(e.key)).map((e) => e.key);
@@ -296,8 +358,18 @@ export async function importSecretPairs(
 
 // ---------- export files ----------
 
-/** Where a file to be written lies as far as the project is concerned; `git` is null when git cannot tell. */
-export type ExportPlace = { inside: false; abs: string } | { inside: true; abs: string; rel: string; git: EnvGitStatus | null };
+/**
+ * Where a file to be written lies: in the project, or outside it, where `repository` is the folder of the git repository
+ * around it, if any. `git` is null when git cannot tell. `abs` is the path as given, `real` the file to write, every
+ * link followed.
+ */
+export type ExportPlace =
+  | { inside: false; abs: string; real: string; repository: string | null; git: EnvGitStatus | null }
+  | { inside: true; abs: string; real: string; rel: string; git: EnvGitStatus | null };
+
+async function gitOf(root: string, rel: string): Promise<EnvGitStatus | null> {
+  return (await gitStatus(root, [rel]))?.get(rel) ?? null;
+}
 
 function relativeInside(root: string, abs: string): string | null {
   const rel = path.relative(root, abs);
@@ -312,17 +384,22 @@ export async function placeOfExport(w: WorkspaceApi, file: string): Promise<Expo
   if (!path.isAbsolute(file)) throw new QuiverError('INVALID_INPUT', 'The file to export to needs an absolute path');
   const abs = path.resolve(file);
   let rel = relativeInside(path.resolve(w.path), abs);
+  let real = abs;
   if (rel === null) {
-    const [root, real] = await Promise.all([realPathOf(w.path), realPathOf(abs)]).catch((err: Error) => {
+    let root: string;
+    [root, real] = await Promise.all([realPathOf(w.path), realPathOf(abs)]).catch((err: Error) => {
       throw new QuiverError('INVALID_INPUT', `${abs} cannot be resolved (${err.message})`);
     });
     rel = relativeInside(root, real);
   }
-  if (rel === null) return { inside: false, abs };
+  if (rel === null) {
+    const repository = await repositoryAbove(path.dirname(real));
+    return { inside: false, abs, real, repository, git: repository === null ? null : await gitOf(repository, normalizeEnvPath(path.relative(repository, real))) };
+  }
   const placed = await resolveProjectPath(w.path, rel, { writing: true });
   if (placed.refused !== undefined) throw new QuiverError('INVALID_INPUT', `Cannot export there: ${placed.refused}`, { reason: 'path-refused' });
   const clean = normalizeEnvPath(placed.rel);
-  return { inside: true, abs: placed.abs, rel: clean, git: (await gitStatus(w.path, [clean]))?.get(clean) ?? null };
+  return { inside: true, abs: placed.abs, real: placed.abs, rel: clean, git: await gitOf(w.path, clean) };
 }
 
 /** Where the save dialog starts: the Downloads folder or the home folder, never a folder of the project. */
@@ -338,11 +415,21 @@ export async function suggestedExportPath(w: WorkspaceApi, name: string, format:
   return path.join(path.dirname(root), fileName);
 }
 
-/** Written directly: an export is never kept in the history of env files. Readable by the user only where the system has file modes. */
-export async function writeExport(abs: string, text: string): Promise<void> {
+/**
+ * Written beside the file and renamed over it, so a failed write leaves the old file whole, and the new one is readable
+ * by the user only (where the system has file modes) whatever the old one was. An export is never kept in the history
+ * of env files.
+ */
+export async function writeExport(file: string, text: string): Promise<void> {
+  // Not named after the file: `.env.…` would show up as an env file for a moment.
+  const tmp = path.join(path.dirname(file), `.quiver-export-${randomBytes(8).toString('hex')}.tmp`);
   try {
-    await fs.writeFile(abs, text, { encoding: 'utf8', mode: 0o600 });
+    const old = await fs.stat(file).catch(() => null);
+    if (old && !old.isFile()) throw Object.assign(new Error(), { code: 'it is not a file' });
+    await fs.writeFile(tmp, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    await withRetry(() => fs.rename(tmp, file));
   } catch (err) {
-    throw new QuiverError('REQUEST_FAILED', `Cannot write ${abs}: ${(err as NodeJS.ErrnoException).code ?? 'unknown error'}`);
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw new QuiverError('REQUEST_FAILED', `Cannot write ${file}: ${codeOf(err)}`);
   }
 }

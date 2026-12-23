@@ -1,8 +1,10 @@
+import { randomBytes } from 'node:crypto';
 import { promises as fs, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import type { z } from 'zod';
 import type { Entity, StoreApi } from '../types';
 import { keepUnknownFields } from '../unknown-fields';
+import { withRetry } from './auto-run-store';
 
 const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
 
@@ -10,15 +12,21 @@ function assertSafe(name: string, what: string): void {
   if (!SAFE_NAME.test(name)) throw new Error(`Unsafe ${what} name: ${name}`);
 }
 
+/** Written beside the file and renamed over it. Windows refuses the rename while another process holds the file for a moment, so it is tried a few times. */
 async function writeAtomic(file: string, content: string): Promise<void> {
-  const tmp = `${file}.${process.pid}.tmp`;
-  await fs.writeFile(tmp, content, 'utf8');
-  await fs.rename(tmp, file);
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await fs.writeFile(tmp, content, 'utf8');
+    await withRetry(() => fs.rename(tmp, file));
+  } catch (err) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
 }
 
 async function readJson<T>(file: string): Promise<T | undefined> {
   try {
-    return JSON.parse(await fs.readFile(file, 'utf8')) as T;
+    return JSON.parse(await withRetry(() => fs.readFile(file, 'utf8'))) as T;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw err;

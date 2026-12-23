@@ -59,10 +59,14 @@ export class EnvSecretsActions {
   }
 
   async editNote(set: EnvSecretSet): Promise<void> {
-    const note = await this.dialogs.prompt({ title: `Note of "${set.name}"`, label: 'Encrypted like the values', defaultValue: set.note ?? '', multiline: true, confirmLabel: 'Save' });
-    if (note === null || note.trim() === (set.note ?? '')) return;
+    if (!set.noteReadable) {
+      const message = 'It was not encrypted on this machine for this set. It stays stored until you replace it, and cannot be brought back after that.';
+      if (!(await this.dialogs.confirm({ title: `Replace the unreadable note of "${set.name}"?`, message, danger: true, confirmLabel: 'Replace' }))) return;
+    }
+    const secretNote = await this.dialogs.prompt({ title: `Note of "${set.name}"`, label: 'Encrypted like the values', defaultValue: set.note ?? '', multiline: true, confirmLabel: 'Save' });
+    if (secretNote === null || (set.noteReadable && secretNote.trim() === (set.note ?? ''))) return;
     try {
-      await this.host.invoke('env.secrets.update', { id: set.id, note });
+      await this.host.invoke('env.secrets.update', { id: set.id, secretNote, replaceUnreadableNote: !set.noteReadable });
     } catch (err) {
       this.toasts.error(err);
     }
@@ -155,7 +159,7 @@ export class EnvSecretsActions {
     }
   }
 
-  /** To a file picked in the save dialog, which starts outside the project; a file inside it is written only after a warning. */
+  /** To a file picked in the save dialog, which starts outside the project; a file inside it, or in another repository that would commit it, is written only after a warning. */
   async saveExport(id: string, format: EnvSecretFormat): Promise<void> {
     try {
       const { path: defaultPath } = await this.host.invoke<{ path: string }>('env.secrets.exportPath', { id, format });
@@ -164,8 +168,11 @@ export class EnvSecretsActions {
       if (!path) return;
       const input = { id, format, path };
       const out = await this.host.invoke<ExportOutcome>('env.secrets.export', input).catch(async (err: unknown) => {
-        if (reasonOf(err) !== 'inside-project') throw err;
-        return (await this.confirmInside((err as QuiverError).details as InsideProject)) ? this.host.invoke<ExportOutcome>('env.secrets.export', { ...input, insideProject: true }) : null;
+        const reason = reasonOf(err);
+        if (reason !== 'inside-project' && reason !== 'inside-repository') throw err;
+        const inProject = reason === 'inside-project';
+        if (!(await this.confirmInside((err as QuiverError).details as InsideRefusal, inProject))) return null;
+        return this.host.invoke<ExportOutcome>('env.secrets.export', { ...input, [inProject ? 'insideProject' : 'insideRepository']: true });
       });
       if (out) this.toasts.notify(`${count(out.keys, 'value')} written in plain text to ${out.path}`, 'success');
     } catch (err) {
@@ -173,8 +180,8 @@ export class EnvSecretsActions {
     }
   }
 
-  private confirmInside({ path, tracked, covered }: InsideProject): Promise<boolean> {
-    const readable = 'Anything that reads the project, agents included, can read the values there.';
+  private confirmInside({ path, tracked, covered }: InsideRefusal, inProject: boolean): Promise<boolean> {
+    const readable = `Anything that reads the ${inProject ? 'project' : 'file'}, agents included, can read the values there.`;
     if (covered === true) {
       return this.dialogs.confirm({ title: 'Save inside the project?', message: `${path} is in the project folder. .gitignore covers it, so git leaves it out.\n\n${readable}`, confirmLabel: 'Save anyway' });
     }
@@ -183,11 +190,12 @@ export class EnvSecretsActions {
       : covered === false
         ? '.gitignore does not cover this file: the next `git add .` commits the values.'
         : 'Quiver could not check whether git ignores this file, so it may end up in a commit.';
-    return this.dialogs.confirm({ title: tracked || covered === false ? 'These values could end up in git' : 'Save inside the project?', message: `${path} is in the project folder. ${git}\n\n${readable}`, danger: true, confirmLabel: 'Save anyway' });
+    const where = inProject ? 'the project folder' : 'a git repository outside the project';
+    return this.dialogs.confirm({ title: tracked || covered === false ? 'These values could end up in git' : `Save inside ${inProject ? 'the project' : 'a git repository'}?`, message: `${path} is in ${where}. ${git}\n\n${readable}`, danger: true, confirmLabel: 'Save anyway' });
   }
 }
 
-interface InsideProject {
+interface InsideRefusal {
   path: string;
   tracked: boolean;
   /** Whether .gitignore covers the file; null when git cannot tell. */

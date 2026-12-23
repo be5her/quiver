@@ -43,6 +43,7 @@ function refuseAgent(ctx: CommandContext): void {
 
 const IdInput = z.object({ id: z.string().min(1).describe('Id of the secret set, from env.secrets.list') });
 const Name = z.string().trim().min(1).max(100);
+/** `secretNote`, not `note`: anything may be written in one, so it is masked like a value. */
 const Note = z.string().max(4000).nullable();
 
 const secretsList = defineCommand({
@@ -58,7 +59,7 @@ const secretsGet = defineCommand({
   id: 'env.secrets.get',
   title: 'Read secret set',
   description:
-    'A secret set with every value masked (`secretValue` is always the mask), whether it is empty, and whether this machine can read it. Agents get the note masked too and have no way to read a value.',
+    'A secret set with every value masked (`secretValue` is always the mask), whether it is empty, and whether this machine can read it. `noteReadable` is false for a stored note this machine cannot read. Agents get the note masked too and have no way to read a value.',
   scope: 'workspace',
   input: IdInput,
   handler: async ({ id }, ctx) => getSecretSet(ws(ctx), ctx.host, id, isAgent(ctx)),
@@ -70,17 +71,17 @@ const secretsCreate = defineCommand({
   description: 'Creates an empty secret set. Its values exist only encrypted on this machine, for this OS account: they cannot be recovered elsewhere.',
   scope: 'workspace',
   mutating: true,
-  input: z.object({ name: Name, note: Note.optional() }),
+  input: z.object({ name: Name, secretNote: Note.optional() }),
   handler: async (input, ctx) => createSecretSet(ws(ctx), ctx.host, input, isAgent(ctx)),
 });
 
 const secretsUpdate = defineCommand({
   id: 'env.secrets.update',
   title: 'Rename secret set or change its note',
-  description: 'Changes the name or the note of a secret set. A note given as the mask is kept, an empty one dropped.',
+  description: 'Changes the name or the note (`secretNote`) of a secret set. A note given as the mask is kept, an empty one dropped. A stored note this machine cannot read is only replaced or dropped with `replaceUnreadableNote`.',
   scope: 'workspace',
   mutating: true,
-  input: IdInput.extend({ name: Name.optional(), note: Note.optional() }),
+  input: IdInput.extend({ name: Name.optional(), secretNote: Note.optional(), replaceUnreadableNote: z.boolean().default(false) }),
   handler: async ({ id, ...input }, ctx) => updateSecretSet(ws(ctx), ctx.host, id, input, isAgent(ctx)),
 });
 
@@ -107,7 +108,7 @@ const secretsSet = defineCommand({
 const secretsRename = defineCommand({
   id: 'env.secrets.rename',
   title: 'Rename secret key',
-  description: 'Gives a value of a secret set another key.',
+  description: 'Gives a value of a secret set another key. A value this machine cannot read cannot be renamed.',
   scope: 'workspace',
   mutating: true,
   input: IdInput.extend({ key: z.string().min(1), to: z.string().trim().min(1) }),
@@ -198,23 +199,26 @@ const secretsExport = defineCommand({
   id: 'env.secrets.export',
   title: 'Export secret set',
   description:
-    'A secret set in plain text as dotenv, JSON, YAML, shell `export` lines or PowerShell `$env:` lines: written to `path` (absolute), or returned as `text` without one. A path inside the project is refused with CONFLICT, saying whether .gitignore covers it, unless `insideProject` is set. For the user: the Quiver window and the command line. Never available to agents.',
+    'A secret set in plain text as dotenv, JSON, YAML, shell `export` lines or PowerShell `$env:` lines: written to `path` (absolute), or returned as `text` without one. A path inside the project is refused with CONFLICT, saying whether .gitignore covers it, unless `insideProject` is set; one in a git repository outside the project is refused the same way unless .gitignore covers it or `insideRepository` is set. For the user: the Quiver window and the command line. Never available to agents.',
   scope: 'workspace',
   hidden: true,
-  input: IdInput.extend({ format: Format, path: z.string().optional(), insideProject: z.boolean().default(false) }),
-  handler: async ({ id, format, path: file, insideProject }, ctx) => {
+  input: IdInput.extend({ format: Format, path: z.string().optional(), insideProject: z.boolean().default(false), insideRepository: z.boolean().default(false) }),
+  handler: async ({ id, format, path: file, insideProject, insideRepository }, ctx) => {
     refuseAgent(ctx);
     const w = ws(ctx);
     const { pairs } = await readSecretPairs(w, ctx.host, id, { strict: true });
     if (file === undefined) return { format, keys: pairs.length, path: null, text: formatEnvSecrets(format, pairs) };
     const text = envSecretsFileText(format, pairs);
     const place = await placeOfExport(w, file);
-    if (place.inside && !insideProject) {
-      const covered = place.git ? place.git.ignored && !place.git.tracked : null;
+    const covered = place.git ? place.git.ignored && !place.git.tracked : null;
+    const confirmed = place.inside ? insideProject : insideRepository || place.repository === null || covered === true;
+    if (!confirmed) {
       const why = place.git?.tracked ? 'git tracks it, so the values go into the next commit' : covered ? '.gitignore covers it' : covered === false ? '.gitignore does not cover it, so the next `git add .` commits the values' : 'git could not say whether it is ignored';
-      throw new QuiverError('CONFLICT', `${place.rel} is inside the project folder (${why}). Pass insideProject to write the values there in plain text.`, { reason: 'inside-project', path: place.rel, tracked: place.git?.tracked ?? false, covered });
+      const details = { tracked: place.git?.tracked ?? false, covered };
+      if (place.inside) throw new QuiverError('CONFLICT', `${place.rel} is inside the project folder (${why}). Pass insideProject to write the values there in plain text.`, { reason: 'inside-project', path: place.rel, ...details });
+      throw new QuiverError('CONFLICT', `${place.abs} is inside the git repository ${place.repository} (${why}). Pass insideRepository to write the values there in plain text.`, { reason: 'inside-repository', path: place.abs, ...details });
     }
-    await writeExport(place.abs, text);
+    await writeExport(place.real, text);
     if (place.inside && isEnvFileName(path.basename(place.abs))) ctx.host.emit('env.changed', { workspaceId: w.id, reason: 'files', path: place.rel });
     return { format, keys: pairs.length, path: place.abs, text: null };
   },

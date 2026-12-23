@@ -3,7 +3,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { ENV_MASK, type EnvBackup, type EnvSecretFormat, type EnvSecretSet, type EnvSecretSetSummary } from '@quiver/core';
+import { ENV_MASK, QuiverError, type EnvBackup, type EnvSecretFormat, type EnvSecretSet, type EnvSecretSetSummary } from '@quiver/core';
 import { scratchProject, until, type SmokeSection } from '../../part';
 
 interface Exported {
@@ -79,7 +79,7 @@ export const envSecretsSection: SmokeSection = async (t) => {
     const as = (caller: 'ui' | 'mcp') => ({ caller, workspaceId: scratch.id });
     const call = <T>(id: string, input: unknown) => run<T>(id, input, scratch.id);
 
-    const created = await call<EnvSecretSet>('env.secrets.create', { name: 'Production', note: NOTE });
+    const created = await call<EnvSecretSet>('env.secrets.create', { name: 'Production', secretNote: NOTE });
     const id = created.id;
     await call('env.secrets.set', { id, entries: [{ key: 'API_TOKEN', secretValue: TOKEN }, { key: 'APP_NAME', secretValue: PLAIN_NAME }, { key: 'AWKWARD', secretValue: AWKWARD }] });
     const got = await call<EnvSecretSet>('env.secrets.get', { id });
@@ -122,6 +122,26 @@ export const envSecretsSection: SmokeSection = async (t) => {
     check('env secrets: exported .env text imports back to the same values', reimported.created && back.map((p) => p.value).join('|') === [TOKEN, PLAIN_NAME, AWKWARD].join('|'), back.map((p) => p.key));
     await call('env.secrets.delete', { id: reimported.set.id });
 
+    // In another repository: refused too, unless git leaves it out there. And a file is replaced as a whole.
+    if (git) {
+      const repo = path.join(outside, 'other-repo');
+      await fs.mkdir(repo);
+      await promisify(execFile)('git', ['init', '-q'], { cwd: repo, windowsHide: true });
+      await fs.writeFile(path.join(repo, '.gitignore'), 'ignored.env\n');
+      const save = (name: string, insideRepository = false) => host.invoke('env.secrets.export', { id, format: 'dotenv', path: path.join(repo, name), insideRepository }, as('ui'));
+      const loose = await save('open.env');
+      const looseWritten = await fs.stat(path.join(repo, 'open.env')).then(() => true, () => false);
+      await fs.writeFile(path.join(repo, 'ignored.env'), 'OLD=1\n', { mode: 0o644 });
+      const ignored = await save('ignored.env');
+      const confirmedThere = await save('open.env', true);
+      const mode = (await fs.stat(path.join(repo, 'ignored.env'))).mode & 0o777;
+      check(
+        'env secrets: an export into another git repository asks first when git would commit it; a replaced file is private to the user and nothing is left beside it',
+        !loose.ok && (loose.error.details as { reason?: string })?.reason === 'inside-repository' && !looseWritten && ignored.ok && confirmedThere.ok && (await fs.readFile(path.join(repo, 'ignored.env'), 'utf8')) === starts.dotenv && (process.platform === 'win32' || mode === 0o600) && (await fs.readdir(repo)).sort().join() === '.git,.gitignore,ignored.env,open.env',
+        { loose: loose.ok || loose.error.message, mode: mode.toString(8), files: await fs.readdir(repo) },
+      );
+    }
+
     // Inside the project: refused until confirmed, saying whether git would pick it up; never under .quiver.
     const inside = async (rel: string, insideProject = false) => host.invoke('env.secrets.export', { id, format: 'dotenv', path: path.join(project.folder, rel), insideProject }, as('ui'));
     const open = await inside('prod.env');
@@ -152,6 +172,15 @@ export const envSecretsSection: SmokeSection = async (t) => {
       imported.notice,
     );
     await fs.rm(path.join(project.folder, '.env.production'));
+
+    // A secret pasted without quotes: none of it may end up as a key, which is stored readable.
+    const pem = await host.invoke('env.secrets.import', { id, secretText: 'PEM=-----BEGIN FAKE KEY-----\nfakeAAAA\nfakeBBB=\n-----END FAKE KEY-----\n' }, as('ui'));
+    const piece = await host.invoke('env.secrets.import', { id, secretText: 'ZmFrZQ==\n' }, as('ui'));
+    check(
+      'env secrets: importing a key without quotes, or a piece of a token, is refused by line and stores nothing of it',
+      !pem.ok && pem.error.message.includes('Line 1') && !pem.error.message.includes('fake') && !piece.ok && !piece.error.message.includes('ZmFr') && (await filesHolding(project.folder, ['fakeBBB', 'ZmFrZQ'])).length === 0,
+      [pem.ok || pem.error.message, piece.ok || piece.error.message],
+    );
 
     // An agent with every permission: names and masks, never a value, and no way to reveal or export.
     const before = structuredClone(host.config.get().mcp);
@@ -185,9 +214,43 @@ export const envSecretsSection: SmokeSection = async (t) => {
       await fs.rm(path.join(project.folder, '.env.agent'), { force: true });
     }
 
-    // A file that came with the project: values this machine did not encrypt are no values.
+    // A cipher is good for its own key only: not for another one, nor for the decrypt every other store shares.
     const docFile = path.join(project.folder, '.quiver', 'local', 'env-secrets.json');
-    const doc = JSON.parse(await fs.readFile(docFile, 'utf8')) as { sets: { entries: { key: string; value: string }[] }[] };
+    const sound = await fs.readFile(docFile, 'utf8');
+    type StoredDoc = { sets: { note: string; entries: { key: string; value: string }[] }[] };
+    const moved = JSON.parse(sound) as StoredDoc;
+    const [from, to] = moved.sets[0].entries;
+    to.value = from.value;
+    moved.sets[0].note = from.value;
+    await fs.writeFile(docFile, JSON.stringify(moved));
+    const movedSet = await call<EnvSecretSet>('env.secrets.get', { id });
+    const noteKept = await host.invoke('env.secrets.update', { id, secretNote: 'fake-new-note' }, as('ui'));
+    let shared: unknown = null;
+    try {
+      shared = host.api.secrets.decrypt(from.value);
+    } catch (err) {
+      shared = err;
+    }
+    check(
+      'env secrets: an encrypted value moved to another key, to the note or to another store is not read there, and an unreadable note is not replaced unasked',
+      movedSet.entries[0].readable && !movedSet.entries[1].readable && !movedSet.noteReadable && movedSet.note === null && !noteKept.ok && noteKept.error.code === 'CONFLICT' && shared instanceof QuiverError && shared.code === 'SECRET_UNAVAILABLE',
+      { entries: movedSet.entries, noteReadable: movedSet.noteReadable, note: noteKept.ok || noteKept.error.message, shared: shared instanceof Error ? shared.message : typeof shared },
+    );
+    // A key Quiver would never store: used nowhere, and the file is left for the user to look at.
+    const hostile = JSON.parse(sound) as StoredDoc;
+    hostile.sets[0].entries[0].key = 'A=1;fake-command;B';
+    await fs.writeFile(docFile, JSON.stringify(hostile));
+    const refusedKey = await host.invoke('env.secrets.export', { id, format: 'dotenv' }, as('ui'));
+    const refusedSave = await host.invoke('env.secrets.set', { id, entries: [{ key: 'NEW', secretValue: 'x' }] }, as('ui'));
+    check(
+      'env secrets: a file with an invalid key is refused with what is wrong, never exported or overwritten, and nobody is told to delete it',
+      !refusedKey.ok && refusedKey.error.message.includes('invalid key') && !/delete/i.test(refusedKey.error.message) && !refusedSave.ok && (await fs.readFile(docFile, 'utf8')) === JSON.stringify(hostile),
+      refusedKey.ok || refusedKey.error.message,
+    );
+    await fs.writeFile(docFile, sound);
+
+    // A file that came with the project: values this machine did not encrypt are no values.
+    const doc = JSON.parse(sound) as StoredDoc;
     const entry = (key: string) => doc.sets[0].entries.find((e) => e.key === key)!;
     entry('API_TOKEN').value = 'plain:fake-planted';
     entry('APP_NAME').value = `enc:${Buffer.from('v10fake-other-machine-ciphertext').toString('base64')}`;
@@ -276,6 +339,25 @@ export const envSecretsSection: SmokeSection = async (t) => {
         await type(`${DIALOG} textarea`, 'Rotated every quarter by the platform team.');
         await answer('Save');
         await appears(`document.querySelector('[data-testid=env-secrets-note]')?.textContent.includes('Rotated')`);
+
+        // A note this machine cannot read is not shown as no note.
+        const docFile = path.join(folder, '.quiver', 'local', 'env-secrets.json');
+        const uiSet = (await run<EnvSecretSetSummary[]>('env.secrets.list', {}, ws.id)).find((s) => s.name === 'Production')!.id;
+        const doc = JSON.parse(await fs.readFile(docFile, 'utf8')) as { sets: { id: string; note: string }[] };
+        doc.sets.find((s) => s.id === uiSet)!.note = 'plain:planted';
+        await fs.writeFile(docFile, JSON.stringify(doc));
+        // Any save announces the change; this one keeps the note as it is.
+        await run('env.secrets.update', { id: uiSet, name: 'Production' }, ws.id);
+        const unreadable = await appears(`document.querySelector('[data-testid=env-secrets-note]')?.textContent.includes('cannot read it')`);
+        await click('[data-testid=env-secrets-edit-note]');
+        await appears(`document.querySelector('[data-testid=dialog-message]')`);
+        const asksFirst = (await dialogText()).includes('Replace the unreadable note');
+        await answer('Replace');
+        await appears(`document.querySelector(${q(`${DIALOG} textarea`)})`);
+        await type(`${DIALOG} textarea`, 'Rotated every quarter by the platform team.');
+        await answer('Save');
+        const replaced = await appears(`document.querySelector('[data-testid=env-secrets-note]')?.textContent.includes('Rotated')`);
+        check('ui: a note this machine cannot read says so, and is replaced only after a warning', unreadable && asksFirst && replaced, { unreadable, asksFirst, replaced });
 
         // One value copied without showing it, one revealed, then all.
         await click('[data-testid=env-secret][data-key=API_TOKEN] [data-testid=env-secret-copy]');

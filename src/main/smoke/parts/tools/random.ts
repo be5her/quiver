@@ -78,6 +78,30 @@ const random: SmokeSection = async (t) => {
     { empty: empty.answer, short: short.answer },
   );
 
+  // Putting it in the clipboard changes something of the user's, so the permissions decide; returning it does not.
+  const mcpBefore = structuredClone(host.config.get().mcp);
+  const permissions = (mode: 'read-only' | 'allow') => run('config.update', { patch: { mcp: { ...host.config.get().mcp, permissions: { mode, rules: [] } } } }, null);
+  const written = clipboardWrites.length;
+  await permissions('read-only');
+  const gated = await agentCall({ output: 'clipboard' });
+  check(
+    'random: output clipboard is refused to read-only agents, who are told not to take the value with output return instead',
+    gated.isError && gated.answer.code === 'MUTATION_BLOCKED' && /Do not request the value with output "return" instead/.test(String(gated.answer.message)) && clipboardWrites.length === written,
+    gated.answer,
+  );
+  await permissions('allow');
+  const weak = [
+    await agentCall({ output: 'clipboard', length: 10 }),
+    await agentCall({ output: 'clipboard', count: 2 }),
+    await agentCall({ output: 'clipboard', extra: ' ' }),
+    await agentCall({ output: 'clipboard', lowercase: false, uppercase: false, digits: false, extra: 'ab', length: 200 }),
+  ].map((r) => String(r.answer.message));
+  check(
+    'random: an agent allowed everything cannot put a weak value, several lines, blanks or an alphabet of its own in the clipboard',
+    /at least 64/.test(weak[0]) && /Set count to 1/.test(weak[1]) && /without spaces/.test(weak[2]) && /at least one of lowercase/.test(weak[3]) && clipboardWrites.length === written,
+    weak,
+  );
+
   // Clipboard mode, with a recording on and everything the host announces and logs kept.
   const heard: string[] = [];
   const emit = host.emit;
@@ -125,6 +149,7 @@ const random: SmokeSection = async (t) => {
     host.emit = emit;
     consoleMethods.forEach((m, i) => (console[m] = consoleBefore[i]));
     await run('mcp.recording.clear', {}, null);
+    await run('config.update', { patch: { mcp: mcpBefore } }, null);
   }
   const secrets = clipboardWrites.slice(before);
   const facts = { copied: true, length: 32, count: 1, characterTypes: ['lowercase', 'uppercase', 'digits'], alphabetSize: 62, seeded: false, strengthBits: 190.5 };
@@ -142,8 +167,8 @@ const random: SmokeSection = async (t) => {
     { recorded: recorded.length, activity: activity.calls.slice(0, 4).map((c) => `${c.tool} ${c.ok}`), heard: heard.length, onDisk },
   );
   check(
-    'random: the window hears which agent wrote to the clipboard, once per value that got there',
-    copiedEvents.length === 2 && copiedEvents.every((e) => e === 'tools.random.copied {"agent":"claude-code","count":1}'),
+    'random: the window hears which agent wrote to the clipboard and how strong the value is, once per value that got there',
+    copiedEvents.length === 2 && copiedEvents.every((e) => e === 'tools.random.copied {"agent":"claude-code","length":32,"strengthBits":190.5}'),
     copiedEvents,
   );
   check(
@@ -225,24 +250,28 @@ const random: SmokeSection = async (t) => {
         const seededText = await text('output');
         const seededStrength = await text('strength');
         await js(`document.documentElement.classList.add('dark')`);
-        // An agent puts one in the clipboard while the user looks at the tab: a toast says so, without the value.
+        // An agent puts two in the clipboard while the user looks at the tab: one toast, of the latest, without the value.
         const writes = clipboardWrites.length;
+        const mcpNow = structuredClone(host.config.get().mcp);
+        await permissions('allow');
         await agentCall({ output: 'clipboard' });
-        const toast = `[...document.querySelectorAll('q-toast-host span')].map((s) => s.textContent.trim()).find((s) => s.includes('clipboard')) ?? null`;
-        await until(async () => (await js(toast)) !== null, 2500);
-        const notice = await js(toast);
+        await agentCall({ output: 'clipboard', length: 40 });
+        await run('config.update', { patch: { mcp: mcpNow } }, null);
+        const toasts = () => js(`[...document.querySelectorAll('q-toast-host span')].map((s) => s.textContent.trim()).filter((s) => s.includes('clipboard'))`) as Promise<string[]>;
+        await until(async () => (await toasts()).some((s) => s.includes('40 characters')), 2500);
+        const notices = await toasts();
         await shot('tools-random-string-seed-dark');
         check(
           'ui: a seeded value is the same as over MCP, and the tab warns that a seed is no secret',
           seededText === SEEDED && /Anyone who knows the seed/.test(warning ?? '') && seededStrength === '32 characters from 62 · from a seed: not a secret',
           { seededText, warning, seededStrength },
         );
-        const value = clipboardWrites[writes];
+        const wrote = clipboardWrites.slice(writes);
         const page = String(await js('document.documentElement.outerHTML'));
         check(
-          'ui: a toast says which agent put a generated value in the clipboard, and the page never has the value',
-          notice === 'claude-code put a generated value in your clipboard, replacing what was there' && Boolean(value) && !page.includes(value),
-          { notice, wrote: Boolean(value) },
+          'ui: one toast says which agent put a generated value in the clipboard, its length and strength, and the page never has the value',
+          notices.join('|') === 'claude-code put a generated value (40 characters, 238.1 bits) in your clipboard, replacing what was there' && wrote.length === 2 && wrote.every((v) => !page.includes(v)),
+          { notices, wrote: wrote.length },
         );
       } finally {
         await js(`delete navigator.clipboard; delete window.__smokeCopied; document.documentElement.classList.remove('dark')`);

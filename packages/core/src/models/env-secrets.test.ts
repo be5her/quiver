@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import { QuiverError } from '../errors';
 import { tokenizePosix } from '../shell';
-import { ENV_SECRET_FORMATS, envSecretsFileName, envSecretsFileText, formatEnvSecrets, parseDotenvSecrets, parseEnvSecrets, type EnvSecretPair } from './env-secrets';
+import { ENV_SECRET_FORMATS, decryptBound, encryptBound, envSecretsFileName, envSecretsFileText, formatEnvSecrets, guardSecrets, parseDotenvSecrets, parseEnvSecrets, type EnvSecretPair } from './env-secrets';
 
 /** Every awkward thing a value can hold. All made up. */
 const PAIRS: EnvSecretPair[] = [
@@ -67,9 +67,30 @@ describe('formatEnvSecrets', () => {
     expect(text).toContain('BOTH="\'\\"\\$X\\`\\\\n"\n');
   });
 
-  it(".env values without a single quote or a carriage return read the same in Node's own parser", () => {
-    const simple = PAIRS.filter((p) => !/['\r]/.test(p.value));
+  it(".env values in single quotes read the same in Node's own parser", () => {
+    const simple = PAIRS.filter((p) => !/['\r]|\\$/.test(p.value));
     expect(parseEnv(formatEnvSecrets('dotenv', simple))).toEqual(Object.fromEntries(map(simple)));
+  });
+
+  it('.env closes a value ending in a backslash where every reader sees it, so the next key is not swallowed', () => {
+    const pairs = [{ key: 'DIR', value: 'C:\\some dir\\' }, { key: 'NEXT', value: "a 'b'" }, { key: 'PAD', value: '==' }];
+    const text = formatEnvSecrets('dotenv', pairs);
+    expect(text).toContain('DIR="C:\\\\some dir\\\\"\n');
+    // Python's and Ruby's readers take \' for an escaped quote.
+    expect(text).not.toMatch(/\\'/);
+    expect(map(parseDotenvSecrets(text).pairs)).toEqual(map(pairs));
+    expect(parseEnv(text).NEXT).toBe("a 'b'");
+  });
+
+  it('refuses an invalid or repeated key in every format, on one line and without a value', () => {
+    for (const format of ENV_SECRET_FORMATS) {
+      for (const key of ['A=1;whoami;B', "A} = 1; whoami; ${env:B", 'A\nB', '', 'A B']) {
+        const message = errorOf(() => formatEnvSecrets(format, [{ key: 'OK', value: '1' }, { key, value: 'fake-secret' }]));
+        expect(message).toMatch(/^Cannot export ".*": keys use letters/);
+        expect(message).not.toContain('fake-secret');
+      }
+      expect(errorOf(() => formatEnvSecrets(format, [{ key: 'A', value: 'fake-secret' }, { key: 'A', value: '2' }]))).toBe('Cannot export A: given more than once');
+    }
   });
 
   it('JSON reads back, in order', () => {
@@ -188,8 +209,53 @@ describe('parseEnvSecrets', () => {
     for (const message of [nested, ...broken]) expect(message).not.toContain('fake-secret');
   });
 
+  it('refuses a key or certificate pasted over several lines without quotes', () => {
+    const pem = '-----BEGIN FAKE KEY-----\nfakeAAAA\nfakeBBB=\n-----END FAKE KEY-----';
+    for (const [text, line] of [[`A=1\nKEY=${pem}\n`, 2], [pem, 1], [`KEY=\n${pem}`, 2], [`KEY="${pem}`, 1]] as const) {
+      const message = errorOf(() => parseEnvSecrets(text));
+      expect(message).toMatch(new RegExp(`^Line ${line} starts a key or certificate`));
+      expect(message).not.toContain('fake');
+    }
+    expect(parseEnvSecrets(`KEY="${pem}"\nB=2`).pairs[0].value).toBe(pem);
+    // On one line with written-out breaks it is a whole value.
+    expect(parseEnvSecrets('KEY=-----BEGIN FAKE KEY-----\\nfake\\n-----END FAKE KEY-----').pairs).toHaveLength(1);
+  });
+
+  it('refuses a piece of base64 that would become a key name, without saying what it is', () => {
+    for (const piece of ['ZmFrZQ==', 'ZmFrZS1zZWNyZXQtZmFrZS1zZWNyZXQ=', 'JBSWY3DPEHPK3PXPJBSWY3DP===']) {
+      const message = errorOf(() => parseEnvSecrets(`A=1\n${piece}\n`));
+      expect(message).toContain('Line 2 looks like a piece of a key or token');
+      expect(message).not.toContain(piece.slice(0, 6));
+    }
+    const names = ['EMPTY=', 'NEXT_PUBLIC_GOOGLE_ANALYTICS_MEASUREMENT_ID=', 'nextPublicGoogleAnalyticsId=', 'SEPARATOR==', 'EQUALS="="', 'ZmFrZS1zZWNyZXQtZmFrZS1zZWNyZXQ=""'];
+    expect(parseEnvSecrets(names.join('\n')).pairs).toHaveLength(names.length);
+  });
+
   it('refuses a key no format could hold', () => {
     expect(errorOf(() => parseEnvSecrets('{"MY KEY": "fake-secret"}'))).toBe('Invalid key "MY KEY": letters, digits, _ . - only');
+  });
+});
+
+describe('bound secrets', () => {
+  const plain = { available: true, encrypt: (text: string) => `enc:${Buffer.from(text).toString('base64')}`, decrypt: (cipher: string) => Buffer.from(cipher.slice(4), 'base64').toString() };
+
+  it('are read back in their own place only, behind the guard and without it', () => {
+    for (const secrets of [plain, guardSecrets(plain)]) {
+      const cipher = encryptBound(secrets, ['value', 'set', 'KEY'], 'fake\nvalue');
+      expect(decryptBound(secrets, ['value', 'set', 'KEY'], cipher)).toBe('fake\nvalue');
+      for (const place of [['value', 'set', 'OTHER'], ['value', 'other', 'KEY'], ['note', 'set', 'KEY'], ['value', 'set'], ['value', 'set', 'KEY', '']] as const) {
+        expect(errorOf(() => decryptBound(secrets, place, cipher))).not.toContain('fake');
+      }
+      expect(() => decryptBound(secrets, ['value', 'set', 'KEY'], plain.encrypt('fake'))).toThrow(QuiverError);
+    }
+  });
+
+  it('are refused by the decrypt every other store uses, which cannot be made to write one either', () => {
+    const shared = guardSecrets(plain);
+    expect(shared.decrypt(shared.encrypt('fake'))).toBe('fake');
+    const cipher = encryptBound(shared, ['value', 'set', 'KEY'], 'fake');
+    expect(errorOf(() => shared.decrypt(cipher))).toContain('belongs to a secret set');
+    expect(errorOf(() => shared.encrypt(plain.decrypt(cipher)))).not.toContain('fake');
   });
 });
 

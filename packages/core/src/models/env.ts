@@ -27,7 +27,8 @@ export interface DotenvLine {
 
 export interface DotenvDocument {
   lines: DotenvLine[];
-  eol: '\n' | '\r\n';
+  /** What an edit joins the lines with; `\r` only for a file that uses nothing else. */
+  eol: '\n' | '\r\n' | '\r';
   trailingNewline: boolean;
 }
 
@@ -48,6 +49,10 @@ export interface DotenvEntry {
 
 export const ENV_MASK = '••••••••';
 
+/** Every line break a `.env` reader knows. A lone carriage return is one too, as in the `dotenv` package: otherwise `A=1\rB=2` would be one value, and an edit of A would drop B. */
+export const DOTENV_LINE_BREAK = /\r\n|\n|\r/;
+
+// `s`, since a value may hold U+2028 and U+2029, which `.` stops at; line breaks are split off before it runs.
 const PAIR = /^(\s*)(export\s+)?([\w.-]+)(\s*=\s*|\s*:\s+)(.*)$/s;
 const SECRET_KEY = /(secret|passw(or)?d|pwd|token|api[_-]?key|private|credential|auth|signing|salt|dsn|connection[_-]?str|access[_-]?key|client[_-]?id|license|cookie|session[_-]?key|encryption|cipher|webhook[_-]?url)/i;
 const SECRET_VALUE = /^[a-z][a-z0-9+.-]*:\/\/[^/@\s]+:[^/@\s]+@/i;
@@ -62,9 +67,9 @@ function unescapeDouble(text: string): string {
 }
 
 export function parseDotenv(text: string): DotenvDocument {
-  const eol: DotenvDocument['eol'] = text.includes('\r\n') ? '\r\n' : '\n';
-  const trailingNewline = text.endsWith('\n');
-  const physical = text.split(/\r?\n/);
+  const eol: DotenvDocument['eol'] = text.includes('\r\n') ? '\r\n' : text.includes('\r') && !text.includes('\n') ? '\r' : '\n';
+  const trailingNewline = /[\r\n]$/.test(text);
+  const physical = text.split(DOTENV_LINE_BREAK);
   if (trailingNewline) physical.pop();
   const lines: DotenvLine[] = [];
   for (let i = 0; i < physical.length; i++) {

@@ -1,9 +1,10 @@
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { chmod, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ENV_MASK, QuiverError, maskArguments, type CommandContext, type HostApi, type WorkspaceApi } from '@quiver/core';
-import { placeOfExport, suggestedExportPath } from './secrets';
+import { ENV_MASK, QuiverError, guardSecrets, maskArguments, type CommandContext, type HostApi, type WorkspaceApi } from '@quiver/core';
+import { placeOfExport, suggestedExportPath, writeExport } from './secrets';
 import { secretsCommands } from './secrets-commands';
 
 const NOT_HERE = new QuiverError('SECRET_UNAVAILABLE', 'not encrypted on this machine', { reason: 'not-encrypted-here' });
@@ -56,7 +57,7 @@ const failure = (promise: Promise<unknown>) => promise.then(() => null, (err: Qu
 const stored = () => JSON.stringify(docs.get('env-secrets'));
 
 async function filled(): Promise<string> {
-  const { id } = await run('create', { name: 'Production', note: 'fake-note-text' });
+  const { id } = await run('create', { name: 'Production', secretNote: 'fake-note-text' });
   await run('set', { id, entries: [{ key: 'TOKEN', secretValue: 'fake-token-value' }, { key: 'APP_NAME', secretValue: 'fake-plain-looking' }, { key: 'EMPTY', secretValue: '' }] });
   return id;
 }
@@ -87,14 +88,17 @@ describe('secret sets', () => {
 
   it('are not saved or read without encryption', async () => {
     const ctx = context('ui', noKeychain);
-    const refused = [await failure(run('create', { name: 'A', note: 'fake-x' }, ctx)), await failure(run('import', { name: 'A', secretText: 'A=fake-x' }, ctx))];
+    const refused = [await failure(run('create', { name: 'A', secretNote: 'fake-x' }, ctx)), await failure(run('import', { name: 'A', secretText: 'A=fake-x' }, ctx))];
     expect(refused.map((e) => e?.code)).toEqual(['SECRET_UNAVAILABLE', 'SECRET_UNAVAILABLE']);
     expect(writes).toBe(0);
     const id = await filled();
     const before = stored();
     expect((await failure(run('set', { id, entries: [{ key: 'B', secretValue: 'fake-x' }] }, ctx)))?.code).toBe('SECRET_UNAVAILABLE');
-    expect((await failure(run('update', { id, note: 'fake-x' }, ctx)))?.code).toBe('SECRET_UNAVAILABLE');
+    expect((await failure(run('update', { id, secretNote: 'fake-x' }, ctx)))?.code).toBe('SECRET_UNAVAILABLE');
     expect((await failure(run('reveal', { id }, ctx)))?.code).toBe('SECRET_UNAVAILABLE');
+    for (const [name, input] of [['delete', { id }], ['rename', { id, key: 'TOKEN', to: 'B' }], ['unset', { id, keys: ['TOKEN'] }]] as const) {
+      expect((await failure(run(name, input, ctx)))?.code).toBe('SECRET_UNAVAILABLE');
+    }
     expect(stored()).toBe(before);
   });
 
@@ -120,7 +124,7 @@ describe('secret sets', () => {
   it('keep the stored value for the mask, and refuse it for a key that has none', async () => {
     const id = await filled();
     await run('set', { id, entries: [{ key: 'TOKEN', secretValue: ENV_MASK }, { key: 'APP_NAME', secretValue: 'new' }] });
-    await run('update', { id, note: ENV_MASK, name: 'Prod' });
+    await run('update', { id, secretNote: ENV_MASK, name: 'Prod' });
     expect((await run('export', { id, format: 'dotenv' })).text).toBe('TOKEN=fake-token-value\nAPP_NAME=new\nEMPTY=\n');
     expect((await run('get', { id })).note).toBe('fake-note-text');
     const before = stored();
@@ -140,6 +144,84 @@ describe('secret sets', () => {
     expect(writes).toBe(0);
   });
 
+  it('tell a file another program holds from a damaged one, and never say to delete it', async () => {
+    const id = await filled();
+    const good = docs.get('env-secrets');
+    const messages: string[] = [];
+    for (const code of ['EBUSY', 'EPERM', 'EACCES', 'EMFILE']) {
+      docs.set('env-secrets', Object.assign(new Error('C:\\fake\\path'), { code }));
+      const err = await failure(run('get', { id }));
+      expect(err?.message).toMatch(new RegExp(`${code}.*try again`));
+      expect(err?.message).not.toMatch(/damaged|fake/);
+      messages.push(err!.message);
+    }
+    docs.set('env-secrets', new SyntaxError('x'));
+    messages.push((await failure(run('get', { id })))!.message);
+    expect(messages.at(-1)).toContain('rename it');
+    for (const message of messages) expect(message).not.toMatch(/delete/i);
+    docs.set('env-secrets', good);
+    expect((await run('get', { id })).entries).toHaveLength(3);
+  });
+
+  it('are not used while the file holds an invalid key, a key twice or an id twice, and the file stays', async () => {
+    const id = await filled();
+    const good = docs.get('env-secrets') as { sets: { id: string; entries: { key: string; value: string }[] }[] };
+    const broken: [(doc: typeof good) => void, RegExp][] = [
+      [(d) => (d.sets[0].entries[0].key = "A} = 1; whoami; ${env:B\nX"), /the set "Production" has an invalid key, "A} = 1; whoami; \$\{env:B\\nX"/],
+      [(d) => d.sets[0].entries.push(structuredClone(d.sets[0].entries[0])), /has the key TOKEN twice/],
+      [(d) => d.sets.push(structuredClone(d.sets[0])), /two sets have the same id/],
+    ];
+    writes = 0;
+    for (const [change, why] of broken) {
+      const doc = structuredClone(good);
+      change(doc);
+      docs.set('env-secrets', doc);
+      const errors = [await failure(run('list', {})), await failure(run('reveal', { id })), await failure(run('export', { id, format: 'powershell' })), await failure(run('set', { id, entries: [{ key: 'N', secretValue: '1' }] }))];
+      for (const err of errors) {
+        expect(err?.message).toMatch(why);
+        expect(err?.message).toContain('.quiver/local/env-secrets.json');
+      }
+      expect(docs.get('env-secrets')).toBe(doc);
+    }
+    expect(writes).toBe(0);
+  });
+
+  it('read a cipher only for the set and key it was made for, and no other store reads one', async () => {
+    const id = await filled();
+    const { id: other } = await run('create', { name: 'Other', secretNote: 'fake-other-note' });
+    await run('set', { id: other, entries: [{ key: 'TOKEN', secretValue: 'fake-other' }] });
+    const doc = docs.get('env-secrets') as { sets: { note: string; entries: { key: string; value: string }[] }[] };
+    const [first, second] = doc.sets;
+    const token = first.entries[0].value;
+    // To another key, to another set, a note to a value, and a cipher of another store.
+    first.entries[1].value = token;
+    second.entries[0].value = token;
+    first.entries[2].value = first.note;
+    second.note = cipher.encrypt('fake-from-elsewhere');
+    expect((await run('get', { id })).entries.map((e: { readable: boolean }) => e.readable)).toEqual([true, false, false]);
+    expect(await run('get', { id: other })).toMatchObject({ note: null, noteReadable: false, entries: [{ readable: false }] });
+    expect(await run('reveal', { id })).toEqual([{ key: 'TOKEN', value: 'fake-token-value' }]);
+    expect((await failure(run('export', { id, format: 'json' })))?.code).toBe('SECRET_UNAVAILABLE');
+    // The way out reviewers found: over a secret variable of an API environment, which the host decrypts for exports.
+    expect(() => guardSecrets(cipher).decrypt(token)).toThrow(/belongs to a secret set/);
+    // Behind the host's guard the module works the same.
+    expect(await run('reveal', { id, keys: ['TOKEN'] }, context('ui', guardSecrets(cipher)))).toEqual([{ key: 'TOKEN', value: 'fake-token-value' }]);
+  });
+
+  it('keep a note that cannot be read until it is replaced on purpose', async () => {
+    const id = await filled();
+    const doc = docs.get('env-secrets') as { sets: { note: string }[] };
+    doc.sets[0].note = 'enc:broken';
+    expect(await run('get', { id })).toMatchObject({ note: null, noteReadable: false });
+    expect(await run('get', { id }, context('mcp'))).toMatchObject({ note: null, noteReadable: false });
+    for (const secretNote of ['new', '', null]) expect((await failure(run('update', { id, secretNote })))?.details).toEqual({ reason: 'note-unreadable' });
+    await run('update', { id, name: 'Renamed' });
+    await run('update', { id, secretNote: ENV_MASK });
+    expect((docs.get('env-secrets') as typeof doc).sets[0].note).toBe('enc:broken');
+    expect(await run('update', { id, secretNote: 'new', replaceUnreadableNote: true })).toMatchObject({ note: 'new', noteReadable: true });
+    expect(await run('update', { id, secretNote: '' })).toMatchObject({ note: null, noteReadable: true });
+  });
+
   it('do not lose a change made at the same time, nor a field of a newer Quiver', async () => {
     const id = await filled();
     (docs.get('env-secrets') as { sets: Record<string, unknown>[] }).sets[0].later = 'kept';
@@ -151,6 +233,10 @@ describe('secret sets', () => {
   it('rename and remove keys, and refuse clashes', async () => {
     const id = await filled();
     await run('rename', { id, key: 'TOKEN', to: 'API_TOKEN' });
+    const doc = docs.get('env-secrets') as { sets: { entries: { key: string; value: string }[] }[] };
+    doc.sets[0].entries.push({ key: 'FOREIGN', value: 'enc:broken' });
+    expect((await failure(run('rename', { id, key: 'FOREIGN', to: 'MINE' })))?.code).toBe('SECRET_UNAVAILABLE');
+    await run('unset', { id, keys: ['FOREIGN'] });
     expect((await failure(run('rename', { id, key: 'API_TOKEN', to: 'EMPTY' })))?.code).toBe('INVALID_INPUT');
     expect((await failure(run('create', { name: ' production ' })))?.code).toBe('INVALID_INPUT');
     expect((await run('unset', { id, keys: ['APP_NAME', 'NOPE'] })).removed).toEqual(['APP_NAME']);
@@ -206,7 +292,7 @@ describe('agents', () => {
       await run('rename', { id, key: 'X', to: 'Y' }, ctx),
       await run('unset', { id, keys: ['Y'] }, ctx),
       await run('import', { id, path: '.env' }, ctx),
-      await run('create', { name: 'Other', note: 'fake-n' }, ctx),
+      await run('create', { name: 'Other', secretNote: 'fake-n' }, ctx),
       await run('delete', { id }, ctx),
     ];
     expect(JSON.stringify(results)).not.toMatch(/fake-/);
@@ -216,7 +302,8 @@ describe('agents', () => {
   });
 
   it('pass values under names the approval dialog and the call recording mask', () => {
-    expect(JSON.stringify(maskArguments({ entries: [{ key: 'APP_NAME', secretValue: 'fake-x' }], secretText: 'A=fake-x' }))).not.toContain('fake-');
+    expect(JSON.stringify(maskArguments({ entries: [{ key: 'APP_NAME', secretValue: 'fake-x' }], secretText: 'A=fake-x', secretNote: 'fake-n' }))).not.toContain('fake-');
+    for (const name of ['create', 'update']) expect(Object.keys(secretsCommands.find((c) => c.id === `env.secrets.${name}`)!.input.shape)).not.toContain('note');
   });
 });
 
@@ -250,6 +337,43 @@ describe('export files', () => {
     expect(await run('export', { id, format: 'dotenv', path: file, insideProject: true })).toMatchObject({ keys: 3, text: null });
     expect(await readFile(file, 'utf8')).toContain('TOKEN=fake-token-value\n');
     expect(docs.has('env-backups')).toBe(false);
+  });
+
+  it('replace a file in one step: private to the user, the old one whole when it fails, nothing left beside it', async () => {
+    const file = path.join(folder, 'out.env');
+    await writeFile(file, 'OLD=1\n', { mode: 0o644 });
+    await chmod(file, 0o644);
+    await writeExport(file, 'NEW=1\n');
+    expect(await readFile(file, 'utf8')).toBe('NEW=1\n');
+    if (process.platform !== 'win32') expect((await stat(file)).mode & 0o777).toBe(0o600);
+    await mkdir(path.join(folder, 'taken.env'));
+    expect((await failure(writeExport(path.join(folder, 'taken.env'), 'fake-x')))?.message).toMatch(/^Cannot write .*taken\.env/);
+    expect((await failure(writeExport(path.join(folder, 'missing', 'x.env'), 'fake-x')))?.message).toContain('ENOENT');
+    expect((await readdir(folder)).sort()).toEqual(['out.env', 'taken.env']);
+  });
+
+  it('outside the project ask first in a git repository that would commit them', async () => {
+    const id = await filled();
+    const repo = await realpath(await mkdtemp(path.join(os.tmpdir(), 'quiver-env-secrets-repo-')));
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, stdio: 'ignore', windowsHide: true });
+    try {
+      git('init', '-q');
+      await mkdir(path.join(repo, 'sub'));
+      await writeFile(path.join(repo, '.gitignore'), 'ignored.env\n');
+      await writeFile(path.join(repo, 'tracked.env'), '');
+      git('add', 'tracked.env');
+      const save = (name: string, more = {}) => run('export', { id, format: 'dotenv', path: path.join(repo, 'sub', '..', name), ...more });
+      expect((await failure(save('sub/open.env')))?.details).toMatchObject({ reason: 'inside-repository', tracked: false, covered: false });
+      expect((await failure(save('tracked.env', { insideProject: true })))?.details).toMatchObject({ reason: 'inside-repository', tracked: true, covered: false });
+      expect(await readFile(path.join(repo, 'tracked.env'), 'utf8')).toBe('');
+      expect(await save('ignored.env')).toMatchObject({ keys: 3 });
+      expect(await save('sub/open.env', { insideRepository: true })).toMatchObject({ keys: 3 });
+      // Git that cannot say is no reason to go ahead.
+      await writeFile(path.join(repo, '.git', 'index'), 'broken');
+      expect((await failure(save('ignored.env')))?.details).toMatchObject({ reason: 'inside-repository', covered: null });
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
   });
 
   it('are suggested outside the project, also when the home folder is the project', async () => {

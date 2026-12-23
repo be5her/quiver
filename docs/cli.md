@@ -44,6 +44,8 @@ A command's input comes from its fields:
 
 An unknown field is refused rather than dropped, so a typo never runs a command with less than you meant. Values that start with `--` need the `=` form. A field named like one of the options below (the `secrets` of `env.file.import` and `queues.connection.save`) goes in `--input`.
 
+A Runner script that came with the project, or that a pull or another program changed, does not run until you have confirmed it: `runner.proc.start` is refused with exit code 2 and says which `--confirm <digest>` to pass. Read the script first (`quiver runner.script.get`); the digest stands for exactly that version.
+
 Options, anywhere on the line:
 
 | Option | |
@@ -89,7 +91,7 @@ There is no OS keychain, so secrets the app encrypted on this machine cannot be 
 - `QUIVER_SECRET_<NAME>`: the name upper-cased, with camelCase and anything that is not a letter or digit turned into `_` (`token` is `QUIVER_SECRET_TOKEN`, `apiToken` and `api.token` are `QUIVER_SECRET_API_TOKEN`);
 - `--secrets <file.json>`: an object of name to value, which wins over the variables.
 
-Today that covers the API client's environments: a secret variable takes its value from its name, and that value is used for the run and never written to the project. What a headless command stores itself (a cookie jar, an OAuth token, a secret you save) is kept unencrypted (`plain:`) under `.quiver/local`, as the app does on a machine without a keychain; on your own machine, run such commands connected. A cookie jar the app encrypted is the exception: a headless run leaves it as it is and keeps the cookies its requests receive in memory for the run. So are the secret sets of the Env files module (`env.secrets.*`), which are never stored unencrypted: a headless run is refused with `SECRET_UNAVAILABLE`.
+Today that covers the API client's environments: a secret variable takes its value from its name, and that value is used for the run and never written to the project. What a headless command stores itself (a cookie jar, an OAuth token, a secret you save) is kept unencrypted (`plain:`) under `.quiver/local`, as the app does on a machine without a keychain; on your own machine, run such commands connected. A cookie jar the app encrypted is the exception: a headless run leaves it as it is and keeps the cookies its requests receive in memory for the run. So are the secret sets of the Env files module (`env.secrets.*`), which are never stored unencrypted: a headless run that would read, change or delete one is refused with `SECRET_UNAVAILABLE`. Connected, `quiver env.secrets.reveal` and `quiver env.secrets.export` give their values in plain text, without a prompt, to whatever runs them as you; agents are refused both over MCP.
 
 ## CI: running a collection
 
