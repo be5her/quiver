@@ -51,8 +51,16 @@
                   Otherwise enter it in {{ p.workspace.name }}.
                 }
               </p>
-              @if (secret().copy && p.secret.addressHere) {
-                <p class="text-xs text-warning mt-1 pl-[22px] break-words" data-testid="copy-connection-moved">Here it goes to {{ p.secret.addressHere }}. Copy it only if the other address is yours too.</p>
+              @if (secret().copy && (p.secret.addressHere || p.secret.differs.length)) {
+                <div class="text-xs text-warning mt-1 pl-[22px] break-words" data-testid="copy-connection-moved">
+                  @if (p.secret.addressHere) {
+                    <p>Here it goes to {{ p.secret.addressHere }}.</p>
+                  }
+                  @for (difference of p.secret.differs; track difference) {
+                    <p>{{ difference }}</p>
+                  }
+                  <p>Copy it only if the other address is yours too.</p>
+                </div>
               }
             </div>
           }
@@ -68,7 +76,7 @@
       }
       <div class="flex justify-end gap-2 mt-1">
         <button qButton type="button" variant="ghost" [disabled]="busy()" (click)="close()">Cancel</button>
-        <button qButton type="submit" variant="primary" [disabled]="!preview() || busy()" data-testid="copy-connection-submit">Copy</button>
+        <button qButton type="submit" variant="primary" [disabled]="!ready()" data-testid="copy-connection-submit">Copy</button>
       </div>
     </form>
   </div>

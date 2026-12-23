@@ -1,4 +1,6 @@
-import { DB_KIND_LABELS, defaultPort, type DbConnection } from './models/db';
+import { escapeUnseen } from './db-path';
+import { DB_KIND_LABELS, dbAcceptsAnyCertificate, dbExtraCaPath, defaultPort, type DbConnection } from './models/db';
+import { canonicalJson } from './auto-run';
 import { isDynamicVariable, usesVariables } from './variables';
 
 /**
@@ -22,8 +24,10 @@ export interface ConnectionCopySecret {
   what: string;
   /** Where the copy sends it in the other workspace, for the user to check before copying. */
   address: string | null;
-  /** Where it goes in this workspace, when that is somewhere else (a `{{variable}}` resolves differently there). */
+  /** Where it goes in this workspace, when that reads differently (a `{{variable}}` resolves differently there). */
   addressHere: string | null;
+  /** What else differs between the two targets that `address` does not say (a tunnel command, a CA file, TLS), one line each. Empty when both are the same target. */
+  differs: string[];
   /** Why it is not copied, when it cannot be. */
   reason: string | null;
 }
@@ -39,6 +43,35 @@ export interface ConnectionCopyResult {
   /** What resolves differently in the other project and needs a look there, one line each. */
   notes: string[];
   secret: ConnectionCopySecret;
+  /**
+   * What the preview was worked out from, as a digest to send back with the copy: the connection as saved, the notes and
+   * approvals, the secret's state and where it goes. A copy that would do anything else by then is refused with
+   * CONFLICT. Never over the secret itself. Null once copied.
+   */
+  fingerprint: string | null;
+}
+
+/**
+ * Where a secret goes: `spec` is all of it, as the secret's binding on this machine holds it, `address` what the user
+ * reads, and `details` what `address` leaves out, by name. Two targets are the same only when their specs are.
+ */
+export interface SecretTarget {
+  spec: unknown;
+  address: string;
+  details?: Record<string, string>;
+}
+
+/** How the target in the other workspace differs from the one here, as the user reads it; both empty for the same target (`canonicalJson` of the specs, never the text). */
+export function secretTargetChange(here: SecretTarget, there: SecretTarget): Pick<ConnectionCopySecret, 'addressHere' | 'differs'> {
+  if (canonicalJson(here.spec) === canonicalJson(there.spec)) return { addressHere: null, differs: [] };
+  const addressHere = here.address === there.address ? null : here.address;
+  const names = [...new Set([...Object.keys(there.details ?? {}), ...Object.keys(here.details ?? {})])];
+  const differs = names
+    .map((name) => ({ name, there: there.details?.[name] ?? 'none', here: here.details?.[name] ?? 'none' }))
+    .filter((d) => d.there !== d.here)
+    .map((d) => `${d.name}: ${d.there} there, ${d.here} here.`);
+  // Never silent about a difference no text tells.
+  return { addressHere, differs: addressHere || differs.length ? differs : ['The server is reached with other settings there.'] };
 }
 
 /** `name`, or the first free "name (2)", "name (3)"… when it is taken. Names are compared as a list shows them: trimmed, without case. */
@@ -66,17 +99,33 @@ export function isRelativePath(file: string): boolean {
   return given !== '' && given !== ':memory:' && !/^(?:[\\/]|[A-Za-z]:[\\/])/.test(given);
 }
 
-/** Where a database connection (its `{{variables}}` resolved) sends its password, as the user reads it. */
+/** Where a database connection (its `{{variables}}` resolved) sends its password, as the user reads it. What it leaves out is in `dbTargetDetails`. */
 export function dbAddressText(c: Pick<DbConnection, 'kind' | 'host' | 'port' | 'access'>): string {
   const server = `${c.host.trim()}:${c.port || defaultPort(c.kind)}`;
-  switch (c.access.type) {
-    case 'teleport':
-      return `${c.access.dbUser}@${c.access.database} through Teleport${c.access.proxy.trim() ? ` (${c.access.proxy.trim()})` : ''}`;
-    case 'command':
-      return `${server} through the tunnel command`;
-    default:
-      return `${DB_KIND_LABELS[c.kind]} at ${server}`;
-  }
+  const text = () => {
+    switch (c.access.type) {
+      case 'teleport':
+        return `${c.access.dbUser}@${c.access.database} through Teleport${c.access.proxy.trim() ? ` (${c.access.proxy.trim()})` : ''}`;
+      case 'command':
+        return `${server} through the tunnel command`;
+      default:
+        return `${DB_KIND_LABELS[c.kind]} at ${server}`;
+    }
+  };
+  // The values come from the project's files: nothing in them may hide or reorder what the user checks.
+  return escapeUnseen(text());
+}
+
+/** The rest of a database connection's target (`dbSecretTarget`), its `{{variables}}` resolved: what `dbAddressText` does not say. `caSha256` is the content of its CA file. */
+export function dbTargetDetails(c: Pick<DbConnection, 'kind' | 'host' | 'port' | 'ssl' | 'sslInsecure' | 'sslCa' | 'access'>, caSha256?: string | null): Record<string, string> {
+  const ca = dbExtraCaPath(c);
+  const details: Record<string, string> = {
+    ...(c.access.type === 'command' ? { 'Tunnel command': c.access.command } : {}),
+    ...(c.access.type === 'teleport' ? { 'Saved server': `${c.host.trim()}:${c.port || defaultPort(c.kind)}` } : {}),
+    TLS: !c.ssl ? 'off' : dbAcceptsAnyCertificate(c) ? 'on, any certificate accepted' : 'on',
+    'CA file': ca ? `${ca} (SHA-256 ${caSha256?.slice(0, 16) ?? 'unknown'})` : 'none',
+  };
+  return Object.fromEntries(Object.entries(details).map(([name, value]) => [name, escapeUnseen(value)]));
 }
 
 /** What the host found out about a database connection in the other workspace, for `dbCopyNotes`. */
@@ -89,11 +138,13 @@ export interface DbCopyFacts {
   confirm: { tunnel: boolean; file: boolean; ca: boolean };
   /** The CA file it trusts, as saved; '' when none is used. */
   ca: string;
+  /** Where its SQLite file really is there (links followed), and whether that is a file of the project; null when it has none or that cannot be told. */
+  file: { path: string; inside: boolean } | null;
 }
 
 /** What to check on a copied database connection, one line each: everything that reads differently in the other project. */
 export function dbCopyNotes(c: Pick<DbConnection, 'kind' | 'host' | 'user' | 'database' | 'file' | 'access'>, facts: DbCopyFacts): string[] {
-  const { workspace, missing, confirm, ca } = facts;
+  const { workspace, missing, confirm, ca, file } = facts;
   const notes: string[] = [];
   const variables = dbConnectionVariables(c);
   const braces = (names: string[]) => names.map((name) => `{{${name}}}`).join(', ');
@@ -101,8 +152,14 @@ export function dbCopyNotes(c: Pick<DbConnection, 'kind' | 'host' | 'user' | 'da
   if (set.length) notes.push(`${braces(set)}: resolved from the .env and API variables of ${workspace}, not from here.`);
   if (missing.length) notes.push(`${braces(missing)}: not set in ${workspace} yet. Add ${missing.length === 1 ? 'it' : 'them'} to its .env or API variables.`);
   if (c.kind === 'sqlite') {
-    if (isRelativePath(c.file) && !c.file.includes('{{')) notes.push(`The file ${c.file.trim()} is relative, so the copy opens the one in the folder of ${workspace}.`);
-    if (confirm.file) notes.push(`The SQLite file has to be confirmed in ${workspace}: open the copy there, check the file and save it.`);
+    if (file && isRelativePath(c.file) && !c.file.includes('{{')) {
+      notes.push(
+        file.inside
+          ? `The file ${escapeUnseen(c.file.trim())} is relative, so the copy opens the one in the folder of ${workspace}.`
+          : `The file ${escapeUnseen(c.file.trim())} is relative, but in ${workspace} it does not lead to a file of that project.`,
+      );
+    }
+    if (confirm.file) notes.push(`The SQLite file has to be confirmed in ${workspace}: open the copy there, check the file${file ? ` (${escapeUnseen(file.path)})` : ''} and save it.`);
     return notes;
   }
   if (c.access.type === 'command') {
@@ -113,7 +170,7 @@ export function dbCopyNotes(c: Pick<DbConnection, 'kind' | 'host' | 'user' | 'da
     );
   }
   if (ca) {
-    if (isRelativePath(ca)) notes.push(`The CA file ${ca} is relative, so the copy reads the one in the folder of ${workspace}.`);
+    if (isRelativePath(ca)) notes.push(`The CA file ${escapeUnseen(ca)} is relative, so the copy reads the one in the folder of ${workspace}.`);
     if (confirm.ca) notes.push(`The CA file has to be confirmed in ${workspace}: open the copy there, check the file and save it.`);
   }
   return notes;

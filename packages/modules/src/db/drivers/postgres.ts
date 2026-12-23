@@ -163,9 +163,12 @@ export class PostgresDriver implements Driver {
     });
     if (!cols.rows.length) throw new QuiverError('NOT_FOUND', `Table ${schema}.${name} not found`);
 
+    // An index lists its INCLUDE columns after its key columns; only the first `indnkeyatts` are the key. That column is
+    // there since PostgreSQL 11, as INCLUDE is: read through JSON, where a missing one is NULL and no error.
     const idx = await this.query(
       `SELECT i.relname, ix.indisunique, ix.indisprimary,
-              (SELECT array_agg(a.attname::text ORDER BY k.ord) FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum)
+              (SELECT array_agg(a.attname::text ORDER BY k.ord) FROM unnest(ix.indkey) WITH ORDINALITY k(attnum, ord) JOIN pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum
+               WHERE k.ord <= COALESCE((row_to_json(ix)->>'indnkeyatts')::int, ix.indnatts))
        FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid WHERE ix.indrelid = $1::regclass ORDER BY ix.indisprimary DESC, i.relname`,
       [target],
     );

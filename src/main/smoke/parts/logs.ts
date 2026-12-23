@@ -576,7 +576,7 @@ async function directChecks(t: SmokeContext, vl: FakeVictoriaLogs): Promise<{ ui
       const there = await target.reopen();
       const grafana = (await run<LogsConnectionSummary[]>('logs.connection.list', {}, ws.id)).find((c) => c.kind === 'grafana')!;
       const logins = t.fixtures.fakeGrafana.seen.logins;
-      const copied = await run<ConnectionCopyResult>('logs.connection.copy', { id: grafana.id, workspaceId: there.id, copySecret: true }, ws.id);
+      const copied = await run<ConnectionCopyResult>('logs.connection.copy', { id: grafana.id, workspaceId: there.id }, ws.id);
       const used = await outcomeIn(t, there.id, 'logs.query', { id: copied.id });
       check(
         "logs copy: a Grafana connection has no secret to copy and uses this machine's sign-in for its address, without another login",

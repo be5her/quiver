@@ -1,11 +1,11 @@
-import { Component, booleanAttribute, computed, effect, inject, input, signal, untracked } from '@angular/core';
-import { buildTableEdits, dbDataCollection, quoteIdentifier, sqlLiteral, type DbTableApplyResult, type DbTableDetail, type DbTableEdit, type DbTableRows, type SqlKind } from '@quiver/core';
+import { Component, booleanAttribute, computed, effect, inject, input, output, signal, untracked } from '@angular/core';
+import { buildTableEdits, dbDataCollection, quoteIdentifier, sqlLiteral, tableDatabase, type DbTableApplyResult, type DbTableDetail, type DbTableEdit, type DbTableRows, type SqlKind } from '@quiver/core';
 import { Button, CodeEditor, HostBridge, Icon, IconButton, Spinner, Toasts, invokeResource, type SQLNamespace } from '@quiver/ui';
 import { Check, ChevronLeft, ChevronRight, Code, Plus, RefreshCw, Undo2 } from 'lucide';
 import { DbActions } from './db-actions';
 import { DbError } from './db-error';
 import { ExportMenu, type ExportSource } from './export-menu';
-import { formatCell, formatCount, formatDuration } from './db-format';
+import { formatCell, formatCount, formatDuration, tabDatabase } from './db-format';
 import { ResultGrid, type CellEdit, type FilterBy, type FollowKey, type GridSort, type GridTable } from './result-grid';
 
 const PAGE = 100;
@@ -50,6 +50,8 @@ export class TableDataView {
   /** A filter handed in from outside (foreign-key navigation); `whereAt` changes to apply the same text again. */
   readonly initialWhere = input<string | null>(null);
   readonly whereAt = input<number>(0);
+  /** Refresh: the rows are read again here, the table's details (its key may have changed) by whoever holds them. */
+  readonly refresh = output<void>();
 
   protected readonly icons = { Check, ChevronLeft, ChevronRight, Code, Plus, RefreshCw, Undo2 };
   protected readonly offset = signal(0);
@@ -132,7 +134,7 @@ export class TableDataView {
   protected readonly pendingCount = computed(() => this.edits().length);
   protected readonly statements = computed(() => {
     try {
-      return buildTableEdits(this.kind(), this.table(), this.database(), this.edits());
+      return buildTableEdits(this.kind(), this.table(), tableDatabase(this.kind(), this.database()), this.edits());
     } catch (err) {
       return [`-- ${err instanceof Error ? err.message : String(err)}`];
     }
@@ -176,6 +178,11 @@ export class TableDataView {
     return Object.fromEntries(this.primaryKey().map((c) => [c, row[names.indexOf(c)] ?? null]));
   }
 
+  protected reload(): void {
+    this.rows.reload();
+    this.refresh.emit();
+  }
+
   protected applyFilter(): void {
     this.offset.set(0);
     this.applied.set(this.where().trim());
@@ -206,8 +213,7 @@ export class TableDataView {
   protected follow({ key, values }: FollowKey): void {
     const kind = this.kind();
     const where = key.refColumns.map((c, i) => `${quoteIdentifier(kind, c)} = ${sqlLiteral(kind, values[i])}`).join(' AND ');
-    const database = kind === 'sqlite' ? null : (key.refDatabase ?? this.database());
-    this.db.openTableTab(this.connectionId(), key.refTable, database, { where });
+    this.db.openTableTab(this.connectionId(), key.refTable, tabDatabase(kind, key.refDatabase ?? this.database()), { where });
   }
 
   // ---------- editing ----------

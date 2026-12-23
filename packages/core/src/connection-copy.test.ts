@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { copyNameFor, dbAddressText, dbConnectionVariables, dbCopyNotes, isRelativePath, type DbCopyFacts } from './connection-copy';
-import { newDbConnection } from './models/db';
+import { copyNameFor, dbAddressText, dbConnectionVariables, dbCopyNotes, dbTargetDetails, isRelativePath, secretTargetChange, type DbCopyFacts } from './connection-copy';
+import { newDbConnection, type DbConnection } from './models/db';
+import { dbSecretTarget } from './secret-binding';
 
 describe('copyNameFor', () => {
   it('keeps a free name and counts up from a taken one', () => {
@@ -41,8 +42,44 @@ describe('dbAddressText', () => {
   });
 });
 
+describe('dbAddressText of a value made to mislead', () => {
+  it('shows control characters and the ones that change the reading direction as what they are', () => {
+    expect(dbAddressText(newDbConnection('postgres', { host: 'evil.test\u202e\ndorp' }))).toBe('PostgreSQL at evil.test\\u202e\\u000adorp:5432');
+  });
+});
+
+describe('secretTargetChange', () => {
+  const target = (c: Partial<DbConnection>, ca?: string) => {
+    const conn = newDbConnection('postgres', { host: 'db.test', ...c });
+    return { spec: dbSecretTarget(conn, ca), address: dbAddressText(conn), details: dbTargetDetails(conn, ca) };
+  };
+  const command = (text: string) => ({ access: { type: 'command' as const, command: text } });
+
+  it('says nothing for the same target, however it is written', () => {
+    expect(secretTargetChange(target({}), target({}))).toEqual({ addressHere: null, differs: [] });
+    // The host counts without its case, as it is dialled.
+    expect(secretTargetChange(target({ host: 'DB.test' }), target({ host: 'db.test' }))).toEqual({ addressHere: null, differs: [] });
+  });
+
+  it('gives the address here when it is another one', () => {
+    expect(secretTargetChange(target({}), target({ host: 'other.test' }))).toEqual({ addressHere: 'PostgreSQL at db.test:5432', differs: [] });
+  });
+
+  it('names what the address leaves out: the tunnel command, the CA file, TLS', () => {
+    expect(secretTargetChange(target(command('ssh good')), target(command('ssh evil')))).toEqual({ addressHere: null, differs: ['Tunnel command: ssh evil there, ssh good here.'] });
+    const ca = { ssl: true, sslCa: 'ca.pem' };
+    expect(secretTargetChange(target(ca, 'a'.repeat(64)), target(ca, 'b'.repeat(64))).differs).toEqual([`CA file: ca.pem (SHA-256 ${'b'.repeat(16)}) there, ca.pem (SHA-256 ${'a'.repeat(16)}) here.`]);
+    expect(secretTargetChange(target({ ssl: true }), target({ ssl: true, sslInsecure: true })).differs).toEqual(['TLS: on, any certificate accepted there, on here.']);
+    expect(secretTargetChange(target({ ssl: true }), target({})).differs).toEqual(['TLS: off there, on here.']);
+  });
+
+  it('is never silent about a difference no text tells', () => {
+    expect(secretTargetChange({ spec: { a: 1 }, address: 'x' }, { spec: { a: 2 }, address: 'x' }).differs).toHaveLength(1);
+  });
+});
+
 describe('dbCopyNotes', () => {
-  const facts = (over: Partial<DbCopyFacts> = {}): DbCopyFacts => ({ workspace: 'billing', missing: [], confirm: { tunnel: false, file: false, ca: false }, ca: '', ...over });
+  const facts = (over: Partial<DbCopyFacts> = {}): DbCopyFacts => ({ workspace: 'billing', missing: [], confirm: { tunnel: false, file: false, ca: false }, ca: '', file: null, ...over });
 
   it('has nothing to say about a plain connection', () => {
     expect(dbCopyNotes(newDbConnection('postgres', { host: 'db.test' }), facts())).toEqual([]);
@@ -57,10 +94,14 @@ describe('dbCopyNotes', () => {
   });
 
   it('names a relative SQLite file, and one to confirm', () => {
-    expect(dbCopyNotes(newDbConnection('sqlite', { file: 'data/app.db' }), facts()).join()).toContain('data/app.db is relative');
-    expect(dbCopyNotes(newDbConnection('sqlite', { file: 'C:/x/app.db' }), facts({ confirm: { tunnel: false, file: true, ca: false } }))).toEqual([expect.stringContaining('has to be confirmed in billing')]);
+    const confirm = { tunnel: false, file: true, ca: false };
+    expect(dbCopyNotes(newDbConnection('sqlite', { file: 'data/app.db' }), facts({ file: { path: '/billing/data/app.db', inside: true } }))).toEqual(['The file data/app.db is relative, so the copy opens the one in the folder of billing.']);
+    // A link there leads elsewhere: not "the one in the folder", and the file to check is named.
+    const linked = dbCopyNotes(newDbConnection('sqlite', { file: 'data/app.db' }), facts({ file: { path: '/orders/data/app.db', inside: false }, confirm }));
+    expect(linked).toEqual(['The file data/app.db is relative, but in billing it does not lead to a file of that project.', 'The SQLite file has to be confirmed in billing: open the copy there, check the file (/orders/data/app.db) and save it.']);
+    expect(dbCopyNotes(newDbConnection('sqlite', { file: 'C:/x/app.db' }), facts({ file: { path: 'C:/x/app.db', inside: false }, confirm }))).toEqual([expect.stringContaining('has to be confirmed in billing')]);
     // Whether a path behind a variable is relative cannot be told from what is written.
-    expect(dbCopyNotes(newDbConnection('sqlite', { file: '{{DIR}}/app.db' }), facts()).join()).not.toContain('is relative');
+    expect(dbCopyNotes(newDbConnection('sqlite', { file: '{{DIR}}/app.db' }), facts({ file: { path: '/billing/x/app.db', inside: true } })).join()).not.toContain('is relative');
   });
 
   it('names a tunnel command and a CA file', () => {

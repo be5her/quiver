@@ -60,6 +60,11 @@ export function firstLine(text: string, max = 48): string {
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 }
 
+/** The database a table's tab is opened with. SQLite's main file goes without one, as in the tree, so a table has one tab however it was opened. */
+export function tabDatabase(kind: DbKind, database: string | null): string | null {
+  return kind === 'sqlite' && database === 'main' ? null : database;
+}
+
 /** Quote a Redis argument for the console syntax (double quotes with escapes). */
 export function redisQuote(arg: string): string {
   return /[\s"'\\]/.test(arg) || arg === '' ? `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : arg;

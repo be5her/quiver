@@ -96,7 +96,6 @@ const reasons: Record<string, string[]> = {
     'db.schema.tables',
     'db.schema.table',
     'db.schema.columns',
-    'db.table.rows',
     'db.table.apply',
     'db.query.run',
     'db.query.cancel',

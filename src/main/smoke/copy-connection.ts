@@ -45,7 +45,7 @@ const committed = (files: Record<string, string>, collection: string) => Object.
 
 /**
  * What a copy does in every module: a preview writes nothing, the copy lands in the other workspace under a new id with
- * the source untouched, the secret goes along only when asked (then works there, is in no file and no answer), a taken
+ * the source untouched, the secret goes along only when asked with the preview's fingerprint (then works there, is in no file and no answer), a taken
  * name gets a number, and agents are refused.
  */
 export async function copyChecks(t: SmokeContext, s: CopySubject): Promise<void> {
@@ -63,7 +63,7 @@ export async function copyChecks(t: SmokeContext, s: CopySubject): Promise<void>
     const afterPreview = committed(await quiverFiles(target.folder), s.collection).length;
     check(
       `${s.label} copy: a preview says where the stored secret would go and writes nothing`,
-      !preview.copied && preview.id === null && preview.name === s.name && preview.secret.state === 'available' && preview.secret.address === s.address && preview.secret.addressHere === null && afterPreview === 0 && !JSON.stringify(preview).includes(s.secret),
+      !preview.copied && preview.id === null && preview.name === s.name && preview.secret.state === 'available' && preview.secret.address === s.address && preview.secret.addressHere === null && preview.secret.differs.length === 0 && Boolean(preview.fingerprint) && afterPreview === 0 && !JSON.stringify(preview).includes(s.secret),
       { preview, afterPreview },
     );
 
@@ -82,7 +82,7 @@ export async function copyChecks(t: SmokeContext, s: CopySubject): Promise<void>
       { plain, stored, plainUse },
     );
 
-    const full = await copy({ copySecret: true, secretAddress: s.address });
+    const full = await copy({ copySecret: true, fingerprint: preview.fingerprint });
     const fullUse = await s.use(full.id!, there.id);
     const agentUse = await outcomeIn(t, there.id, s.command.replace(/copy$/, 'get'), { id: full.id }, 'mcp');
     const leaks = Object.entries(await quiverFiles(target.folder)).filter(([, text]) => text.includes(s.secret)).map(([name]) => name);
@@ -95,7 +95,8 @@ export async function copyChecks(t: SmokeContext, s: CopySubject): Promise<void>
     check(`${s.label} copy: a name taken there gets a number, and the connection that had it stays as it was`, full.name === `${s.name} (2)` && (await quiverFiles(target.folder))[`${s.collection}/${plain.id}.json`] === files[`${s.collection}/${plain.id}.json`], { name: full.name });
 
     const count = committed(await quiverFiles(target.folder), s.collection).length;
-    const moved = await outcomeIn(t, ws.id, s.command, { id: s.id, workspaceId: there.id, copySecret: true, secretAddress: 'somewhere else' });
+    const moved = await outcomeIn(t, ws.id, s.command, { id: s.id, workspaceId: there.id, copySecret: true, fingerprint: 'of something else' });
+    const unseen = await outcomeIn(t, ws.id, s.command, { id: s.id, workspaceId: there.id, copySecret: true });
     const self = await outcomeIn(t, ws.id, s.command, { id: s.id, workspaceId: ws.id });
     const closed = await outcomeIn(t, ws.id, s.command, { id: s.id, workspaceId: 'nope' });
     const gone = await outcomeIn(t, ws.id, s.command, { id: 'nope', workspaceId: there.id });
@@ -112,10 +113,10 @@ export async function copyChecks(t: SmokeContext, s: CopySubject): Promise<void>
     }
     const countAfter = committed(await quiverFiles(target.folder), s.collection).length;
     check(
-      `${s.label} copy: agents have no such tool and are refused whatever the permissions; an address other than the one shown, the same workspace, a closed one and a missing connection are refused too, and nothing is written`,
+      `${s.label} copy: agents have no such tool and are refused whatever the permissions; a copy other than the one previewed, the secret without a preview, the same workspace, a closed one and a missing connection are refused too, and nothing is written`,
       !t.toolNames.includes(tool) && (Boolean(called.error) || called.result?.isError === true) && agents.every((o) => !o.ok && o.code === 'INVALID_INPUT' && /not to agents/.test(o.message ?? '')) &&
-        moved.code === 'CONFLICT' && moved.reason === 'target-changed' && self.code === 'INVALID_INPUT' && closed.code === 'NOT_FOUND' && gone.code === 'NOT_FOUND' && countAfter === count && (await sourceIds()).join() === idsBefore.join(),
-      { called: called.error ?? called.result?.content?.[0]?.text, agents, moved, self, closed, gone, count, countAfter },
+        moved.code === 'CONFLICT' && moved.reason === 'target-changed' && unseen.code === 'INVALID_INPUT' && unseen.reason === 'fingerprint-required' && self.code === 'INVALID_INPUT' && closed.code === 'NOT_FOUND' && gone.code === 'NOT_FOUND' && countAfter === count && (await sourceIds()).join() === idsBefore.join(),
+      { called: called.error ?? called.result?.content?.[0]?.text, agents, moved, unseen, self, closed, gone, count, countAfter },
     );
   } finally {
     await target.dispose();

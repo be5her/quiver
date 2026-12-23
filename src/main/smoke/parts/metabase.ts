@@ -590,7 +590,7 @@ export default definePart({
       try {
         const there = await target.reopen();
         const logins = fakeMetabase.seen.logins;
-        const copied = await run<ConnectionCopyResult>('metabase.connection.copy', { id: browser.id, workspaceId: there.id, copySecret: true }, ws.id);
+        const copied = await run<ConnectionCopyResult>('metabase.connection.copy', { id: browser.id, workspaceId: there.id }, ws.id);
         const used = await outcomeIn(t, there.id, 'metabase.databases', { connectionId: copied.id });
         check(
           "metabase copy: a browser connection has no key to copy and uses this machine's sign-in for its address, without another login",

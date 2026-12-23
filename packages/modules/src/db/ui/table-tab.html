@@ -30,6 +30,7 @@
       [production]="connection()?.production ?? false"
       [initialWhere]="where()"
       [whereAt]="whereAt()"
+      (refresh)="detail.reload()"
     />
   } @else {
     @if (detail.error(); as error) {

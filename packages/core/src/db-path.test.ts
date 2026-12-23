@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { dbRowPath, dbTablePath } from './db-path';
+import { dbPathKeyHolds, dbRowPath, dbTablePath, tableDatabase, type DbPathKeyHolds } from './db-path';
 
-const at = (value: unknown) => dbRowPath({ connection: 'c', table: 't' }, [{ column: 'id', value }]);
+const at = (value: unknown, holds?: DbPathKeyHolds) => dbRowPath({ connection: 'c', table: 't' }, [{ column: 'id', value, holds }]);
 
 describe('row paths', () => {
   it('has the levels each engine has', () => {
@@ -41,16 +41,83 @@ describe('row paths', () => {
     expect(at('a\nb')).toBe('c/t/id="a\\nb"');
   });
 
-  it('writes null, and text that only looks like it apart', () => {
-    expect(at(null)).toBe('c/t/id=NULL');
-    expect(at(undefined)).toBe('c/t/id=NULL');
+  it('has no path for a key that names no one row: NULL, a value that is not there, no valid date', () => {
+    for (const value of [null, undefined, new Date(Number.NaN)]) {
+      expect(at(value)).toBeNull();
+      expect(at(value, 'json')).toBeNull();
+      expect(dbRowPath({ connection: 'c', table: 't' }, [{ column: 'a', value: 1 }, { column: 'b', value }])).toBeNull();
+    }
     expect(at('NULL')).toBe('c/t/id="NULL"');
+  });
+
+  it('escapes the characters that change the reading direction, in names too', () => {
+    for (const c of ['\u061c', '\u200e', '\u200f', '\u202a', '\u202e', '\u2066', '\u2069']) {
+      const path = at(`gpj.${c}exe`)!;
+      expect(path).toBe(`c/t/id="gpj.\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}exe"`);
+      expect(JSON.parse(path.slice('c/t/id='.length))).toBe(`gpj.${c}exe`);
+      expect(dbTablePath({ connection: `prod${c}`, table: 't' })).not.toContain(c);
+    }
   });
 
   it('writes binary as hex, and refuses one that is cut short', () => {
     expect(at({ $bytes: 3, hex: '0a1bff' })).toBe('c/t/id=0x0a1bff');
     expect(at('0x0a1bff')).toBe('c/t/id="0x0a1bff"');
     expect(at({ $bytes: 65, hex: 'ab'.repeat(64) })).toBeNull();
+    expect(at({ $bytes: 0, hex: '' })).toBe('c/t/id=0x');
+  });
+
+  it('refuses binary cut short inside an array', () => {
+    expect(at([{ $bytes: 2, hex: 'abcd' }])).toBe('c/t/id="[{\\"$bytes\\":2,\\"hex\\":\\"abcd\\"}]"');
+    expect(at([{ $bytes: 2, hex: 'abcd' }, { $bytes: 100, hex: 'ab'.repeat(64) }])).toBeNull();
+    expect(at([[{ $bytes: 100, hex: 'ab'.repeat(64) }]])).toBeNull();
+  });
+
+  it('takes only exactly what the drivers send for binary; any other object with $bytes is JSON', () => {
+    const json: unknown[] = [
+      { $bytes: 1 },
+      { $bytes: 1, hex: null },
+      { $bytes: '1', hex: 'ab' },
+      { $bytes: -1, hex: '' },
+      { $bytes: 0.5, hex: 'a' },
+      { $bytes: 2, hex: 'a\nb/' },
+      { $bytes: 2, hex: 'abcd', id: 1 },
+      { $bytes: 2, hex: 'abcd', id: 2 },
+    ];
+    const paths = json.map((value) => at(value)!);
+    paths.forEach((path, i) => {
+      expect(path).not.toMatch(/[\r\n]/);
+      expect(JSON.parse(JSON.parse(path.slice('c/t/id='.length)))).toEqual(json[i]);
+    });
+    expect(new Set(paths).size).toBe(json.length);
+  });
+
+  it('keeps the values of a JSON key apart: a text from the number, boolean or object it reads like', () => {
+    const values = [42, '42', true, 'true', [1, 2], '[1,2]', { a: 1 }, '{"a":1}', { $bytes: 2, hex: 'abcd' }, '0xabcd', 'plain', '', 'NULL'];
+    const paths = values.map((value) => at(value, 'json')!);
+    expect(new Set(paths).size).toBe(values.length);
+    expect(paths.slice(0, 4)).toEqual(['c/t/id=42', 'c/t/id="\\"42\\""', 'c/t/id=true', 'c/t/id="\\"true\\""']);
+    // Unquoted, what is left is the JSON text.
+    for (const [i, value] of values.entries()) {
+      const text = paths[i].slice('c/t/id='.length);
+      expect(JSON.parse(text.startsWith('"') ? JSON.parse(text) : text)).toEqual(value);
+    }
+  });
+
+  it('quotes text written like a number only where a number may stand too', () => {
+    for (const text of ['42', '-1.5', '1e+21', 'Infinity']) {
+      expect(at(text, 'any')).toBe(`c/t/id="${text}"`);
+      expect(at(Number(text), 'any')).toBe(`c/t/id=${text}`);
+      // A column of one type: big integers, decimals and dates come as text and stay as they are.
+      expect(at(text)).toBe(`c/t/id=${text}`);
+    }
+    expect(at('007', 'any')).toBe('c/t/id=007');
+    expect(at('2026-01-02', 'any')).toBe('c/t/id=2026-01-02');
+  });
+
+  it('knows the columns whose values need telling apart by their type', () => {
+    expect(['json', 'jsonb', 'int8', 'numeric', 'text', 'uuid', null].map((type) => dbPathKeyHolds('postgres', type))).toEqual(['json', 'json', undefined, undefined, undefined, undefined, undefined]);
+    expect([null, '', 'blob', 'any', 'integer', 'text', 'varchar(20)', 'decimal(10,2)', 'json'].map((type) => dbPathKeyHolds('sqlite', type))).toEqual(['any', 'any', 'any', 'any', undefined, undefined, undefined, undefined, undefined]);
+    expect(dbPathKeyHolds('mysql', 'blob')).toBeUndefined();
   });
 
   it('writes dates, big integers, booleans and structured values without losing digits', () => {
@@ -60,5 +127,14 @@ describe('row paths', () => {
     expect(at('9007199254740993')).toBe('c/t/id=9007199254740993');
     expect(at(true)).toBe('c/t/id=true');
     expect(at([1, 2])).toBe('c/t/id="[1,2]"');
+  });
+});
+
+describe('tableDatabase', () => {
+  it('means the main file for a SQLite table given without a database', () => {
+    expect(tableDatabase('sqlite', null)).toBe('main');
+    expect(tableDatabase('sqlite', 'archive')).toBe('archive');
+    expect(tableDatabase('postgres', undefined)).toBeNull();
+    expect(tableDatabase('mysql', 'shop')).toBe('shop');
   });
 });

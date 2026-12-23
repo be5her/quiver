@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { INSECURE_REFUSAL, parseConnectionUrl, sqlLiteral } from '@quiver/core';
+import { INSECURE_REFUSAL, REDACTED, parseConnectionUrl, sqlLiteral } from '@quiver/core';
 import type { DbConnectionSummary, DbExportResult, DbSchemaMatch, DbTableApplyResult, DbTableColumns, DbConnectionTest, DbHistoryEntry, DbQueryResult, DbTable, DbTableDetail, RedisInfo, DbTableRows, RedisKeyDetail, RedisScanResult, SavedQuery } from '@quiver/core';
 import { SMOKE_CERTS } from '../fake-network';
 import { startFakePostgres } from '../fake-postgres';
@@ -151,7 +151,7 @@ export default definePart({
       { connectionId: sqlite.id, table: 'users', preview: true, edits: [{ kind: 'update', key: { id: 1 }, values: { name: 'Ada L.' } }] },
       ws.id,
     );
-    check('db: table.apply preview returns the statements without running them', !preview.applied && preview.statements.join() === `UPDATE "users" SET "name" = 'Ada L.' WHERE "id" = 1`, preview);
+    check('db: table.apply preview returns the statements without running them', !preview.applied && preview.statements.join() === `UPDATE "main"."users" SET "name" = 'Ada L.' WHERE "id" = 1`, preview);
     const applied = await run<DbTableApplyResult>(
       'db.table.apply',
       {
@@ -520,7 +520,7 @@ export default definePart({
       const schemas = await run<string[]>('db.schema.databases', { connectionId: pg.id }, ws.id);
       check('db: postgres schemas, public first', schemas[0] === 'public', schemas);
       const table = `quiver_smoke_${Date.now().toString(36)}`;
-      await run('db.query.run', { connectionId: pg.id, query: `CREATE TABLE ${table} (id serial PRIMARY KEY, name text NOT NULL, big bigint, at timestamptz DEFAULT now()); CREATE TABLE ${table}_child (id serial PRIMARY KEY, parent_id int REFERENCES ${table}(id)); CREATE TABLE ${table}_pair (tenant int, id int, note text, PRIMARY KEY (tenant, id));`, record: false }, ws.id);
+      await run('db.query.run', { connectionId: pg.id, query: `CREATE TABLE ${table} (id serial PRIMARY KEY, name text NOT NULL, big bigint, at timestamptz DEFAULT now()); CREATE TABLE ${table}_child (id serial PRIMARY KEY, parent_id int REFERENCES ${table}(id)); CREATE TABLE ${table}_pair (tenant int, id int, note text, PRIMARY KEY (tenant, id)); CREATE TABLE ${table}_include (id int, code jsonb, email text, PRIMARY KEY (id, code) INCLUDE (email));`, record: false }, ws.id);
       try {
         const applied = await run<DbTableApplyResult>('db.table.apply', { connectionId: pg.id, table, edits: [{ kind: 'insert', values: { name: 'Ada', big: '1234567890123456789' } }, { kind: 'insert', values: { name: 'Linus' } }] }, ws.id);
         const rows = await run<DbTableRows>('db.table.rows', { connectionId: pg.id, table, orderBy: 'id' }, ws.id);
@@ -550,12 +550,15 @@ export default definePart({
           pairKey.join() === 'tenant,id' && pairEdited.affectedRows === 2 && JSON.stringify(pairRows[0].rows) === JSON.stringify([[1, 1, 'edited'], [2, 1, 'c']]),
           { pairKey, pairEdited, rows: pairRows[0].rows },
         );
+        // Columns an index only carries along (INCLUDE, PostgreSQL 11 and later) are no part of the key.
+        const included = await run<DbTableDetail>('db.schema.table', { connectionId: pg.id, table: `${table}_include` }, ws.id);
+        check('db: a postgres primary key leaves out the columns its index only includes', included.primaryKey.join() === 'id,code' && included.indexes.map((i) => i.columns.join()).join(';') === 'id,code', { primaryKey: included.primaryKey, indexes: included.indexes });
         const pgColumns = await run<DbTableColumns[]>('db.schema.columns', { connectionId: pg.id }, ws.id);
         check('db: postgres columns overview', pgColumns.find((t) => t.name === table)?.columns.map((c) => c.name).join() === 'id,name,big,at', pgColumns.find((t) => t.name === table));
         const pgCancel = await run<{ supported: boolean; cancelled: boolean }>('db.query.cancel', { connectionId: pg.id }, ws.id);
         check('db: postgres cancel is supported', pgCancel.supported === true, pgCancel);
       } finally {
-        await run('db.query.run', { connectionId: pg.id, query: `DROP TABLE ${table}_pair; DROP TABLE ${table}_child; DROP TABLE ${table}`, record: false }, ws.id);
+        await run('db.query.run', { connectionId: pg.id, query: `DROP TABLE ${table}_include; DROP TABLE ${table}_pair; DROP TABLE ${table}_child; DROP TABLE ${table}`, record: false }, ws.id);
         await run('db.connection.delete', { id: pg.id }, ws.id);
       }
     } else {
@@ -611,6 +614,24 @@ export default definePart({
       JSON.stringify(pgPage.location) === JSON.stringify({ database: 'app', schema: 'public' }) && JSON.stringify(sqlitePage.location) === JSON.stringify({ database: null, schema: null }),
       { postgres: pgPage.location, sqlite: sqlitePage.location },
     );
+    // An agent reads that database name too, but not when a secret names it: here a .env key called like one, with a value too short to be scrubbed.
+    {
+      const envFile = path.join(folder, '.env');
+      const envBefore = await fs.readFile(envFile, 'utf8');
+      await fs.writeFile(envFile, `${envBefore}\nSMOKE_DB_TOKEN=zq\n`, 'utf8');
+      const secretNamed = await run<DbConnectionSummary>('db.connection.save', { connection: { ...pgDraft('{{SMOKE_DB_TOKEN}}'), name: 'secret database' }, password: 'pg-secret' }, ws.id);
+      try {
+        const databaseFor = async (connectionId: string, caller: 'ui' | 'mcp') => {
+          const page = await outcome('db.table.rows', { connectionId, table: 'orders' }, caller);
+          return page.ok ? (page.value as DbTableRows).location?.database : said(page);
+        };
+        const seen = { user: await databaseFor(secretNamed.id, 'ui'), agent: await databaseFor(secretNamed.id, 'mcp'), agentPlain: await databaseFor(pgSaved.id, 'mcp') };
+        check('db agent masks: the database name of a page of rows is masked for an agent when a secret variable holds it, and shown when the connection says it', seen.user === 'zq' && seen.agent === REDACTED && seen.agentPlain === 'app', seen);
+      } finally {
+        await run('db.connection.delete', { id: secretNamed.id }, ws.id);
+        await fs.writeFile(envFile, envBefore, 'utf8');
+      }
+    }
     // The grid's editing needs this key: catalog names come as name[], which pg does not turn into arrays by itself. The edit itself runs in the live checks above.
     const pgOrders = await outcome('db.schema.table', { connectionId: pgSaved.id, table: 'orders' });
     const pgOrdersDetail = pgOrders.ok ? (pgOrders.value as DbTableDetail) : null;
@@ -2038,6 +2059,50 @@ export default definePart({
               keyless.item === 'Copy table path' && keyless.copied === 'smoke sqlite/path_log' && view.item === 'Copy table path' && view.copied === 'smoke sqlite/path_view',
               { keyless, view },
             );
+            // Refresh reads the table's key again too: path_log gets one through another connection to the same file, which this view is not told of.
+            const twin = await run<DbConnectionSummary>('db.connection.save', { connection: { kind: 'sqlite', name: 'path twin', file: 'data/smoke.db' } }, ws.id);
+            try {
+              await openTable('path_log');
+              await run('db.query.run', { connectionId: twin.id, query: "DROP TABLE path_log; CREATE TABLE path_log (code PRIMARY KEY, note TEXT); INSERT INTO path_log VALUES (42, 'as number'), ('42', 'as text'), (NULL, 'as null')", record: false }, ws.id);
+              await js(`${visible('button[aria-label=Refresh]')}[0]?.click()`);
+              await until(() => js(`Boolean(${cellOf('as null')}) && ${visible('[data-testid=db-add-row]')}.length > 0`) as Promise<boolean>, 6000);
+              const asNumber = await copyPath(cellOf('as number'));
+              const asText = await copyPath(cellOf('as text'));
+              const asNull = await copyPath(cellOf('as null'));
+              await closeTab();
+              check(
+                'ui: Refresh notices a key the table got meanwhile; Copy path then tells the text 42 from the number 42 and is off for a NULL key',
+                asNumber.copied === 'smoke sqlite/path_log/code=42' && asText.copied === 'smoke sqlite/path_log/code="42"' && asNull.item === 'Copy path (off)' && asNull.copied === null,
+                { asNumber, asText, asNull },
+              );
+            } finally {
+              await run('db.connection.delete', { id: twin.id }, ws.id);
+            }
+            // A table of an attached database, opened from the schema search: that one, not main's of the same name.
+            const archive = path.join(t.hooksFolder, 'path-archive.db');
+            await run('db.query.run', { connectionId: sqlite.id, query: `ATTACH ${sqlLiteral('sqlite', archive)} AS path_archive; CREATE TABLE path_archive.path_lines (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO path_archive.path_lines VALUES (1, 'archived')`, record: false }, ws.id);
+            try {
+              await js(`${visible('button[aria-label="Search tables and columns"]')}[0]?.click()`);
+              await until(() => js(`${visible('[data-testid=db-search-input]')}.length > 0`) as Promise<boolean>, 4000);
+              await js(`(() => { const el = ${visible('[data-testid=db-search-input]')}[0]; if (!el) return; el.value = 'path_lines'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+              // A group's heading, "smoke sqlite · path_archive", then its matches.
+              const match = `[...document.querySelectorAll('q-db-search-tab div')].find((d) => d.nextElementSibling?.matches('[data-testid=db-search-match]') && !d.matches('[data-testid=db-search-match]') && d.textContent.includes('path_archive'))?.nextElementSibling`;
+              const listed = await until(() => js(`Boolean(${match})`) as Promise<boolean>, 6000);
+              await js(`${match}?.click()`);
+              await until(() => js(`Boolean(${cellOf('archived')}) && ${visible('[data-testid=db-edit-bar]')}.length > 0`) as Promise<boolean>, 6000);
+              const attached = await copyPath(cellOf('archived'));
+              await closeTab();
+              await js(`[...document.querySelectorAll('[data-testid=tab]')].find((e) => e.textContent.includes('Schema search'))?.querySelector('[aria-label="Close tab"]')?.click()`);
+              await wait(200);
+              check(
+                "ui: a table of an attached SQLite database opened from the schema search is that one, not main's of the same name, and its path names the database",
+                listed && attached.item === 'Copy path' && attached.copied === 'smoke sqlite/path_archive/path_lines/id=1',
+                { listed, attached },
+              );
+            } finally {
+              await run('db.query.run', { connectionId: sqlite.id, query: 'DETACH path_archive', record: false }, ws.id);
+              await fs.rm(archive, { force: true }).catch(() => {});
+            }
             // PostgreSQL has a database and a schema; the database is the one connected to, here from a variable.
             await expand('Shop / demo');
             await until(() => js(`${visible('[data-testid=db-schema-row]')}.length > 0`) as Promise<boolean>, 6000);
