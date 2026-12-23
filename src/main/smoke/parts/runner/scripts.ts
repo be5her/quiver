@@ -399,12 +399,12 @@ process.stdin.on('data', (d) => { const line = String(d).trim(); if (line === 'e
       const notReplaced = (await onDisk(created.id)).code === pulledCode;
       await click(inTab('runner-script-conflict-theirs'));
       const theirs = await until(async () => (await js(`!${banner} && ${code}.textContent.includes('2000')`)) === true, 3000);
-      await type('setInterval(() => {}, 1000);\n');
+      await type('setInterval(() => {}, 1500);\n');
       await key(code, 's');
       const mineSaved = await until(async () => (await js(`${inTab('runner-script-save')}?.textContent.trim()`)) === 'Save', 5000);
       check(
         'scripts ui: edits made on a version a pull replaced say so, ask before they replace it, and can give way to it',
-        warned && overwrite === 'Replace the saved script?' && notReplaced && theirs && mineSaved && (await onDisk(created.id)).code === 'setInterval(() => {}, 1000);\n',
+        warned && overwrite === 'Replace the saved script?' && notReplaced && theirs && mineSaved && (await onDisk(created.id)).code === 'setInterval(() => {}, 1500);\n',
         { warned, overwrite, notReplaced, theirs, mineSaved },
       );
 
