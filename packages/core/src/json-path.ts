@@ -4,19 +4,21 @@
  * `..*` for a key at any depth. No filter expressions, slices or unions. The leading `$` may be left out.
  */
 
-type Segment =
+export type JsonPathSegment =
   | { kind: 'key'; key: string }
   | { kind: 'index'; index: number }
   | { kind: 'wildcard' }
   | { kind: 'deep'; key: string | null };
 
 const IDENT = /^[A-Za-z_$][\w$-]*/;
+/** A key that can be written after a dot; any other needs `['key']`. */
+export const JSON_PATH_KEY = new RegExp(`${IDENT.source}$`);
 
-export function parseJsonPath(path: string): Segment[] {
+export function parseJsonPath(path: string): JsonPathSegment[] {
   let rest = path.trim();
   if (rest.startsWith('$')) rest = rest.slice(1);
   else if (rest && !rest.startsWith('.') && !rest.startsWith('[')) rest = `.${rest}`;
-  const segments: Segment[] = [];
+  const segments: JsonPathSegment[] = [];
   while (rest) {
     if (rest.startsWith('..')) {
       rest = rest.slice(2);
@@ -58,7 +60,7 @@ export function parseJsonPath(path: string): Segment[] {
   return segments;
 }
 
-function bracket(text: string, path: string): { segment: Segment; length: number } {
+function bracket(text: string, path: string): { segment: JsonPathSegment; length: number } {
   const quote = text[1];
   if (quote === "'" || quote === '"') {
     let key = '';
@@ -85,6 +87,13 @@ function bracket(text: string, path: string): { segment: Segment; length: number
 
 /** Values a path may select, at most: `$..*` on a big document would otherwise select every node of it. */
 export const MAX_JSON_PATH_RESULTS = 50_000;
+
+/** What JSON calls a value: null, array, object, string, number or boolean. */
+export function jsonTypeOf(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  return typeof value;
+}
 
 function children(value: unknown): unknown[] {
   if (Array.isArray(value)) return value;

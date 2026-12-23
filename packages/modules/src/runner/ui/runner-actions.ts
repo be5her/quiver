@@ -6,6 +6,52 @@ import { isLive, taskState } from './runner-format';
 type TaskRef = Pick<RunnerTask, 'id' | 'name'>;
 export type TaskView = 'output' | 'settings';
 
+/** The workspace an action began in, and the tabs that go with it. */
+export interface Place {
+  scope: string;
+  workspaceId: string | null;
+}
+
+/** Something to pick by name in the palette's dialogs: `text` is what else of it typing finds. */
+interface Pickable {
+  id: string;
+  name: string;
+  text: string;
+}
+
+/**
+ * Pick one of the items from the list, or type part of its name (the hint lists what matches, and a single match wins
+ * over the list). Null when cancelled.
+ */
+export async function pickByName<T extends Pickable>(dialogs: Dialogs, items: T[], what: 'task' | 'script', mode: 'run' | 'open'): Promise<T | null> {
+  const matches = (text: string) => {
+    const needle = text.trim().toLowerCase();
+    return needle ? items.filter((t) => t.name.toLowerCase().includes(needle) || t.text.toLowerCase().includes(needle)) : [];
+  };
+  const verb = mode === 'run' ? 'Run' : 'Open';
+  const answer = await dialogs.promptWithChoice({
+    title: `${verb} ${what}`,
+    label: 'Name',
+    placeholder: 'Type to filter, or pick below',
+    confirmLabel: verb,
+    choice: {
+      label: what === 'task' ? 'Task' : 'Script',
+      options: items.map((t) => ({ value: t.id, label: t.name })),
+      defaultValue: items[0].id,
+      hint: (text) => {
+        if (!text.trim()) return null;
+        const found = matches(text);
+        if (!found.length) return `No match; the ${what} picked below is used`;
+        return found.length === 1 ? `→ ${found[0].name}` : found.slice(0, 4).map((t) => t.name).join(', ') + (found.length > 4 ? ` +${found.length - 4}` : '');
+      },
+    },
+  });
+  if (!answer) return null;
+  const found = matches(answer.value);
+  const exact = found.find((t) => t.name.toLowerCase() === answer.value.trim().toLowerCase());
+  return exact ?? (found.length === 1 ? found[0] : items.find((t) => t.id === answer.choice)) ?? null;
+}
+
 /** Opens task tabs, starts and stops tasks, saves discovered scripts; deleting a task asks first. */
 @Service()
 export class RunnerActions {
@@ -23,7 +69,7 @@ export class RunnerActions {
    * The workspace on screen, taken before a command is awaited: the user may switch to another checkout of the project
    * meanwhile, which shares task ids, and the command and the tabs it opens belong to the one it started in.
    */
-  private here(): { scope: string; workspaceId: string | null } {
+  here(): Place {
     return { scope: this.scope(), workspaceId: untracked(this.app.activeWorkspaceId) };
   }
 
@@ -36,9 +82,9 @@ export class RunnerActions {
 
   /** Ask for the command, save the task and open its settings for the rest. */
   async createTask(): Promise<void> {
+    const { scope, workspaceId } = this.here();
     const command = await this.dialogs.prompt({ title: 'New task', label: 'Command', placeholder: 'npm run dev', confirmLabel: 'Create' });
     if (!command?.trim()) return;
-    const { scope, workspaceId } = this.here();
     try {
       const created = await this.host.invoke<RunnerTask>('runner.task.save', { task: { command: command.trim() } }, workspaceId);
       this.openTask(created, 'settings', scope);
@@ -58,16 +104,18 @@ export class RunnerActions {
   }
 
   async stop(task: TaskRef): Promise<void> {
+    const { workspaceId } = this.here();
     try {
-      await this.host.invoke('runner.proc.stop', { taskId: task.id });
+      await this.host.invoke('runner.proc.stop', { taskId: task.id }, workspaceId);
     } catch (err) {
       this.toasts.error(err);
     }
   }
 
   async restart(task: TaskRef): Promise<void> {
+    const { workspaceId } = this.here();
     try {
-      await this.host.invoke('runner.proc.restart', { taskId: task.id });
+      await this.host.invoke('runner.proc.restart', { taskId: task.id }, workspaceId);
     } catch (err) {
       this.toasts.error(err);
     }
@@ -93,6 +141,7 @@ export class RunnerActions {
   }
 
   async deleteTask(task: TaskRef, running: boolean): Promise<boolean> {
+    const { scope, workspaceId } = this.here();
     if (
       !(await this.dialogs.confirm({
         title: `Delete task "${task.name}"?`,
@@ -102,7 +151,6 @@ export class RunnerActions {
       }))
     )
       return false;
-    const { scope, workspaceId } = this.here();
     try {
       await this.host.invoke('runner.task.delete', { id: task.id }, workspaceId);
       this.tabs.closeWhere(scope, (t) => t.type === 'runner.task' && t.data?.['id'] === task.id);
@@ -145,10 +193,7 @@ export class RunnerActions {
     }
   }
 
-  /**
-   * The palette's "Run task" and "Open task": pick a saved task from the list, or type part of its name (the hint
-   * lists what matches, and a single match wins over the list).
-   */
+  /** The palette's "Run task" and "Open task". */
   async pickTask(mode: 'run' | 'open'): Promise<void> {
     const { scope, workspaceId } = this.here();
     try {
@@ -158,31 +203,7 @@ export class RunnerActions {
         this.toasts.notify('No saved task yet: save one from the Runner sidebar');
         return;
       }
-      const matches = (text: string) => {
-        const needle = text.trim().toLowerCase();
-        return needle ? tasks.filter((t) => t.name.toLowerCase().includes(needle) || t.command.toLowerCase().includes(needle)) : [];
-      };
-      const answer = await this.dialogs.promptWithChoice({
-        title: mode === 'run' ? 'Run task' : 'Open task',
-        label: 'Name',
-        placeholder: 'Type to filter, or pick below',
-        confirmLabel: mode === 'run' ? 'Run' : 'Open',
-        choice: {
-          label: 'Task',
-          options: tasks.map((t) => ({ value: t.id, label: t.name })),
-          defaultValue: tasks[0].id,
-          hint: (text) => {
-            if (!text.trim()) return null;
-            const found = matches(text);
-            if (!found.length) return 'No match; the task picked below is used';
-            return found.length === 1 ? `→ ${found[0].name}` : found.slice(0, 4).map((t) => t.name).join(', ') + (found.length > 4 ? ` +${found.length - 4}` : '');
-          },
-        },
-      });
-      if (!answer) return;
-      const found = matches(answer.value);
-      const exact = found.find((t) => t.name.toLowerCase() === answer.value.trim().toLowerCase());
-      const task = exact ?? (found.length === 1 ? found[0] : tasks.find((t) => t.id === answer.choice));
+      const task = await pickByName(this.dialogs, tasks.map((t) => ({ ...t, text: t.command })), 'task', mode);
       if (!task) return;
       if (mode === 'run') {
         await this.host.invoke('runner.proc.start', { taskId: task.id }, workspaceId);

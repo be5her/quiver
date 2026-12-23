@@ -1,15 +1,16 @@
 import { Component, computed, inject } from '@angular/core';
-import type { RunnerDiscoveredRow, RunnerProcInfo, RunnerTask } from '@quiver/core';
+import { scriptRef, type RunnerDiscoveredRow, type RunnerProcInfo, type RunnerScriptRow, type RunnerTask } from '@quiver/core';
 import { Button, ContextMenu, Icon, IconButton, SectionHeader, Spinner, TreeState, invokeResource } from '@quiver/ui';
 import { BookmarkPlus, Check, ChevronDown, ChevronRight, Ellipsis, Play, Plus, RefreshCw, RotateCw, Square, SquareX } from 'lucide';
 import { DbRow } from '../../db/ui/db-row';
 import { RunnerActions } from './runner-actions';
 import { injectRunnerChanged } from './runner-events';
-import { SOURCE_BADGE, STATE_LABEL, isLive, stateDot, taskState, type TaskState } from './runner-format';
+import { SCRIPT_LANGUAGE, SOURCE_BADGE, STATE_LABEL, isLive, stateDot, taskState, type TaskState } from './runner-format';
+import { ScriptActions } from './script-actions';
 
 const DISCOVERED_KEY = 'runner/discovered';
 
-/** The saved tasks with their state and Start, Stop and Restart, then the scripts the project defines. */
+/** The saved tasks with their state and Start, Stop and Restart, the scripts written here, then what the project defines. */
 @Component({
   selector: 'q-runner-sidebar',
   imports: [Button, DbRow, Icon, IconButton, SectionHeader, Spinner],
@@ -56,6 +57,39 @@ const DISCOVERED_KEY = 'runner/discovered';
       <p class="px-3 py-2 text-xs text-danger">{{ error.message }}</p>
     }
 
+    <q-section-header title="Scripts" class="mt-2">
+      <button qIconButton label="New script" size="sm" data-testid="runner-new-script" (click)="scriptActions.create()"><svg [qIcon]="icons.Plus" class="size-3.5"></svg></button>
+    </q-section-header>
+    @for (s of scripts.value() ?? []; track s.id) {
+      @let state = stateOf(ref(s.id));
+      <div
+        qDbRow
+        [label]="s.name"
+        [hint]="state === 'stopped' ? '' : label[state].toLowerCase()"
+        data-testid="runner-script-row"
+        [attr.data-id]="s.id"
+        [attr.data-state]="state"
+        (click)="scriptActions.open(s)"
+        (keydown.enter)="scriptActions.open(s)"
+        (contextmenu)="scriptMenu($event, s)"
+      >
+        <span rowPrefix class="size-2 rounded-full shrink-0 mx-0.5" [class]="dot(state)" [attr.title]="label[state]"></span>
+        <span rowBadge class="text-[9px] font-bold text-muted shrink-0" [attr.title]="language[s.language].label">{{ language[s.language].badge }}</span>
+        @if (live(state)) {
+          <button qIconButton label="Stop" size="sm" data-testid="runner-script-stop" (click)="act($event, () => scriptActions.stop(s))"><svg [qIcon]="icons.Square" class="size-3.5"></svg></button>
+        } @else {
+          <button qIconButton label="Run" size="sm" data-testid="runner-script-run" (click)="act($event, () => scriptActions.run(s))"><svg [qIcon]="icons.Play" class="size-3.5"></svg></button>
+        }
+        <button qIconButton label="More actions" size="sm" data-testid="runner-script-menu" (click)="scriptMenu($event, s)"><svg [qIcon]="icons.Ellipsis" class="size-3.5"></svg></button>
+      </div>
+    }
+    @if (scripts.value()?.length === 0) {
+      <p class="px-3 py-1 text-xs text-muted" data-testid="runner-scripts-empty">Small Python, JavaScript or other scripts, written here and saved with the project.</p>
+    }
+    @if (scripts.error(); as error) {
+      <p class="px-3 py-2 text-xs text-danger">{{ error.message }}</p>
+    }
+
     <q-section-header class="mt-2 cursor-pointer select-none" data-testid="runner-discovered-header" (click)="toggleDiscovered()">
       <span sectionTitle class="flex items-center gap-1 -ml-1"><svg [qIcon]="discoveredOpen() ? icons.ChevronDown : icons.ChevronRight" class="size-3.5"></svg>Discovered</span>
       <button qIconButton label="Look again" size="sm" (click)="refreshDiscovered($event)"><svg [qIcon]="icons.RefreshCw" class="size-3.5"></svg></button>
@@ -90,14 +124,18 @@ export class RunnerSidebar {
   private readonly tree = inject(TreeState);
   private readonly contextMenu = inject(ContextMenu);
   protected readonly actions = inject(RunnerActions);
+  protected readonly scriptActions = inject(ScriptActions);
 
   protected readonly icons = { BookmarkPlus, Check, ChevronDown, ChevronRight, Ellipsis, Play, Plus, RefreshCw, RotateCw, Square, SquareX };
   protected readonly label = STATE_LABEL;
   protected readonly badge = SOURCE_BADGE;
+  protected readonly language = SCRIPT_LANGUAGE;
+  protected readonly ref = scriptRef;
   protected readonly dot = stateDot;
   protected readonly live = isLive;
 
   protected readonly tasks = invokeResource<RunnerTask[]>('runner.task.list', () => ({}), { refreshOn: ['runner'] });
+  protected readonly scripts = invokeResource<RunnerScriptRow[]>('runner.script.list', () => ({}), { refreshOn: ['runner-scripts'] });
   protected readonly procs = invokeResource<RunnerProcInfo[]>('runner.proc.list', () => ({}));
   /** Open unless closed, so the scripts show the first time the panel opens. */
   protected readonly discoveredOpen = computed(() => !this.tree.isExpanded(`${DISCOVERED_KEY}:closed`));
@@ -136,6 +174,10 @@ export class RunnerSidebar {
     event.preventDefault();
     event.stopPropagation();
     this.contextMenu.open(event, this.actions.taskMenu(task, this.procByTask().get(task.id)));
+  }
+
+  protected scriptMenu(event: MouseEvent, script: RunnerScriptRow): void {
+    this.contextMenu.open(event, this.scriptActions.menu(script, this.stateOf(scriptRef(script.id))));
   }
 
   protected toggleDiscovered(): void {

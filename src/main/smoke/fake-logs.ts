@@ -17,6 +17,8 @@ export interface FakeLogs {
   readonly entries: FakeLogEntry[];
   /** Add an entry while running, such as one stamped ahead of this machine's clock by a server whose clock runs ahead. */
   add(entry: Omit<FakeLogEntry, 'nanos'>): void;
+  /** Move the entries up to now, as old as they were at the start: a long run would age them out of the view's 15 minutes. */
+  refresh(): void;
   /** The entries in the range that match the filter part of the query, oldest first, as a raw query can come back. */
   select(expr: string, fromMs: number, toMs: number): FakeLogEntry[];
   /** Every field name of the entries with how many have it, the internal ones (`_msg`, `_time`, `_stream_id`) included. */
@@ -30,6 +32,7 @@ export interface FakeLogs {
 const EXACT = /(!?)("(?:[^"\\]|\\.)*"|[\w.]+):="((?:[^"\\]|\\.)*)"/g;
 
 export function createFakeLogs(start: number = Date.now()): FakeLogs {
+  let stamped = start;
   const entries: FakeLogEntry[] = [];
   const add = (entry: Omit<FakeLogEntry, 'nanos'>) => {
     entries.push({ ...entry, nanos: entries.length * 7 });
@@ -64,6 +67,11 @@ export function createFakeLogs(start: number = Date.now()): FakeLogs {
   return {
     entries,
     add,
+    refresh: () => {
+      const now = Date.now();
+      for (const e of entries) e.at += now - stamped;
+      stamped = now;
+    },
     select: (expr, fromMs, toMs) => entries.filter((e) => e.at >= fromMs && e.at <= toMs).filter(matches(expr)),
     fieldNames: (hit) => count(hit.flatMap((e) => ['_msg', '_time', '_stream_id', ...Object.keys(e.fields)])),
     fieldValues: (hit, field) => count(hit.map((e) => e.fields[field] ?? '')),

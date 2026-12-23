@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { autoRunKey, canonicalJson, mockAutoRunSpec, parseAutoRunFile, withStableDynamics } from './auto-run';
+import { autoRunKey, canonicalJson, mockAutoRunSpec, parseAutoRunFile, runnerScriptSpec, withStableDynamics } from './auto-run';
 import { MockServerSchema } from './models/mock';
+import { RunnerScriptSchema } from './models/runner';
 import { resolveDeep } from './variables';
 
 describe('canonicalJson', () => {
@@ -84,5 +85,17 @@ describe('the approvals file', () => {
     expect(kept.approved[item]).toBe(hash);
     expect(JSON.parse(JSON.stringify(kept))).toEqual({ version: 1, approved: { [item]: hash } });
     expect(parseAutoRunFile('nope')).toEqual({ version: 1, approved: {} });
+  });
+});
+
+describe('runnerScriptSpec', () => {
+  const script = RunnerScriptSchema.parse({ id: 's', name: 'a', language: 'custom', interpreter: ['bash'], code: 'echo 1' });
+
+  it('is the same for another name or id, and another for anything that changes what runs', () => {
+    const spec = canonicalJson(runnerScriptSpec(script));
+    expect(canonicalJson(runnerScriptSpec({ ...script, id: 't', name: 'b' }))).toBe(spec);
+    for (const change of [{ language: 'python' as const }, { code: 'echo 2' }, { interpreter: ['sh'] }, { args: ['x'] }, { cwd: 'a' }, { envProfile: 'prod' }, { extension: 'sh' }]) {
+      expect(canonicalJson(runnerScriptSpec({ ...script, ...change }))).not.toBe(spec);
+    }
   });
 });

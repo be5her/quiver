@@ -26,6 +26,8 @@ export * from './dialogs/dialogs';
 export * from './dialogs/dialog-host';
 export * from './context-menu/context-menu';
 export * from './context-menu/context-menu-host';
+export * from './copy-connection/copy-connection';
+export * from './copy-connection/copy-connection-dialog';
 export * from './variables/variables';
 export * from './variables/variable-hover';
 export * from './variables/variable-hover-card';

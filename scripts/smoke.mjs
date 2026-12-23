@@ -11,8 +11,11 @@
 //   npm run smoke -- --list             the parts and what each covers
 //
 // Builds what changed since the last build (scripts/build.mjs), then spreads the parts over several Electron processes.
-// QUIVER_SMOKE_PARTS, QUIVER_SMOKE_SKIP and QUIVER_SMOKE_SHOTS work too, for running Electron directly
-// (QUIVER_SMOKE=1 electron .).
+// Only one smoke runs at a time on this machine: another, from any checkout, waits for it. QUIVER_SMOKE_PARTS,
+// QUIVER_SMOKE_SKIP and QUIVER_SMOKE_SHOTS work too, for running Electron directly (QUIVER_SMOKE=1 electron .).
+//
+// A run that hangs would keep every other one waiting, so it is stopped after QUIVER_SMOKE_TIMEOUT_MIN minutes (45),
+// and one still waiting for its turn after QUIVER_SMOKE_MAX_WAIT_MIN (180) gives up.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -22,39 +25,40 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { build } from './build.mjs';
 import { usePerformanceCores } from './cores.mjs';
+import { takeSmokeLock } from './smoke-lock.mjs';
 
 /**
  * Roughly how many seconds each part takes with its UI checks, to spread them evenly; a part left out counts as
  * DEFAULT_COST. A part with a section in here is spread section by section.
  */
 const COST = {
-  api: 88,
-  db: 37,
-  teleport: 75,
-  'git/local': 15,
-  'git/trust': 7,
-  'git/manage': 47,
-  'git/sync': 38,
-  'git/pr': 22,
-  'git/account': 5,
-  'git/ui': 36,
+  api: 91,
+  db: 50,
+  teleport: 78,
+  'git/local': 18,
+  'git/trust': 5,
+  'git/manage': 53,
+  'git/sync': 42,
+  'git/pr': 19,
+  'git/account': 6,
+  'git/ui': 32,
   'git/blame': 12,
-  'git/conflict': 26,
-  'git/draft': 27,
+  'git/conflict': 31,
+  'git/draft': 21,
   'git/worktrees': 24,
-  'git/tree': 8,
-  queues: 24,
-  runner: 22,
-  mcp: 20,
+  'git/tree': 6,
+  queues: 28,
+  runner: 42,
+  mcp: 22,
   shell: 22,
-  env: 14,
-  metabase: 8,
-  logs: 13,
+  env: 30,
+  metabase: 10,
+  logs: 14,
   realtime: 10,
   mock: 8,
-  tools: 13,
-  cli: 13,
-  todo: 3,
+  tools: 15,
+  cli: 14,
+  todo: 4,
 };
 const DEFAULT_COST = 10;
 
@@ -126,11 +130,63 @@ function fail(message) {
   process.exit(1);
 }
 
+function minutes(name, fallback) {
+  const value = Number(process.env[name] || fallback);
+  if (!(value > 0)) fail(`${name} must be a number of minutes`);
+  return value;
+}
+
+/** The builds and the Electron processes that run now, and the lock while this run has it. */
+const children = new Set();
+let lock = null;
+let ending = false;
+
+const over = (child) => child.exitCode !== null || child.signalCode !== null;
+
+/** End a process with everything it started. */
+function stop(child) {
+  if (!child.pid || over(child)) return;
+  if (process.platform === 'win32') return void spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    child.kill('SIGKILL');
+  }
+}
+
+/** Ends this run: what still runs is stopped before the next smoke is let in. Never returns. */
+async function end(code, message) {
+  if (ending) return new Promise(() => {});
+  ending = true;
+  if (message) console.error(`[smoke] ${message}`);
+  const running = [...children].filter((child) => child.pid && !over(child));
+  const gone = Promise.all(running.map((child) => new Promise((resolve) => child.once('exit', resolve))));
+  running.forEach(stop);
+  await Promise.race([gone, new Promise((resolve) => setTimeout(resolve, 5000))]);
+  await lock?.release();
+  process.exit(code);
+}
+
+const timeoutMin = minutes('QUIVER_SMOKE_TIMEOUT_MIN', 45);
+const maxWaitMin = minutes('QUIVER_SMOKE_MAX_WAIT_MIN', 180);
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => void end(130, `stopped by ${signal}`));
+
+lock = await takeSmokeLock({
+  maxWaitMs: maxWaitMin * 60_000,
+  info: `${root} (${full ? 'every part' : only.length ? only.join(' ') : `all but ${skip.join(' ')}`}, process ${process.pid})`,
+  onWait: (holder) => console.log(`[smoke] waiting for the smoke running in ${holder}`),
+}).catch((err) => fail(err.message));
+setTimeout(() => void end(1, `SMOKE FAILED: still running after ${timeoutMin} min, so it was stopped (QUIVER_SMOKE_TIMEOUT_MIN sets the limit)`), timeoutMin * 60_000).unref();
+
 const seconds = (ms) => `${(ms / 1000).toFixed(1)}s`;
 const began = Date.now();
 const processors = await usePerformanceCores();
 if (processors) console.log(`[smoke] on the performance cores (${processors} of ${os.cpus().length} processors)`);
-await build({ force: rebuild, log: (line) => console.log(`[smoke] ${line}`) }).catch((err) => fail(err.message));
+const track = (child) => {
+  children.add(child);
+  child.once('exit', () => children.delete(child));
+};
+await build({ force: rebuild, log: (line) => console.log(`[smoke] ${line}`), started: track }).catch((err) => end(1, err.message));
 
 if (shots) {
   console.log(`[smoke] screenshots: ${shots}`);
@@ -160,18 +216,10 @@ function spread(parts, count) {
 }
 
 const groups = spread(units, jobs);
-const children = new Set();
 /** The index of the process that runs what failed once more. */
 const AGAIN = 'again';
 /** A process that prints nothing for this long hangs: no check takes that long. */
 const SILENT_MS = 5 * 60_000;
-
-/** End a process with everything it started. */
-function stop(child) {
-  if (process.platform === 'win32') spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-  else child.kill('SIGKILL');
-}
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => (children.forEach((c) => c.kill()), process.exit(1)));
 
 /** One Electron process with some of the parts. Alone it prints as it goes; beside others its output comes in one piece at the end, failures at once. */
 function runGroup(parts, index) {
@@ -179,12 +227,15 @@ function runGroup(parts, index) {
   const began = Date.now();
   const report = path.join(reports, `${index}.json`);
   return new Promise((resolve) => {
-    const child = spawn(require('electron'), ['.'], {
+    // smoke-crash.cjs ends it when the app cannot even load. The channel tells it when this script is gone, even killed, so
+    // it never runs on beside the next smoke.
+    const child = spawn(require('electron'), ['-r', path.join(root, 'scripts', 'smoke-crash.cjs'), '.'], {
       cwd: root,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      detached: process.platform !== 'win32',
       env: { ...env, QUIVER_SMOKE_PARTS: full && groups.length === 1 ? '' : parts.join(','), QUIVER_SMOKE_REPORT: report },
     });
-    children.add(child);
+    track(child);
     const lines = [];
     let done = false;
     const silent = setTimeout(() => {
@@ -197,7 +248,7 @@ function runGroup(parts, index) {
       if (done) return;
       done = true;
       clearTimeout(silent);
-      children.delete(child);
+      if (ending) return;
       if (!alone) console.log(`========== ${parts.join(' ')} (${seconds(Date.now() - began)}) ==========\n${lines.join('\n')}`);
       let result = null;
       try {
@@ -216,6 +267,7 @@ function runGroup(parts, index) {
             finish(null);
             for (const s of [child.stdout, child.stderr]) s.destroy();
             child.unref();
+            child.channel?.unref();
           }, 500);
           return;
         }
@@ -294,4 +346,4 @@ if (groups.length > 1) {
   console.log(failed.length ? `SMOKE FAILED: ${failed.join(', ')}` : `SMOKE PASSED (${passes} checks${full ? '' : `, parts: ${units.join(' ')}`}) in ${seconds(Date.now() - started)}`);
 }
 console.log(`[smoke] total with the build: ${seconds(Date.now() - began)}`);
-process.exitCode = failed.length ? 1 : 0;
+await end(failed.length ? 1 : 0);

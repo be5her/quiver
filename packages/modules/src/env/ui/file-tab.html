@@ -24,6 +24,9 @@
         </select>
       }
       <button qButton size="sm" variant="ghost" [icon]="icons.Upload" [title]="importTitle" (click)="env.importIntoEnvironment(c)">To environment</button>
+      @if (c.kind !== 'example') {
+        <button qButton size="sm" variant="ghost" [icon]="icons.LockKeyhole" title="Copy these keys into a secret set, encrypted on this machine" data-testid="env-to-secrets" (click)="secrets.importFileByName(c)">To secrets</button>
+      }
       <button qIconButton [label]="reveal() ? 'Hide secret values' : 'Reveal secret values'" size="sm" data-testid="env-reveal" [attr.aria-pressed]="reveal()" (click)="reveal.set(!reveal())">
         <svg [qIcon]="reveal() ? icons.EyeOff : icons.Eye" class="size-3.5"></svg>
       </button>

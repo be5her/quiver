@@ -17,7 +17,7 @@ import {
   type RunnerDiscoveredTask,
   type WorkspaceApi,
 } from '@quiver/core';
-import { leavesFolder } from './supervisor';
+import { leavesFolder } from './paths';
 
 // Finds the scripts a project already has: package.json scripts (the root's and its workspace packages'), Makefile
 // targets, justfile recipes and compose services, in the workspace folder and in every workspace package folder.

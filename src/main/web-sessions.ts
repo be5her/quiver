@@ -36,8 +36,13 @@ function titleFor(title: string, url: string): string {
  * or a popup opens; a popup may start at about:blank and nothing else. The title says which origin is shown, set before
  * the first load and on every navigation, and a page cannot change it, so a look-alike page can be told apart.
  */
-function guardWindow(win: BrowserWindow, options: { title: string; url: string; popup: (parent: BrowserWindow, url: string) => BrowserWindowConstructorOptions; onPopupClosed: () => void }): void {
+function guardWindow(
+  win: BrowserWindow,
+  options: { title: string; url: string; popup: (parent: BrowserWindow, url: string) => BrowserWindowConstructorOptions; onPopup: (popup: BrowserWindow) => void; onPopupClosed: () => void },
+): void {
   win.setTitle(titleFor(options.title, options.url));
+  // A page cannot keep its window open: "leave this page?" would be asked by a window that is closing, or that nobody sees.
+  win.webContents.on('will-prevent-unload', (event) => event.preventDefault());
   win.on('page-title-updated', (event) => event.preventDefault());
   const refuse = (event: { preventDefault(): void }, url: string) => {
     if (!isSignInUrl(url)) event.preventDefault();
@@ -59,8 +64,44 @@ function guardWindow(win: BrowserWindow, options: { title: string; url: string; 
   });
   win.webContents.on('did-create-window', (child, details) => {
     guardWindow(child, { ...options, url: details.url });
+    options.onPopup(child);
     child.on('closed', options.onPopupClosed);
   });
+}
+
+/**
+ * How a popup looks, set in full: a page can ask for any window option in the features of `window.open`, and without its
+ * title bar, or too small to read it, a popup would not say which origin it shows. What is set here wins.
+ */
+const POPUP_LOOK: BrowserWindowConstructorOptions = {
+  frame: true,
+  titleBarStyle: 'default',
+  titleBarOverlay: false,
+  transparent: false,
+  opacity: 1,
+  alwaysOnTop: false,
+  fullscreen: false,
+  simpleFullscreen: false,
+  kiosk: false,
+  modal: false,
+  skipTaskbar: false,
+  closable: true,
+  movable: true,
+  resizable: true,
+  focusable: true,
+  type: undefined,
+  minWidth: 360,
+  minHeight: 300,
+  maxWidth: undefined,
+  maxHeight: undefined,
+};
+
+/** Shows the windows opened from this one, and theirs. */
+function showPopups(win: BrowserWindow): void {
+  for (const child of win.getChildWindows()) {
+    child.show();
+    showPopups(child);
+  }
 }
 
 /**
@@ -91,6 +132,17 @@ export class ElectronWebSessions implements WebSessionsApi {
     return ses;
   }
 
+  /** The window a sign-in belongs to: the app's own in front, never another sign-in, which would take it along when it closes. */
+  private appWindow(): BrowserWindow | undefined {
+    let win = BrowserWindow.getFocusedWindow();
+    for (;;) {
+      if (!win || [...this.pending.values()].some((open) => open.win === win)) return undefined;
+      const above = win.getParentWindow();
+      if (!above) return win;
+      win = above;
+    }
+  }
+
   signIn(options: WebSignInOptions): Promise<boolean> {
     const open = this.pending.get(options.partition);
     if (open && !open.win.isDestroyed()) {
@@ -105,7 +157,7 @@ export class ElectronWebSessions implements WebSessionsApi {
     if (!isSignInUrl(options.url)) {
       return Promise.reject(new QuiverError('INVALID_INPUT', SIGN_IN_URL_REFUSED, { url: options.url, reason: 'sign-in-not-https' }));
     }
-    const parent = BrowserWindow.getFocusedWindow() ?? undefined;
+    const parent = this.appWindow();
     const webPreferences = { session: this.get(options.partition), sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false };
     const win = new BrowserWindow({
       width: 520,
@@ -118,9 +170,18 @@ export class ElectronWebSessions implements WebSessionsApi {
       webPreferences,
     });
     // A hidden-first window shows only when the sign-in waits for the user (see `reveal`).
-    if (this.options.show && !options.reveal) win.once('ready-to-show', () => win.show());
+    // One that is over before its page painted (cancelled at once) no longer shows.
+    if (this.options.show && !options.reveal) {
+      win.once('ready-to-show', () => {
+        if (!win.isDestroyed() && this.pending.get(options.partition)?.win === win) win.show();
+      });
+    }
+    // A popup the page opened while hidden is shown with it, or the page would wait for a window nobody sees.
+    win.once('show', () => showPopups(win));
 
     const outcome = new Promise<boolean>((resolve, reject) => {
+      const contents = win.webContents;
+      const popups = new Set<BrowserWindow>();
       let settled = false;
       let checking = false;
       let committed = false;
@@ -134,6 +195,8 @@ export class ElectronWebSessions implements WebSessionsApi {
         void this.get(options.partition).cookies.flushStore().catch(() => {});
         if (error) reject(error);
         else resolve(ok);
+        // Its popups go with it; not every system closes them with their parent.
+        for (const popup of popups) if (!popup.isDestroyed()) popup.destroy();
         // A hidden-first window nobody saw is destroyed, not closed: its page cannot veto that with beforeunload and leave
         // an invisible window behind. A window the user saw closes normally, letting its page finish what it was doing.
         if (!win.isDestroyed()) {
@@ -169,7 +232,7 @@ export class ElectronWebSessions implements WebSessionsApi {
         if (!options.reveal || revealed || settled) return;
         if (revealTimer) clearTimeout(revealTimer);
         revealTimer = setTimeout(() => {
-            if (settled || win.isDestroyed()) return;
+            if (settled || win.isDestroyed() || contents.isDestroyed()) return;
             const reveal = options.reveal!;
             let allowed = false;
             try {
@@ -182,8 +245,6 @@ export class ElectronWebSessions implements WebSessionsApi {
             if (this.options.show) {
               win.show();
               win.focus();
-              // A popup the page opened while hidden is shown with it, or the page would wait for a window nobody sees.
-              for (const child of win.getChildWindows()) child.show();
             }
             try {
               reveal.onReveal?.();
@@ -200,9 +261,16 @@ export class ElectronWebSessions implements WebSessionsApi {
       guardWindow(win, {
         title: options.title,
         url: options.url,
-        popup: (opener, url) => ({ parent: opener, title: titleFor(options.title, url), show: this.options.show && opener.isVisible(), autoHideMenuBar: true, icon: process.platform === 'darwin' ? undefined : iconPath, webPreferences }),
+        popup: (opener, url) => ({ ...POPUP_LOOK, parent: opener, title: titleFor(options.title, url), show: this.options.show && opener.isVisible(), autoHideMenuBar: true, icon: process.platform === 'darwin' ? undefined : iconPath, webPreferences }),
+        onPopup: (popup) => {
+          popups.add(popup);
+          popup.once('closed', () => popups.delete(popup));
+        },
         // A popup that signs the page in without the page navigating (a posted message) is still noticed.
-        onPopupClosed: () => void check(win.isDestroyed() ? '' : win.webContents.getURL()),
+        // Popups also close because this window does, and then its page is gone before the window says it is destroyed.
+        onPopupClosed: () => {
+          if (!settled && !contents.isDestroyed()) void check(contents.getURL());
+        },
       });
       win.webContents.on('did-navigate', (_event, url) => {
         committed = true;
@@ -214,12 +282,9 @@ export class ElectronWebSessions implements WebSessionsApi {
         win.webContents.on('did-stop-loading', () => armReveal(idleMs));
       }
       win.webContents.on('did-navigate-in-page', (_event, url, isMainFrame) => isMainFrame && void check(url));
-      // A page can still report that it finished while its window closes, and by then there is nothing left to ask.
-      const page = win.webContents;
-      const checkPage = () => {
-        if (!settled && !page.isDestroyed()) void check(page.getURL());
-      };
-      page.on('did-finish-load', checkPage);
+      win.webContents.on('did-finish-load', () => {
+        if (!contents.isDestroyed()) void check(contents.getURL());
+      });
       win.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
         // Only an address that never loads is an error; -3 is an aborted load, which redirects produce.
         if (isMainFrame && !committed && code !== -3) settle(false, new Error(`Could not open ${url}: ${description}`));
@@ -227,8 +292,8 @@ export class ElectronWebSessions implements WebSessionsApi {
       // A sign-in that finishes without a navigation this window sees (a single-page app that only
       // swaps its view, a popup that posted back) is caught by looking again every couple of seconds.
       const poll = setInterval(() => {
-        if (settled || win.isDestroyed()) return clearInterval(poll);
-        if (committed) checkPage();
+        if (settled || win.isDestroyed() || contents.isDestroyed()) return clearInterval(poll);
+        if (committed) void check(contents.getURL());
       }, 2000);
       void win.loadURL(options.url).catch(() => {});
     });

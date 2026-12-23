@@ -27,6 +27,7 @@ import {
 import { JWT_ALGORITHMS, jwtParts, verifyJwt } from '@quiver/core/node';
 import { z } from 'zod';
 import { netScanCancel, netScanInterfaces, netScanRun } from './net-scan';
+import { randomString } from './random-string';
 
 function parseJson(text: string): unknown {
   try {
@@ -434,5 +435,5 @@ const dnsLookup = defineCommand({
 
 export const toolsModule = defineModule({
   id: 'tools',
-  commands: [jsonFormat, jsonMinify, base64Encode, base64Decode, urlEncode, urlDecode, jwtDecode, jwtVerify, uuidGenerate, hashDigest, timestampConvert, qrEncode, dnsLookup, netScanInterfaces, netScanRun, netScanCancel],
+  commands: [jsonFormat, jsonMinify, base64Encode, base64Decode, urlEncode, urlDecode, jwtDecode, jwtVerify, uuidGenerate, randomString, hashDigest, timestampConvert, qrEncode, dnsLookup, netScanInterfaces, netScanRun, netScanCancel],
 });

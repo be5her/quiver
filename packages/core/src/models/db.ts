@@ -297,7 +297,17 @@ export interface DbQueryResult {
   message: string | null;
 }
 
+/** The levels above a table as really connected to, with the defaults and `{{variables}}` of the connection filled in. */
+export interface DbTableLocation {
+  /** The MySQL database, the PostgreSQL database (not the schema), or an attached SQLite database; null for SQLite's main file. */
+  database: string | null;
+  /** The PostgreSQL schema; null for the other engines. */
+  schema: string | null;
+}
+
 export interface DbTableRows {
+  /** Where these rows were read from. */
+  location: DbTableLocation;
   columns: DbResultColumn[];
   rows: unknown[][];
   total: number | null;

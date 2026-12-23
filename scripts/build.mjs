@@ -70,14 +70,15 @@ function unchanged(target, inputs) {
   }
 }
 
-async function buildTarget(target, force, log) {
-  const started = Date.now();
+async function buildTarget(target, force, log, started) {
+  const began = Date.now();
   // Read before building: a source edited meanwhile makes the next run build again.
   const inputs = fingerprint(target.inputs);
   if (!force && unchanged(target, inputs)) return log(`${target.label}: skipped, nothing it is built from changed since the last build`);
   const lines = [];
   const code = await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, target.command(), { cwd: target.cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, target.command(), { cwd: target.cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: Boolean(started) && process.platform !== 'win32' });
+    started?.(child);
     child.stdout.on('data', (chunk) => lines.push(chunk));
     child.stderr.on('data', (chunk) => lines.push(chunk));
     child.on('error', reject);
@@ -88,11 +89,12 @@ async function buildTarget(target, force, log) {
   if (code !== 0) throw new Error(`${target.label} failed`);
   mkdirSync(stamps, { recursive: true });
   writeFileSync(path.join(stamps, `${target.name}.json`), JSON.stringify({ inputs, outputs: fingerprint(target.outputs) }));
-  log(`${target.label}: ${((Date.now() - started) / 1000).toFixed(1)}s`);
+  log(`${target.label}: ${((Date.now() - began) / 1000).toFixed(1)}s`);
 }
 
-export async function build({ force = false, log = console.log } = {}) {
-  const results = await Promise.allSettled(TARGETS.map((target) => buildTarget(target, force, log)));
+/** `started` gets each process a build runs in, for a caller that stops them itself; outside Windows each then leads a group of its own. */
+export async function build({ force = false, log = console.log, started } = {}) {
+  const results = await Promise.allSettled(TARGETS.map((target) => buildTarget(target, force, log, started)));
   const failed = results.filter((r) => r.status === 'rejected');
   if (failed.length) throw new Error(failed.map((r) => r.reason.message).join(', '));
 }

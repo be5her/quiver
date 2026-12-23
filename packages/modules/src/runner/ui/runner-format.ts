@@ -1,21 +1,26 @@
-import type { RunnerDiscoveredTask, RunnerProcInfo } from '@quiver/core';
+import { scriptIdOf, type RunnerDiscoveredTask, type RunnerProcInfo, type RunnerScriptLanguage } from '@quiver/core';
 
-/** What the panel shows for a task: its run's state, or stopped when it has not run or has exited. */
-export type TaskState = 'stopped' | 'starting' | 'ready' | 'running' | 'stopping' | 'crashed' | 'restarting';
+/**
+ * What the panel shows for a task or script: its run's state, or stopped when it has not run or has exited. A script
+ * that came to its end by itself, with code 0, is finished.
+ */
+export type TaskState = 'stopped' | 'finished' | 'starting' | 'ready' | 'running' | 'stopping' | 'crashed' | 'restarting';
 
 export function taskState(proc: RunnerProcInfo | undefined): TaskState {
   if (!proc) return 'stopped';
   if (proc.restartAt) return 'restarting';
-  return proc.state === 'exited' ? 'stopped' : proc.state;
+  if (proc.state !== 'exited') return proc.state;
+  return scriptIdOf(proc.taskId) !== null && proc.exitCode === 0 && !proc.stopped ? 'finished' : 'stopped';
 }
 
 /** Whether the task has a process (or a restart pending), so Stop applies rather than Start. */
 export function isLive(state: TaskState): boolean {
-  return state !== 'stopped' && state !== 'crashed';
+  return state !== 'stopped' && state !== 'finished' && state !== 'crashed';
 }
 
 export const STATE_LABEL: Record<TaskState, string> = {
   stopped: 'Stopped',
+  finished: 'Finished',
   starting: 'Starting',
   ready: 'Ready',
   running: 'Running',
@@ -24,7 +29,7 @@ export const STATE_LABEL: Record<TaskState, string> = {
   restarting: 'Restarting',
 };
 
-/** The dot's colour; starting and restarting pulse. */
+/** The dot's colour; starting and restarting pulse, and a finished script's is an outline. */
 export function stateDot(state: TaskState): string {
   switch (state) {
     case 'ready':
@@ -37,12 +42,20 @@ export function stateDot(state: TaskState): string {
       return 'bg-warning';
     case 'crashed':
       return 'bg-danger';
+    case 'finished':
+      return 'border-[1.5px] border-success';
     default:
       return 'bg-muted/50';
   }
 }
 
 export const SOURCE_BADGE: Record<RunnerDiscoveredTask['source'], string> = { npm: 'NPM', make: 'MAKE', just: 'JUST', compose: 'DC' };
+
+export const SCRIPT_LANGUAGE: Record<RunnerScriptLanguage, { label: string; badge: string }> = {
+  javascript: { label: 'JavaScript', badge: 'JS' },
+  python: { label: 'Python', badge: 'PY' },
+  custom: { label: 'Custom', badge: 'CMD' },
+};
 
 /** `1h 02m`, `3m 05s`, `12s`. */
 export function formatUptime(ms: number): string {

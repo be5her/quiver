@@ -7,8 +7,8 @@ import { TLSSocket } from 'node:tls';
  * public alone by default) as plain queries, and the catalog queries behind db.schema.table as prepared ones, about one
  * table, whichever is asked for. `missing` databases answer 3D000 (does not exist), `denied` ones 42501. Columns carry
  * the type a real server gives them: `array_agg` of a `name` column is `name[]` unless cast, which pg leaves as the
- * text `{a,b}`. A table's rows (db.table.rows: `SELECT * FROM …`, its COUNT and its estimate) come back only as prepared
- * statements, the way a real server refuses more than one statement in one. `seen.queries` has every query with the
+ * text `{a,b}`. A table's rows (db.table.rows: `SELECT * FROM …`, its estimate and, with a filter, its COUNT) come back
+ * only as prepared statements, the way a real server refuses more than one statement in one. `seen.queries` has every query with the
  * protocol it came by: `simple` (Query, any number of statements) or `extended` (Parse, exactly one). With `tls` (a key
  * and certificate) an SSLRequest is answered `S` and the rest runs over TLS; `seen.tls` counts those handshakes begun.
  * Without it the SSLRequest is answered `N`.
@@ -92,8 +92,10 @@ export async function startFakePostgres(options: { password: string; databases: 
         ['items_order_fk', 'public', 'items', 'public', 'orders', '{tenant_id,order_id}', '{tenant_id,id}', 'f'],
       ]);
     }
+    // The tables of any schema: that one.
+    if (/^SELECT c\.relname, c\.relkind, c\.reltuples FROM pg_class/.test(sql)) return resultSet([['relname', NAME], ['relkind', CHAR], ['reltuples', TEXT]], [['orders', 'r', '2']]);
     // A table's rows: two of them, one matching any filter (the fake does not evaluate it).
-    if (/^SELECT \* FROM /.test(sql)) return resultSet([['id', TEXT], ['name', TEXT]], [['1', 'Ada']]);
+    if (/^SELECT \* FROM /.test(sql)) return resultSet([['tenant_id', TEXT], ['id', TEXT], ['name', TEXT]], [['7', '1', 'Ada']]);
     if (/^SELECT COUNT\(\*\) FROM /.test(sql)) return resultSet([['count', TEXT]], [['1']]);
     if (/^SELECT reltuples FROM pg_class/.test(sql)) return resultSet([['reltuples', TEXT]], [['2']]);
     return null;
@@ -153,6 +155,8 @@ export async function startFakePostgres(options: { password: string; databases: 
         if (/FROM pg_type/.test(sql)) return void io.write(Buffer.concat([resultSet([['oid', TEXT], ['typname', TEXT]], [['25', 'text']]), ready]));
         if (/pg_database/.test(sql)) return void io.write(rows('datname', options.databases));
         if (/FROM pg_namespace/.test(sql)) return void io.write(rows('nspname', options.schemas ?? ['public']));
+        // The count of a whole table holds no text of the user's, so it comes as a plain query.
+        if (/^SELECT COUNT\(\*\) FROM "[^"]+"\."[^"]+"$/.test(sql)) return void io.write(Buffer.concat([catalog(sql)!, ready]));
         if (/version\(\)/.test(sql)) return void io.write(rows('version', ['PostgreSQL 16.0-fake']));
         return void io.write(Buffer.concat([failure('42601', `The fake does not know: ${sql}`), ready]));
       }

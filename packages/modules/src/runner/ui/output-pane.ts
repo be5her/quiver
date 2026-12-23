@@ -64,7 +64,7 @@ interface ShownLine {
     </div>
     <form class="flex items-center gap-2 px-3 h-10 border-t border-edge shrink-0" (submit)="send($event)">
       <span class="font-mono text-xs text-muted select-none">stdin</span>
-      <input qInput class="h-7 text-xs font-mono flex-1" [placeholder]="live() ? 'Type a line and press Enter' : 'The task is not running'" aria-label="Send a line to the process" [disabled]="!live()" [value]="stdin()" (input)="typedStdin($event)" data-testid="runner-stdin" />
+      <input qInput class="h-7 text-xs font-mono flex-1" [placeholder]="live() ? 'Type a line and press Enter' : 'The ' + what() + ' is not running'" aria-label="Send a line to the process" [disabled]="!live()" [value]="stdin()" (input)="typedStdin($event)" data-testid="runner-stdin" />
       <button qButton size="sm" variant="ghost" type="submit" [icon]="icons.CornerDownLeft" [disabled]="!live() || sending()" data-testid="runner-stdin-send">Send</button>
     </form>
   `,
@@ -75,6 +75,8 @@ export class RunnerOutput {
   private readonly toasts = inject(Toasts);
 
   readonly taskId = input.required<string>();
+  /** What it is called in the texts shown before and after a run. */
+  readonly what = input<'task' | 'script'>('task');
   /** Whether the task has a process to write to. */
   readonly live = input(false);
 
@@ -99,7 +101,7 @@ export class RunnerOutput {
   protected readonly empty = computed(() => {
     const s = this.readState();
     if (s === 'loading') return 'Reading…';
-    if (s === 'none') return 'Not started yet. Start the task to see its output here.';
+    if (s === 'none') return this.what() === 'script' ? 'Not run yet. Run the script to see its output here.' : 'Not started yet. Start the task to see its output here.';
     if (s === 'read') return this.live() ? 'Nothing printed yet.' : 'No output on screen.';
     return s;
   });

@@ -477,3 +477,55 @@ describe('CommandRegistry and what agents read', () => {
     await expect(registry.execute('test.bare', {}, { caller: 'ui', host: fakeHost() })).rejects.toMatchObject({ message: 'nothing at https://h.test/?api_key=kkkk2222' });
   });
 });
+
+describe('what an approval says about a call', () => {
+  const thing = (read: () => string) =>
+    defineCommand({
+      id: 'test.start',
+      title: 'Start',
+      description: 'starts something saved',
+      scope: 'global',
+      mutating: true,
+      input: z.object({ id: z.string() }),
+      about: async ({ id }) => {
+        if (id === 'missing') throw new QuiverError('NOT_FOUND', 'nothing');
+        return { title: `Script "${id}"`, facts: [], code: read() };
+      },
+      handler: async () => 'started',
+    });
+  const call = async (id: string, read: () => string) => {
+    const asked: ApprovalRequest[] = [];
+    const registry = new CommandRegistry();
+    registry.register('test', thing(read));
+    const host = fakeHost({ permissions: { mode: 'ask', rules: [] } }, (request) => {
+      asked.push(request);
+      return { approved: true, how: 'once' };
+    });
+    const result = await registry.execute('test.start', { id }, { caller: 'mcp', host }).then(String, (err: QuiverError) => `${err.message} ${JSON.stringify(err.details)}`);
+    return { asked, result };
+  };
+
+  it('is what the command says, or nothing when it cannot tell', async () => {
+    const { asked, result } = await call('a', () => 'print(1)');
+    expect(result).toBe('started');
+    expect(asked[0].about).toEqual({ title: 'Script "a"', facts: [], code: 'print(1)' });
+    const missing = await call('missing', () => '');
+    expect(missing.result).toBe('started');
+    expect(missing.asked[0]).not.toHaveProperty('about');
+  });
+
+  it('must still hold once the user answered', async () => {
+    let n = 0;
+    const { result } = await call('a', () => `print(${n++})`);
+    expect(result).toMatch(/changed while the call waited.*"reason":"changed"/);
+    // Nothing was saved under that id when the user was asked, and something is now.
+    let asked = false;
+    const late = await call('late', () => {
+      if (asked) return 'print(1)';
+      asked = true;
+      throw new QuiverError('NOT_FOUND', 'nothing');
+    });
+    expect(late.asked[0]).not.toHaveProperty('about');
+    expect(late.result).toMatch(/changed while the call waited.*"reason":"changed"/);
+  });
+});

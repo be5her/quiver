@@ -47,7 +47,8 @@ import {
   serverVersion,
 } from './client';
 import { exportPath } from '../api/paths';
-import { assertTargetUnchanged, bindSecret, forgetSecret } from '../secret-binding';
+import { copyConnectionCommand } from '../copy-connection';
+import { assertSecretBound, assertTargetUnchanged, bindSecret, forgetSecret } from '../secret-binding';
 import { connectionsWithApiKey, hasApiKey, readApiKey, storedKeyIds as readLocalKeys, writeApiKey } from './secrets';
 import { metabaseSessions as sessions } from './sessions';
 
@@ -250,6 +251,31 @@ const connectionDelete = defineCommand({
     }
     keySessions.delete(id);
     return { deleted: true };
+  },
+});
+
+/** A browser sign-in belongs to the address on this machine, so a copy finds it there by itself: only a stored key is copied. */
+const connectionCopy = copyConnectionCommand<MetabaseConnection>({
+  id: 'metabase.connection.copy',
+  title: 'Copy Metabase connection to another workspace',
+  collection: METABASE_COLLECTION,
+  get: getConnection,
+  secret: {
+    kind: 'metabase-secret',
+    what: 'API key',
+    stored: async (w, host, conn) => conn.auth === 'apikey' && hasApiKey(w, host, conn.id),
+    read: async (w, host, conn) => {
+      const key = await readApiKey(w, host, conn.id, conn.name);
+      if (key) await assertSecretBound(host, w, 'metabase-secret', conn.id, metabaseSecretTarget(conn), conn.name, 'API key');
+      return key;
+    },
+    target: async (_w, _host, conn) => {
+      const spec = metabaseSecretTarget(conn);
+      if (!spec) throw new QuiverError('INVALID_INPUT', 'the connection has no address yet');
+      return { spec, address: conn.url };
+    },
+    write: writeApiKey,
+    announce: (host, w, id) => host.emit('metabase.changed', { reason: 'secret', connectionId: id, workspaceId: w.id }),
   },
 });
 
@@ -577,6 +603,7 @@ export const metabaseModule = defineModule({
     connectionGet,
     connectionSave,
     connectionDelete,
+    connectionCopy,
     connectionTest,
     session,
     signIn,

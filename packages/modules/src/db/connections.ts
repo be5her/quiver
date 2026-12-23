@@ -16,12 +16,14 @@ import {
   findVariableSpans,
   textUrlScrubValues,
   isLoginRequiredMessage,
+  isSecretKey,
   newId,
   parseDotenv,
   refuseInsecureForAgent,
   resolveConnectionTemplate,
   resolveTemplate,
   sortDbConnections,
+  usesVariables,
   type DbConnection,
   type DbConnectionSummary,
   type HostApi,
@@ -30,7 +32,7 @@ import {
   withStableDynamics,
 } from '@quiver/core';
 import { resolveProjectPath } from '@quiver/core/node';
-import { agentSecretValues, resolveVariableMap } from '../api/env';
+import { agentSecretValues, getActiveEnvironmentId, resolveVariableMap, secretVariableNames } from '../api/env';
 import { agentPath, realPathOf } from '../api/paths';
 import { readEnvFile } from '../env/files';
 import { assertSecretBound, storedHere } from '../secret-binding';
@@ -129,14 +131,42 @@ export async function getConnection(ws: WorkspaceApi, id: string, host?: HostApi
  * unreadable env files and a `.env` the env module refuses (a link out of the project) count as empty.
  */
 export async function connectionVariables(ws: WorkspaceApi, host: HostApi): Promise<Record<string, string>> {
-  let fromEnvFile: Record<string, string> = {};
-  try {
-    fromEnvFile = dotenvToMap(parseDotenv((await readEnvFile(ws, '.env')) ?? ''));
-  } catch {
-    fromEnvFile = {};
-  }
   const api = await resolveVariableMap(ws, host).catch(() => ({}) as Record<string, string>);
-  return { ...fromEnvFile, ...api };
+  return { ...(await envFileVariables(ws)), ...api };
+}
+
+async function envFileVariables(ws: WorkspaceApi): Promise<Record<string, string>> {
+  try {
+    return dotenvToMap(parseDotenv((await readEnvFile(ws, '.env')) ?? ''));
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * `connectionVariables`, with the names whose value an agent only ever sees masked: a secret API variable, and a
+ * `.env` key the env module masks (`isSecretKey`). Both are read for one environment, so switching it meanwhile cannot
+ * pair one environment's values with another's secrets.
+ */
+async function variablesWithSecrets(ws: WorkspaceApi, host: HostApi): Promise<{ values: Record<string, string>; secret: Set<string> }> {
+  const environmentId = await getActiveEnvironmentId(ws);
+  const fromFile = await envFileVariables(ws);
+  const api = await resolveVariableMap(ws, host, environmentId).catch(() => ({}) as Record<string, string>);
+  // Not to be told which of them are secret: then all of them are.
+  const secret = await secretVariableNames(ws, host, environmentId).catch(() => new Set(Object.keys(api)));
+  for (const [name, value] of Object.entries(fromFile)) if (!(name in api) && isSecretKey(name, value)) secret.add(name);
+  return { values: { ...fromFile, ...api }, secret };
+}
+
+/**
+ * Whether the name of the database a connection opens comes from what agents may not read: a secret variable in its
+ * Database field or, for PostgreSQL without one, what `pg` takes instead: this machine's PGDATABASE, then the user name.
+ */
+export function databaseNameIsSecret(template: Pick<DbConnection, 'kind' | 'database' | 'user'>, resolvedDatabase: string, secret: ReadonlySet<string>, pgDatabase = process.env['PGDATABASE']): boolean {
+  const namesSecret = (field: string) => [...usesVariables(field)].some((name) => secret.has(name));
+  if (template.kind === 'sqlite') return false;
+  if (resolvedDatabase || template.kind !== 'postgres') return namesSecret(template.database);
+  return Boolean(pgDatabase) || namesSecret(template.user);
 }
 
 /** A connection with its `{{variables}}` filled in, as the driver should dial it. */
@@ -402,6 +432,8 @@ interface PooledDriver {
   accessUser: string | null;
   /** The access the driver was opened with, its `{{variables}}` resolved: the cluster and tunnel it really runs on. */
   access: DbConnection['access'];
+  /** The database name it opened with is one agents may not read (`databaseNameIsSecret`), as the variables were then. */
+  secretDatabase: boolean;
   /** Set by `db.transaction begin`, cleared by commit, rollback or a reopen. */
   inTransaction: boolean;
 }
@@ -417,8 +449,9 @@ export class DriverPool {
   /**
    * The pooled driver and its connection (refused to an agent when it accepts any certificate), whose access comes back as the driver was opened with (`{{variables}}`
    * resolved), so a failure on it is explained against the cluster and tunnel it really uses, not the template.
+   * `secretDatabase` also is as it was opened: an agent switching the environment since changes neither.
    */
-  async acquire(ws: WorkspaceApi, host: HostApi, connectionId: string, caller: string): Promise<{ connection: DbConnectionSummary; driver: Driver }> {
+  async acquire(ws: WorkspaceApi, host: HostApi, connectionId: string, caller: string): Promise<{ connection: DbConnectionSummary; driver: Driver; secretDatabase: boolean }> {
     const connection = await getConnection(ws, connectionId);
     // Before a pooled driver is handed out: the pool is shared, so one the user opened must not reach an agent.
     refuseInsecureConnection(caller, connection);
@@ -428,7 +461,7 @@ export class DriverPool {
       // Its tunnel's tsh must not meet an ended certificate: it would log in by itself in the system browser. The pooled
       // access names the cluster the tunnel runs on; the stored one may be a {{variable}} no cluster is known by.
       if (existing.access.type === 'teleport') getTeleport(host).session.assertCertificate(existing.access.proxy);
-      return { connection: { ...connection, access: existing.access }, driver: existing.driver };
+      return { connection: { ...connection, access: existing.access }, driver: existing.driver, secretDatabase: existing.secretDatabase };
     }
     if (existing) {
       pool.delete(connectionId);
@@ -440,7 +473,9 @@ export class DriverPool {
     if (!pending) {
       pending = (async () => {
         const accessUser = connection.access.type === 'direct' || connection.access.type === 'grafana' ? null : key;
-        const resolved = await resolvedConnection(connection, ws, host);
+        const variables = await variablesWithSecrets(ws, host);
+        const resolved = { ...connection, ...resolveConnectionTemplate(connection, variables.values) };
+        const secretDatabase = databaseNameIsSecret(connection, resolved.database, variables.secret);
         // Before any driver: a SQLite file outside the project only opens where the user opened it.
         const sqlite = await sqliteAccess(ws, host, connection, resolved, 'stored');
         // Before any tunnel starts: the CA file is read, and a stored password only goes where it was saved for (the CA's content included).
@@ -454,14 +489,14 @@ export class DriverPool {
           if (accessUser) await releaseAccess(connection, host, accessUser, false);
           throw await explainAccessError(host, resolved, err);
         }
-        const pooled: PooledDriver = { driver, updatedAt: connection.updatedAt, accessUser, access: resolved.access, inTransaction: false };
+        const pooled: PooledDriver = { driver, updatedAt: connection.updatedAt, accessUser, access: resolved.access, secretDatabase, inTransaction: false };
         pool.set(connectionId, pooled);
         return pooled;
       })().finally(() => this.opening.delete(key));
       this.opening.set(key, pending);
     }
     const pooled = await pending;
-    return { connection: { ...connection, access: pooled.access }, driver: pooled.driver };
+    return { connection: { ...connection, access: pooled.access }, driver: pooled.driver, secretDatabase: pooled.secretDatabase };
   }
 
   /** Close the live driver. `immediate` also stops its tunnel now instead of after the grace period. */

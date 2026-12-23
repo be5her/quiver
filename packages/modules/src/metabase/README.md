@@ -25,6 +25,8 @@ For the last two the views offer to open the connection, where the key is set. O
 
 **Exports.** The export menu copies the rows in hand as CSV, JSON or Markdown, or saves every row as CSV, JSON or Excel through Metabase's own export endpoints (`/api/card/:id/query/<format>` for a question, `/api/dataset/<format>` for a native query or a table). Those return every row, up to Metabase's own export limit, formatted as Metabase formats them, and the file goes where the save dialog says.
 
+**Copy to workspace…** in a connection's menu (`metabase.connection.copy`) puts a copy with a new id into another workspace open in Quiver, with a number after its name when that is taken there; with no other one open the item is off and says so. Later changes to one do not reach the other, and the history stays behind. The API key goes along only when its box is ticked: the main process encrypts it again for the other workspace and binds it to the Metabase address, and one not bound to where the connection points here is not copied. The preview the dialog shows carries a fingerprint, which the copy gives back: when the connection or its address changed since, nothing is written (`CONFLICT`), and the key is never copied without one. A browser sign-in is not copied: it belongs to the machine and the Metabase address, so the copy uses the same one.
+
 ## Storage
 
 Connections are committed under `.quiver/metabase-connections/` and hold no secret. API keys are encrypted per machine in `.quiver/local` (`metabase-secrets`) and never committed. A key in that file that was not encrypted on this machine (it came with the project, an archive or another machine) is not used and counts as not stored (`hasApiKey` false), and the connection's session says once that it must be entered again; deleting the connection removes it. The native query history is per machine, under `.quiver/local` (`metabase-history`). Browser sign-ins are Electron session partitions in the app data folder, one per Metabase origin. Views refresh on `metabase.changed` when a session, a key or the history changes.
@@ -55,11 +57,13 @@ Gated:
 - `metabase_connection_delete`, which also clears the key
 - `metabase_history_clear`
 
-The sign-in window shows https only, or plain http on this machine (`127.0.0.1`, `localhost`, `[::1]`): a page navigating, a server redirecting or a popup opening anywhere else is stopped, and the window's title names the origin shown (a page cannot change it). A frame inside the page is held to the same rule, and a download the page starts is cancelled. A browser connection whose address is plain http on the network (a LAN name such as `http://metabase.lan`) is refused for sign-in with INVALID_INPUT saying that sign-in pages must be https, or http on this machine only, as the password and session would cross the network readable; there is no way around it, so use its https address.
+The sign-in window shows https only, or plain http on this machine (`127.0.0.1`, `localhost`, `[::1]`): a page navigating, a server redirecting or a popup opening anywhere else is stopped, and the window's title names the origin shown (a page cannot change it). A frame inside the page is held to the same rule, and a download the page starts is cancelled. A popup always has a title bar and a readable size, whatever the page asks for, and a page cannot keep the window open by asking whether to leave. A browser connection whose address is plain http on the network (a LAN name such as `http://metabase.lan`) is refused for sign-in with INVALID_INPUT saying that sign-in pages must be https, or http on this machine only, as the password and session would cross the network readable; there is no way around it, so use its https address.
 
 Signing in is not a tool: it needs a person at the window, so `metabase.signin` is hidden from MCP and the palette. A call from an agent when nobody is signed in fails with `SIGN_IN_REQUIRED`, and its message tells the agent to ask you to sign in from Quiver's Metabase view. API keys are never returned: `metabase_apikey_set` answers with the connection summary, which says only whether a key is stored (`hasApiKey`).
 
 An API key goes to the connection's own origin only, for anyone's call (fetch keeps `x-api-key` on a redirect to another host): a redirect within the Metabase origin is followed, one to another origin fails with an error naming it and nothing is sent there.
+
+Copying a connection to another workspace (`metabase.connection.copy`) is not available to agents: the command is hidden, so it is no tool, the registry refuses it for an agent whatever the permissions allow, and its handler refuses again. An agent stays in the workspace it is bound to and never moves a secret.
 
 ## Verified by
 
@@ -92,3 +96,5 @@ In the UI, the checks cover:
 The smoke checks are in [`src/main/smoke/parts/metabase.ts`](../../../../src/main/smoke/parts/metabase.ts); `npm run smoke -- metabase` runs them alone, with `--shots` for the UI checks.
 
 An agent's `metabase_export` to an absolute path outside the project, a `..` path or `.quiver` is refused before anything reaches the fake Metabase and before the user is asked; inside the project it writes the file.
+
+Copying to another workspace is checked with what the three connection modules share (`src/main/smoke/copy-connection.ts`): the copy lands under a new id without the secret, the source file is untouched, the secret goes along only when asked with the preview's fingerprint and works there, it is in no project file, answer or agent read, a taken name gets a number, an agent is refused also with every change allowed, and the dialog in both themes, with the menu item off while no other workspace is open. For Metabase also: a browser connection's copy using the same sign-in.

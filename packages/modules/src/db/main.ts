@@ -9,6 +9,7 @@ import {
   DbTableEditSchema,
   EXPORT_EXTENSIONS,
   QuiverError,
+  REDACTED,
   REDIS_ACTIONS,
   REDIS_ACTION_DESCRIPTIONS,
   SQL_ACTIONS,
@@ -47,6 +48,7 @@ import {
   scriptAction,
   scriptIsReadOnly,
   sqliteFileStatement,
+  tableDatabase,
   tableEditsAction,
   tableFilterClause,
   tableFilterIsRead,
@@ -67,6 +69,7 @@ import {
   type DbTableApplyResult,
   type DbTableColumns,
   type DbTableEdit,
+  type DbTableRows,
   type GrafanaRedisDatasource,
   type LogsSession,
   type SavedQuery,
@@ -78,6 +81,7 @@ import {
 import { z } from 'zod';
 import { approveAutoRun, byUser, forgetAutoRun } from '../auto-run';
 import { bindSecret, forgetSecret } from '../secret-binding';
+import { connectionCopy } from './copy';
 import {
   COLLECTIONS,
   DriverPool,
@@ -132,10 +136,10 @@ function acquire(ctx: CommandContext, connectionId: string): ReturnType<DriverPo
 }
 
 /** Acquire the pooled driver and translate tunnel/certificate failures into TELEPORT_LOGIN_REQUIRED. */
-async function withDriver<T>(ctx: CommandContext, connectionId: string, fn: (driver: Driver, connection: DbConnectionSummary) => Promise<T>): Promise<T> {
-  const { connection, driver } = await acquire(ctx, connectionId);
+async function withDriver<T>(ctx: CommandContext, connectionId: string, fn: (driver: Driver, connection: DbConnectionSummary, secretDatabase: boolean) => Promise<T>): Promise<T> {
+  const { connection, driver, secretDatabase } = await acquire(ctx, connectionId);
   try {
-    return await fn(driver, connection);
+    return await fn(driver, connection, secretDatabase);
   } catch (err) {
     throw await explainAccessError(ctx.host, connection, err);
   }
@@ -827,11 +831,17 @@ const schemaSearch = defineCommand({
   },
 });
 
+/**
+ * The pages of rows whose `location.database` an agent may read, noted when they are read: by then it is known what the
+ * driver was opened with, which the connection and its variables may no longer say. One not in here is masked.
+ */
+const readableLocation = new WeakSet<DbTableRows>();
+
 const tableRows = defineCommand({
   id: 'db.table.rows',
   title: 'Browse table rows',
   description:
-    'Pages through a table with optional WHERE filter and ordering. Returns rows as arrays in column order plus the total count. The filter is one condition, as written after WHERE (it goes in parentheses): no semicolons or comments, parentheses balanced. For agents it must only read (no writing function or variable assignment); anything else is refused, run it with db.query.run.',
+    'Pages through a table with optional WHERE filter and ordering. Returns rows as arrays in column order plus the total count, and the location they came from (the database connected to and, for PostgreSQL, the schema; for agents a database name that comes from a secret variable is masked). A SQLite table given without a database is one of the main file. The filter is one condition, as written after WHERE (it goes in parentheses): no semicolons or comments, parentheses balanced. For agents it must only read (no writing function or variable assignment); anything else is refused, run it with db.query.run.',
   scope: 'workspace',
   input: ConnectionIdInput.extend({
     table: SqlName,
@@ -845,8 +855,15 @@ const tableRows = defineCommand({
   beforeApproval: async ({ connectionId, where }, ctx) => refuseAgentFilter(ctx, connectionId, where),
   handler: async (input, ctx) => {
     await refuseAgentFilter(ctx, input.connectionId, input.where);
-    return withDriver(ctx, input.connectionId, (d) => d.tableRows(input.table, input));
+    return withDriver(ctx, input.connectionId, async (d, connection, secretDatabase) => {
+      const rows = await d.tableRows(input.table, input);
+      // On MySQL a database given with the call is the one reported: the agent's own word.
+      if (!secretDatabase || (connection.kind === 'mysql' && input.database)) readableLocation.add(rows);
+      return rows;
+    });
   },
+  // By where the name comes from, not by its text: a secret may be too short to be told apart, or a word that is also in the rows.
+  redact: (rows) => (rows.location.database === null || readableLocation.has(rows) ? rows : { ...rows, location: { ...rows.location, database: REDACTED } }),
 });
 
 const tableApply = defineCommand({
@@ -871,7 +888,9 @@ const tableApply = defineCommand({
     const { connection, driver } = await acquire(ctx, connectionId);
     requireSql(connection);
     const kind = connection.kind as 'mysql' | 'postgres' | 'sqlite';
-    const planned = edits.map((edit) => ({ edit, statement: buildTableEdits(kind, table, database, [edit])[0] ?? null })).filter((p): p is { edit: DbTableEdit; statement: string } => p.statement !== null);
+    // The table its rows were read from (`db.table.rows`), named with its database so nothing else of that name is written to.
+    const target = tableDatabase(kind, database);
+    const planned = edits.map((edit) => ({ edit, statement: buildTableEdits(kind, table, target, [edit])[0] ?? null })).filter((p): p is { edit: DbTableEdit; statement: string } => p.statement !== null);
     const statements = planned.map((p) => p.statement);
     if (preview || !statements.length) return { statements, applied: false, affectedRows: 0, durationMs: 0 };
 
@@ -1285,6 +1304,7 @@ export const dbModule = defineModule({
     connectionSave,
     connectionReorder,
     connectionDelete,
+    connectionCopy,
     connectionTest,
     connectionDatabases,
     connectionDisconnect,

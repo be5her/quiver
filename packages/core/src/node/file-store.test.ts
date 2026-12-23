@@ -216,6 +216,42 @@ describe('FileStore reads', () => {
   });
 });
 
+describe('FileStore on Windows locks', () => {
+  const locked = (times: number) => {
+    let left = times;
+    return () => (left-- > 0 ? Object.assign(new Error('held'), { code: 'EBUSY' }) : null);
+  };
+
+  it('tries a read and a rename again while another process holds the file', async () => {
+    const { store } = await tempStore();
+    const { rename, readFile } = fs;
+    const [renameHeld, readHeld] = [locked(2), locked(2)];
+    const spies = [
+      vi.spyOn(fs, 'rename').mockImplementation(async (...args) => { const err = renameHeld(); if (err) throw err; return rename(...args); }),
+      vi.spyOn(fs, 'readFile').mockImplementation((async (...args: Parameters<typeof readFile>) => { const err = readHeld(); if (err) throw err; return readFile(...args); }) as typeof fs.readFile),
+    ];
+    try {
+      await store.writeLocal('doc', { a: 1 });
+      expect(await store.readLocal('doc', null)).toEqual({ a: 1 });
+    } finally {
+      spies.forEach((s) => s.mockRestore());
+    }
+  });
+
+  it('gives up with the error of the system, the old file and no temporary one', async () => {
+    const { store, root } = await tempStore();
+    await store.writeLocal('doc', { a: 1 });
+    const spy = vi.spyOn(fs, 'rename').mockRejectedValue(Object.assign(new Error('held'), { code: 'EPERM' }));
+    try {
+      await expect(store.writeLocal('doc', { a: 2 })).rejects.toMatchObject({ code: 'EPERM' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await store.readLocal('doc', null)).toEqual({ a: 1 });
+    expect((await fs.readdir(path.join(root, 'local'))).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+  });
+});
+
 describe('FileStore logs', () => {
   it('reads the newest entries of a log far longer than one read, whatever its line lengths', async () => {
     const { store, root } = await tempStore();
