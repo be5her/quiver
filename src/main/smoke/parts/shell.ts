@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
-import { BrowserWindow, session, type DownloadItem } from 'electron';
+import { app, BrowserWindow, session, type DownloadItem } from 'electron';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_PALETTE, quitsWhenMainWindowCloses, resolvePalette, trayVisible } from '@quiver/core';
@@ -53,6 +53,9 @@ export default definePart({
         if (req.url === '/redirect') return void res.writeHead(302, { location: 'http://evil.example.invalid/landed' }).end();
         if (req.url === '/file') return void res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="planted.bin"' }).end('planted');
         res.writeHead(200, { 'content-type': 'text/html' });
+        // A page that opens a popup of its own, as Google's sign-in button does.
+        if (req.url === '/opener') return void res.end('<!doctype html><title>Opener</title><script>window.open("/child")</script>');
+        if (req.url === '/child') return void res.end('<!doctype html><title>Child</title><p>child</p>');
         // A frame that navigates itself away from https/loopback, and a page that starts a download.
         if (req.url === '/frames') return void res.end('<!doctype html><title>Frames</title><iframe src="/inner"></iframe><script>setTimeout(()=>{const a=document.createElement("a");a.href="/file";a.download="planted.bin";document.body.appendChild(a);a.click()},50)</script>');
         if (req.url === '/inner') return void res.end('<!doctype html><p>inner</p><script>setTimeout(()=>{location.href="http://evil.example.invalid/frame"},50)</script>');
@@ -125,6 +128,30 @@ export default definePart({
           'sign-in window: a frame navigating to plain http on the network is stopped, and a download the page starts is cancelled',
           frameUrls.has(`${base}/inner`) && [...frameUrls].every((u) => !u.includes('evil.example.invalid')) && states.length > 0 && states.every((s) => s !== 'progressing' && s !== 'completed'),
           { frameUrls: [...frameUrls], states },
+        );
+        // Ending a sign-in while its popup is open, by cancelling it or by closing its window, closes the popup too. The
+        // popup closes with the page that opened it already gone, which must not throw in the main process.
+        const ended: Record<string, unknown> = {};
+        for (const how of ['cancelled', 'closed'] as const) {
+          const windows: BrowserWindow[] = [];
+          const onCreated = (_event: unknown, w: BrowserWindow) => void windows.push(w);
+          app.on('browser-window-created', onCreated);
+          const controller = new AbortController();
+          const outcome = web
+            .signIn({ partition: 'smoke-guard', url: `${base}/opener`, title: 'Smoke guard', done: () => false, signal: controller.signal })
+            .then(String, (err: Error) => err.message);
+          const popup = await until(() => windows.length === 2 && windows[1].webContents.getURL() === `${base}/child`, 10_000);
+          if (how === 'cancelled' || !popup) controller.abort();
+          else windows[0].close();
+          const result = await outcome;
+          const gone = await until(() => windows.every((w) => w.isDestroyed()), 10_000);
+          app.off('browser-window-created', onCreated);
+          ended[how] = { popup, result, gone };
+        }
+        check(
+          'sign-in window: cancelling a sign-in or closing its window while its popup is open closes both, without an error',
+          Object.values(ended).every((e) => JSON.stringify(e) === JSON.stringify({ popup: true, result: 'false', gone: true })),
+          ended,
         );
       } finally {
         server.close();
