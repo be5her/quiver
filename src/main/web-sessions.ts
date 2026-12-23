@@ -190,12 +190,16 @@ export class ElectronWebSessions implements WebSessionsApi {
       // Identity providers open popups (Google's sign-in button does) and post the outcome back to the
       // page that opened them, so a popup gets a window of its own, sandboxed the same way, held to the same
       // addresses and title (and so are its own popups), and closed with this one.
+      const contents = win.webContents;
       guardWindow(win, {
         title: options.title,
         url: options.url,
         popup: (opener, url) => ({ parent: opener, title: titleFor(options.title, url), show: this.options.show && opener.isVisible(), autoHideMenuBar: true, icon: process.platform === 'darwin' ? undefined : iconPath, webPreferences }),
         // A popup that signs the page in without the page navigating (a posted message) is still noticed.
-        onPopupClosed: () => void check(win.isDestroyed() ? '' : win.webContents.getURL()),
+        // Popups also close because this window does, and then its page is gone before the window says it is destroyed.
+        onPopupClosed: () => {
+          if (!settled && !contents.isDestroyed()) void check(contents.getURL());
+        },
       });
       win.webContents.on('did-navigate', (_event, url) => {
         committed = true;
