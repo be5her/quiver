@@ -25,6 +25,8 @@ interface CliRun {
 function quiver(args: string[], env: Record<string, string> = {}, program = findNode()): Promise<CliRun> {
   const childEnv: NodeJS.ProcessEnv = { ...process.env };
   if (program === process.execPath) childEnv.ELECTRON_RUN_AS_NODE = '1';
+  // Node 22 says on stderr that its SQLite is experimental; the Node inside Electron, which users run, does not.
+  else childEnv.NODE_OPTIONS = '--disable-warning=ExperimentalWarning';
   for (const key of Object.keys(childEnv)) if (key.startsWith('QUIVER_SMOKE') || key.startsWith('QUIVER_SECRET_')) delete childEnv[key];
   Object.assign(childEnv, env);
   return new Promise((resolve) => {
