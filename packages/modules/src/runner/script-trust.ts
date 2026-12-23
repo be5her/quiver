@@ -1,4 +1,4 @@
-import { QuiverError, RUNNER_SCRIPT_SPEC_FIELDS, runnerScriptSpec, type CommandContext, type HostApi, type RunnerScript, type WorkspaceApi } from '@quiver/core';
+import { QuiverError, runnerScriptSpec, type CommandContext, type HostApi, type RunnerScript, type WorkspaceApi } from '@quiver/core';
 import { autoRunHash } from '@quiver/core/node';
 
 // Which scripts run without asking: those saved through Quiver on this machine, or confirmed by the user, exactly as
@@ -22,13 +22,13 @@ async function trust(ws: WorkspaceApi, host: HostApi, script: RunnerScript): Pro
 }
 
 /**
- * Records a script saved through Quiver. A save that gives only some fields of one nobody confirmed (a rename of a
- * pulled script) says nothing about the others, so it does not count: whoever saved it may not have seen them.
+ * Records a script saved through Quiver. A save over one nobody confirmed (a pulled script) leaves it so, whatever it
+ * gives: an agent's may put back code the user was only shown masked, and the window's may come from a draft in the
+ * project's own `.quiver/local/state.json`. The next start shows all of it once.
  */
-export async function trustSaved(ctx: CommandContext, before: RunnerScript | undefined, given: Partial<RunnerScript>, saved: RunnerScript): Promise<void> {
+export async function trustSaved(ctx: CommandContext, before: RunnerScript | undefined, saved: RunnerScript): Promise<void> {
   const ws = ctx.workspace!;
-  const unseen = before && RUNNER_SCRIPT_SPEC_FIELDS.some((field) => given[field] === undefined && before[field] !== undefined && before[field].length > 0);
-  if (!unseen || (await isTrusted(ws, ctx.host, before))) await trust(ws, ctx.host, saved);
+  if (!before || (await isTrusted(ws, ctx.host, before))) await trust(ws, ctx.host, saved);
 }
 
 /**

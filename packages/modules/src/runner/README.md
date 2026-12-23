@@ -57,7 +57,7 @@ A script is a small program written in Quiver and saved with the project: Python
 - The command line is told the digest and runs it with `--confirm <digest>`.
 - An agent is refused before the user is asked about the call, and cannot pass `confirm`: the user has to run the script once in Quiver.
 
-Saving counts as confirming, since whoever saves gave what is saved. The exception is a save of only some fields of a script nobody confirmed, such as a rename or an agent's new `args`: it leaves the script unconfirmed, because the rest was not looked at. Duplicate makes a script saved here, and opens it. A start that finds the script already running gives back that run and asks nothing.
+Saving a new script, or a change to a confirmed one, counts as confirming. A save over a script nobody confirmed leaves it unconfirmed, whatever it changes, so the next start shows all of it once: an agent may have saved code the user only saw masked, and unsaved edits are kept in `.quiver/local/state.json`, which a repository could ship. Duplicate makes a script saved here, and opens it. A start that finds the script already running gives back that run and asks nothing.
 
 **Starting one** ([`script-run.ts`](script-run.ts)):
 

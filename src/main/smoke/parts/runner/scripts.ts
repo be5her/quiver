@@ -495,9 +495,13 @@ process.stdin.on('data', (d) => { const line = String(d).trim(); if (line === 'e
       await set(`${dialog}.querySelector('form input')`, 'everyone');
       await pause(100);
       await dialogButton('Run');
+      // Its last save was over the version the pull above left, which nobody confirmed: so it is shown once.
+      const savedIsShown = await until(async () => (await js(`Boolean(${confirmBox})`)) === true, 5000);
+      await click(`document.querySelector('[data-testid=runner-script-confirm-run]')`);
       const byPalette = await until(async () => (await proc(created.id))?.state === 'running' && (await state()) === 'running', 10_000);
       await run('runner.proc.stop', { taskId: scriptRef(created.id) }, ws.id);
       check('scripts ui: the palette has New script and Run script, which runs the one picked', newTitle === 'New script' && runTitle === 'Run script' && byPalette, { newTitle, runTitle, byPalette });
+      check('scripts ui: a save over a version nobody confirmed does not confirm it', savedIsShown, savedIsShown);
     },
     after: async () => {
       for (const s of await run<RunnerScriptRow[]>('runner.script.list', {}, ws.id).catch(() => [] as RunnerScriptRow[])) await run('runner.script.delete', { id: s.id }, ws.id).catch(() => undefined);

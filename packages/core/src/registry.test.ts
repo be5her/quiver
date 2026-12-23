@@ -518,5 +518,14 @@ describe('what an approval says about a call', () => {
     let n = 0;
     const { result } = await call('a', () => `print(${n++})`);
     expect(result).toMatch(/changed while the call waited.*"reason":"changed"/);
+    // Nothing was saved under that id when the user was asked, and something is now.
+    let asked = false;
+    const late = await call('late', () => {
+      if (asked) return 'print(1)';
+      asked = true;
+      throw new QuiverError('NOT_FOUND', 'nothing');
+    });
+    expect(late.asked[0]).not.toHaveProperty('about');
+    expect(late.result).toMatch(/changed while the call waited.*"reason":"changed"/);
   });
 });

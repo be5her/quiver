@@ -210,8 +210,9 @@ export class CommandRegistry {
       if (now.paused) refuse('paused', 'paused', `Command "${id}" was waiting for the user's approval when agents were paused.`);
       refuseDenied(decide(now));
       // What the user read must still be what runs: it may have been saved or pulled anew while the call waited.
-      if (about && canonicalJson(await aboutCall(command, input, ctx)) !== canonicalJson(about)) {
-        refuse('refused', 'changed', `${about.title} changed while the call waited for the user's approval, so what they allowed is not what would run. Try again, and the user is asked about it as it is now.`, actionDetails);
+      // Something saved under an id that named nothing when they were asked counts too.
+      if (canonicalJson((await aboutCall(command, input, ctx)) ?? null) !== canonicalJson(about ?? null)) {
+        refuse('refused', 'changed', `${about?.title ?? 'What the call names'} changed while the call waited for the user's approval, so what they allowed is not what would run. Try again, and the user is asked about it as it is now.`, actionDetails);
       }
       trace.decision = 'approved';
       return mutates;

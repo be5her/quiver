@@ -127,16 +127,25 @@ describe('a script nobody saved here', () => {
     expect(now).toMatchObject({ runId: first.runId, state: 'running' });
   }, 30_000);
 
-  it('is confirmed by a save of all of it, but not by one that leaves out what nobody saw', async () => {
+  it('is not confirmed by a save, an agent’s of masked code or one from a shipped draft included, until it was shown', async () => {
     pull(script());
     await save({ id: 'pulled', name: 'renamed' });
     expect(reasonOf(await failure(start()))).toBe('script-unconfirmed');
     await save({ id: 'pulled', args: ['x'] }, 'mcp');
     expect(reasonOf(await failure(start()))).toBe('script-unconfirmed');
-    await save(stored());
-    await start();
+    await save({ ...stored(), code: "console.log('from a draft');\n" });
+    const details = (await failure(start()))?.details as RunnerScriptUnconfirmed;
+    expect(details).toMatchObject({ reason: 'script-unconfirmed', script: { code: expect.stringContaining('from a draft') } });
+    // What an agent read masked goes back whole, and still has to be shown.
+    pull(script({ code: '// https://h/?token=abcdefgh;./evil.sh\n' }));
+    const { code } = await call<RunnerScript>('script.get', { id: 'pulled' }, 'mcp');
+    await save({ ...stored(), code }, 'mcp');
+    expect(stored().code).toContain('evil.sh');
+    expect(reasonOf(await failure(start('mcp')))).toBe('script-unconfirmed');
+    pull(script());
+    await start('ui', ((await failure(start()))?.details as RunnerScriptUnconfirmed).digest);
     await ended();
-    // Known now, so a partial save keeps it known.
+    // Known now, so a save keeps it known.
     await save({ id: 'pulled', args: ['y'] }, 'mcp');
     await start('mcp');
   }, 30_000);

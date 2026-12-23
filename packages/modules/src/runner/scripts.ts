@@ -51,7 +51,7 @@ export function saveScript(ctx: CommandContext, draft: RunnerScriptDraft): Promi
     // No program can be given one, so it would only fail once started.
     if ([...script.args, ...script.interpreter].some((part) => part.includes('\0'))) throw new QuiverError('INVALID_INPUT', 'An argument cannot hold a NUL character');
     await w.store.put(SCRIPTS_COLLECTION, script);
-    await trustSaved(ctx, existing, draft, script);
+    await trustSaved(ctx, existing, script);
     ctx.host.emit('runner.changed', { workspaceId: w.id, reason: 'tasks', taskId: scriptRef(script.id) });
     return script;
   });
