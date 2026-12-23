@@ -109,7 +109,7 @@
             @for (e of entries(); track e.id) {
               <button
                 type="button"
-                class="w-full text-left flex items-start gap-2 px-3 py-0.5 border-b border-edge/50 hover:bg-elevated text-xs font-mono min-w-0"
+                class="skip-offscreen-21 w-full text-left flex items-start gap-2 px-3 py-0.5 border-b border-edge/50 hover:bg-elevated text-xs font-mono min-w-0"
                 [class.bg-elevated]="e.id === selectedId()"
                 data-testid="logs-entry"
                 [attr.data-level]="e.level"

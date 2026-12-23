@@ -3,7 +3,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CommandRegistry, defaultGlobalConfig, type HostApi, type WorkspaceApi } from '@quiver/core';
 import { mainModules } from '@quiver/modules/main';
 import { describe, expect, it } from 'vitest';
-import { buildMcpServer, toolNameFor } from './index';
+import { buildMcpServer, toolNameFor } from './tools';
 
 function fakeHost(): HostApi {
   const config = defaultGlobalConfig();

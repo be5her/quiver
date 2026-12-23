@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GitBranch, GitCommit, GitDiffFile, GitStatus, HostEvents, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { until, type RpcResult, type SmokeSection } from '../../part';
 
 // Git: the local repository through the git CLI, in a repository of its own made in a temporary folder.
@@ -15,7 +15,7 @@ interface LogPage {
 const section: SmokeSection = async (t) => {
   const { check, run, mcpPort } = t;
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-git-'));
-  const sh = (...args: string[]) => runToEnd('git', args, { cwd: folder });
+  const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder });
   const failure = (fn: () => Promise<unknown>) =>
     fn().then(
       () => '',
@@ -192,7 +192,7 @@ const section: SmokeSection = async (t) => {
       }
     }
     // The branch of push and pull is a name, never a refspec: git would otherwise delete (`:main`) or force (`+x:main`).
-    const bareBranches = async () => (await runToEnd('git', ['branch', '--list'], { cwd: bare })).stdout;
+    const bareBranches = async () => (await runToEnd(findGit() ?? 'git', ['branch', '--list'], { cwd: bare })).stdout;
     const before = await bareBranches();
     const refusals = await Promise.all(
       [

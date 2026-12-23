@@ -1,27 +1,19 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import type { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   CLI_PATH,
-  QuiverError,
-  decideAgentPermission,
   maskArguments,
   toErrorPayload,
-  workspaceRulesFor,
   type AgentCallDecision,
-  type AgentPermissionDecision,
   type AgentPermissionRule,
-  type CommandMeta,
   type CommandRegistry,
-  type ExecuteTrace,
   type HostApi,
   type McpAgent,
   type WorkspaceApi,
   type WorkspaceInfo,
 } from '@quiver/core';
 import { cliHealthProof } from '@quiver/core/node';
-import { z } from 'zod';
 import { SESSION_HEADER, identifyAgent, rpcMessages, toolCallOutcome, type RpcMessage } from './agent';
 import { handleCliRequest, type CliEndpoint } from './cli-endpoint';
 import { allowedHosts, onCutOffConnection, readBody, refusal, replyJson, replyTooLarge } from './guard';
@@ -66,9 +58,18 @@ export interface McpCallEntry {
 export interface McpSession {
   agent?: McpAgent;
   workspaceRules?: AgentPermissionRule[];
+  /** The only tools the request can reach, by name: the others are not built. All of them when absent. */
+  tools?: ReadonlySet<string>;
 }
 
-const UNKNOWN_AGENT: McpAgent = { name: 'unknown', version: null, userAgent: null };
+/**
+ * The tools a request can reach: those its calls name, or every one (undefined) when it lists them. An agent calls far
+ * more often than it lists, and a call needs none of the other tools.
+ */
+function reachableTools(messages: RpcMessage[]): ReadonlySet<string> | undefined {
+  if (messages.some((m) => m.method === 'tools/list')) return undefined;
+  return new Set(messages.filter((m) => m.method === 'tools/call').map((m) => String(m.params?.name ?? '')));
+}
 
 export interface RunningMcpServer {
   port: number;
@@ -79,105 +80,6 @@ export interface RunningMcpServer {
 export const MCP_PATH = '/mcp';
 /** An agent's request is a JSON-RPC message or batch; anything bigger is not one. */
 const MAX_MCP_BODY = 16 * 1024 * 1024;
-
-export function toolNameFor(commandId: string): string {
-  return commandId.replace(/[^A-Za-z0-9_-]/g, '_');
-}
-
-/** What a tool's description says about its permissions, so an agent knows before it calls. */
-function permissionNote(meta: CommandMeta, read: AgentPermissionDecision, write: AgentPermissionDecision): string {
-  const writes = { deny: 'are refused until the user allows them in Quiver settings', ask: 'ask the user first', allow: 'are allowed' }[write.action];
-  if (meta.conditional) return `Read-only calls ${read.action === 'ask' ? 'ask the user first' : 'always work'}; calls that change data ${writes}.`;
-  if (meta.mutating) return { deny: 'Mutating: refused until the user allows it in Quiver settings.', ask: 'Mutating: asks the user first.', allow: 'Mutating.' }[write.action];
-  return read.action === 'ask' ? 'Asks the user first.' : '';
-}
-
-/** A tool a deny rule refuses for every call is left out of the list. A read-only mode does not hide anything. */
-function deniedByRule(decision: AgentPermissionDecision): boolean {
-  return decision.action === 'deny' && decision.source === 'rule';
-}
-
-/**
- * Build a fresh McpServer bound to one workspace. Servers are cheap, so the HTTP layer
- * creates one per request (stateless mode) which sidesteps session bookkeeping entirely.
- */
-export function buildMcpServer(opts: McpServerOptions, workspace: WorkspaceApi | undefined, session: McpSession = {}): McpServer {
-  const server = new McpServer({ name: 'quiver', version: opts.version });
-  const agent = session.agent ?? UNKNOWN_AGENT;
-  const mcp = opts.host.config.get().mcp;
-  const workspaceRules = session.workspaceRules ?? workspaceRulesFor(mcp, workspace?.id);
-  // As in the registry: for a global command, a workspace's allow rules do not count. The list is decided without an
-  // action, so a rule on one action of a tool (`db.query.run#ddl: deny`) never hides it: its other actions may be
-  // allowed. The registry decides each call with its action when it runs. Rules for another agent are skipped.
-  const decide = (commandId: string, mutating: boolean, scope: 'global' | 'workspace') =>
-    decideAgentPermission({
-      commandId,
-      mutating,
-      permissions: mcp.permissions,
-      workspaceRules: scope === 'workspace' ? workspaceRules : workspaceRules.filter((r) => r.action !== 'allow'),
-      agent: agent.name,
-    });
-
-  server.registerTool(
-    'workspace_current',
-    {
-      title: 'Current workspace',
-      description: 'Returns the workspace this MCP session is bound to, and the ones open in Quiver. Pass ?workspace=<path or id> on the MCP URL to pick one of the open folders; agents cannot open folders.',
-      inputSchema: z.object({}),
-    },
-    async () => {
-      if (opts.host.config.get().mcp.paused) return failure(new QuiverError('MUTATION_BLOCKED', 'Agents are paused in Quiver.', { reason: 'paused' }));
-      return text({ workspace: workspace ? { id: workspace.id, name: workspace.name, path: workspace.path } : null, open: opts.host.workspaces.list() });
-    },
-  );
-
-  for (const meta of opts.registry.list()) {
-    if (meta.hidden) continue;
-    const entry = opts.registry.get(meta.id);
-    if (!entry) continue;
-    const read = decide(meta.id, false, meta.scope);
-    const write = decide(meta.id, true, meta.scope);
-    if (deniedByRule(meta.mutating && !meta.conditional ? write : read)) continue;
-    const description = [meta.description, meta.scope === 'workspace' ? 'Runs against the bound workspace.' : '', permissionNote(meta, read, write)].filter(Boolean).join(' ');
-
-    server.registerTool(
-      toolNameFor(meta.id),
-      {
-        title: meta.title,
-        description,
-        inputSchema: entry.command.input,
-        annotations: { readOnlyHint: !meta.mutating, destructiveHint: meta.mutating && !meta.conditional, openWorldHint: meta.id.startsWith('api.request.send') },
-      },
-      async (args: unknown, extra: { signal?: AbortSignal }) => {
-        const started = performance.now();
-        const at = new Date().toISOString();
-        const trace: ExecuteTrace = {};
-        const report = (ok: boolean) =>
-          opts.onCall?.({ tool: meta.id, workspaceId: workspace?.id, ok, durationMs: performance.now() - started, at, agent, decision: trace.decision ?? null, action: trace.action ?? null });
-        try {
-          // The registry works out the call's action (`command.actions.of`) from the validated input before it decides,
-          // with this agent's name, and a refusal's details carry the action and the rule that decided.
-          const result = await opts.registry.execute(meta.id, args, { caller: 'mcp', host: opts.host, workspace, agent, signal: extra?.signal }, trace);
-          report(true);
-          return text(result);
-        } catch (err) {
-          report(false);
-          return failure(err);
-        }
-      },
-    );
-  }
-
-  return server;
-}
-
-function text(value: unknown) {
-  return { content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value ?? null, null, 2) }] };
-}
-
-function failure(err: unknown) {
-  return { content: [{ type: 'text' as const, text: JSON.stringify(toErrorPayload(err), null, 2) }], isError: true };
-}
 
 /**
  * Reports the tools/call requests of one HTTP request to the observer, and their responses as the
@@ -299,7 +201,9 @@ export async function startMcpServer(opts: McpServerOptions): Promise<RunningMcp
       // No session is kept: the id only tells later requests which client this is, for whoever observes the calls.
       const { agent, sessionId } = identifyAgent(req.headers, messages);
       if (sessionId) res.setHeader(SESSION_HEADER, sessionId);
-      const server = buildMcpServer(opts, workspace, { agent });
+      // Loaded with the first request: the SDK is slow to load, and starting Quiver does not need it.
+      const { StreamableHTTPServerTransport, buildMcpServer } = await import('./tools');
+      const server = buildMcpServer(opts, workspace, { agent, tools: reachableTools(messages) });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       const closeCalls = opts.calls ? observeCalls(opts.calls, messages, agent, workspace, transport) : undefined;
       res.on('close', () => {

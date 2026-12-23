@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { REDACTED } from '@quiver/core';
 import type { ApiCollection, ApiRequest, ApiResponse, ApiRun, StreamRead, JarCookie, GraphqlSchemaDoc, Environment, HistoryEntry, WorkspaceInfo } from '@quiver/core';
-import { askedOutcome, definePart, outcomeOf, until, type Outcome } from '../part';
+import { closeServer, askedOutcome, definePart, outcomeOf, until, type Outcome } from '../part';
 
 export default definePart({
   name: 'api',
@@ -705,10 +705,10 @@ export default definePart({
       await until(async () => Boolean((legacy = (await run<ApiCollection[]>('api.collection.list', {}, ws.id)).find((c) => c.id === 'legacycollection'))), 3000);
       check('api.collection.list: a collection saved before collections had defaults reads with them', legacy?.baseUrl === '' && Array.isArray(legacy.headers) && legacy.auth.type === 'inherit', legacy);
       // Let the watcher finish with the hand-written file before removing it, then make sure it stays gone.
-      await new Promise((r) => setTimeout(r, 600));
+      await new Promise((r) => setTimeout(r, 300));
       await run('api.collection.delete', { id: 'legacycollection' }, ws.id);
       const legacyGone = await until(async () => !(await run<ApiCollection[]>('api.collection.list', {}, ws.id)).some((c) => c.id === 'legacycollection'), 3000);
-      await new Promise((r) => setTimeout(r, 800));
+      await new Promise((r) => setTimeout(r, 400));
       const stillGone = !(await run<ApiCollection[]>('api.collection.list', {}, ws.id)).some((c) => c.id === 'legacycollection');
       check('api.collection.delete: a collection written by hand and then deleted stays deleted', legacyGone && stillGone, { legacyGone, stillGone });
     }
@@ -1873,7 +1873,7 @@ export default definePart({
       );
       await run('api.oauth2.clear', { auth: trapAuth(`${trapUrl}/slash`) }, ws.id);
       await run('api.collection.delete', { id: insecureCol.id }, ws.id);
-      await new Promise<void>((resolve) => trap.close(() => resolve()));
+      await closeServer(trap);
     }
 
     // Secret origins: a secret goes on the wire only to an origin the user sent one to from Quiver on this machine. A
@@ -2102,7 +2102,7 @@ export default definePart({
         code(agentForget).startsWith('MUTATION_BLOCKED') && forgot.forgotten && !(await origins()).includes(a.url) && code(afterForget) === 'MUTATION_BLOCKED:read-only',
         { agentForget: code(agentForget), forgot, afterForget: code(afterForget) },
       );
-      await Promise.all([a, b].map(({ server }) => new Promise<void>((resolve) => server.close(() => resolve()))));
+      await Promise.all([a, b].map(({ server }) => closeServer(server)));
     }
 
     // ---------- what an agent reads of saved requests and collections, and what its saves keep ----------

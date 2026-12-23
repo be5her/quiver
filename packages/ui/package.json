@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "description": "Quiver host UI contract for the Angular renderer: services, the command bridge, and the components shared by the shell and modules.",
   "exports": {
     ".": "./src/index.ts",

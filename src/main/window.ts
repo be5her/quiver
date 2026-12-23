@@ -5,7 +5,8 @@ import { openExternal } from './external';
 /** Windows and macOS take the window icon from the executable and the bundle; Linux and dev runs need it here. */
 export const iconPath = app.isPackaged ? join(process.resourcesPath, 'icon.png') : join(app.getAppPath(), 'resources', 'icon.png');
 
-export function createMainWindow(options: { show?: boolean } = {}): BrowserWindow {
+/** `prepare` runs before the page loads; the smoke hooks into the page there, and shows its window without taking the focus. */
+export function createMainWindow(options: { show?: boolean; prepare?: (win: BrowserWindow) => Promise<void> } = {}): BrowserWindow {
   const win = new BrowserWindow({
     width: 1360,
     height: 860,
@@ -26,7 +27,9 @@ export function createMainWindow(options: { show?: boolean } = {}): BrowserWindo
   });
 
   win.once('ready-to-show', () => {
-    if (options.show !== false) win.show();
+    if (options.show === false) return;
+    if (options.prepare) win.showInactive();
+    else win.show();
   });
 
   // Links open in the system browser, never inside the app; only http, https and mailto (see openExternal).
@@ -48,11 +51,9 @@ export function createMainWindow(options: { show?: boolean } = {}): BrowserWindo
     });
   }
 
-  if (process.env.ELECTRON_RENDERER_URL) {
-    void win.loadURL(process.env.ELECTRON_RENDERER_URL);
-  } else {
-    void win.loadFile(join(__dirname, '../renderer/index.html'));
-  }
+  const load = () => (process.env.ELECTRON_RENDERER_URL ? win.loadURL(process.env.ELECTRON_RENDERER_URL) : win.loadFile(join(__dirname, '../renderer/index.html')));
+  if (options.prepare) void options.prepare(win).then(load);
+  else void load();
   return win;
 }
 

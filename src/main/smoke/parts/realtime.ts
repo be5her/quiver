@@ -126,8 +126,7 @@ export default definePart({
     await run('realtime.connection.save', { connection: { id: sseConn.id, url: `http://127.0.0.1:${ssePort}/events` } }, ws.id);
     // Leave the websocket connected for the MCP and UI checks below.
     await run('realtime.connect', { id: wsConn.id }, ws.id);
-    await new Promise((r) => setTimeout(r, 1200));
-    check('realtime: message log persisted under .quiver/local', (await fs.readdir(path.join(folder, '.quiver', 'local'))).includes(`realtime-messages-${wsConn.id}.json`));
+    check('realtime: message log persisted under .quiver/local', await until(async () => (await fs.readdir(path.join(folder, '.quiver', 'local'))).includes(`realtime-messages-${wsConn.id}.json`), 5000));
 
     // Connecting by itself: a connection a cloned repository ships with autoConnect opens only once the user connected
     // it here, as it is defined now; an agent never approves one.

@@ -456,6 +456,9 @@ const agents: SmokeSection = async (t) => {
         await js(`document.documentElement.classList.remove('dark')`);
         const armed = await approval();
         check('ui: the buttons of an approval on screen work once it has been there a moment, list reloads notwithstanding', armed?.armed === true, armed?.armed);
+        // A newly shown approval ignores clicks for a moment, so a double click meant for the last one answers nothing:
+        // the page clicks Deny itself as soon as the next one is drawn, however busy the machine is.
+        await js(`(() => { const next = new MutationObserver(() => { const d = document.querySelector('[data-testid=agent-approval]'); if (!d?.querySelector('[data-testid=agent-approval-input]')?.textContent.includes(${JSON.stringify(second.id)})) return; next.disconnect(); d.querySelector('[data-testid=agent-approval-deny]')?.click(); window.__clickedEarly = true; }); next.observe(document, { subtree: true, childList: true, characterData: true }); })()`);
         await js(`document.querySelector('[data-testid=agent-approval-once]')?.click()`);
         const firstResult = await firstCall;
         await until(async () => (await approval())?.input.includes(second.id) ?? false, 3000);
@@ -465,11 +468,9 @@ const agents: SmokeSection = async (t) => {
           !firstResult.isError && !(await todoExists(first.id)) && Boolean(next?.input.includes(second.id)) && next?.queue === '' && next?.focused === true,
           { firstResult, next },
         );
-        // A newly shown approval ignores clicks for a moment, so a double click meant for the last one answers nothing.
-        await js(`document.querySelector('[data-testid=agent-approval-deny]')?.click()`);
-        await wait(100);
+        const clickedEarly = await js('window.__clickedEarly === true');
         const stillWaiting = await approval();
-        check('ui: a click right after the next approval appears answers nothing', Boolean(stillWaiting?.input.includes(second.id)), stillWaiting);
+        check('ui: a click right after the next approval appears answers nothing', clickedEarly === true && Boolean(stillWaiting?.input.includes(second.id)), { clickedEarly, stillWaiting });
         await wait(500);
         await js(`document.querySelector('[data-testid=agent-approval-deny]')?.click()`);
         const secondResult = await secondCall;

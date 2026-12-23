@@ -574,7 +574,7 @@ export default definePart({
       const listedAfter = await run<KubePortForward[]>('teleport.kube.portForward.list', {}, null);
       check(
         'kube port forward: stop ends the process tree and frees the port',
-        forwardStopped.stopped && listedAfter.length === 0 && (await until(() => !processAlive(forwardCall?.pid), 2000)) && (await readBanner(forward.localPort)) === null,
+        forwardStopped.stopped && listedAfter.length === 0 && (await until(() => !processAlive(forwardCall?.pid))) && (await readBanner(forward.localPort)) === null,
         { stopped: forwardStopped.stopped, left: listedAfter.length, alive: processAlive(forwardCall?.pid) },
       );
       const twin = { ...target, kind: 'pods', name: 'api-7d9f-abc12', ...ns, remotePort: 8080 };
@@ -734,12 +734,12 @@ export default definePart({
     // ---------- teleport: Keep me logged in renews certificates before they expire ----------
     {
       // A poll every 400 ms instead of every minute; the session reads it again for every poll.
-      process.env.QUIVER_TELEPORT_POLL_MS = '400';
+      process.env.QUIVER_TELEPORT_POLL_MS = '200';
       const status = () => run<TeleportStatus>('teleport.status', {}, null);
       const loginsTo = async (proxy: string) => (await fakeTsh.calls()).filter((a) => a[0] === 'login' && a.includes(`--proxy=${proxy}`)).length;
       const kubeLogins = async () => (await fakeTsh.calls()).filter((a) => a[0] === 'kube' && a[1] === 'login' && a[2] === 'prod-eks').length;
       const soon = (minutes: number) => new Date(Date.now() + minutes * 60_000);
-      const settle = () => new Promise((r) => setTimeout(r, 1500));
+      const settle = () => new Promise((r) => setTimeout(r, 800));
       const renewalOf = async (proxy: string) => clusterOf(await status(), proxy)?.renewal ?? null;
 
       // Off: an expiring certificate is left alone.
@@ -1237,14 +1237,15 @@ export default definePart({
 
     return {
       ui: async (u) => {
-        const { js, wait, shot } = u;
+        const { js, wait, see, shot } = u;
         await js(`document.documentElement.classList.add('dark')`);
         // Teleport module: one section per cluster, pinned resources from both, tunnels, kube clusters.
         const clickedTeleport = await js(
           `(() => { const btn = [...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.title || '') === 'Teleport'); if (btn) btn.click(); return Boolean(btn); })()`,
         );
         check('ui: teleport module button', clickedTeleport === true);
-        await wait(1500);
+        // Every list comes from tsh processes of its own.
+        await see(`document.querySelectorAll('[data-testid=teleport-db]').length === 6 && document.querySelectorAll('[data-testid=teleport-kube]').length === 3 && [...document.querySelectorAll('[data-testid=teleport-kube]')].some((r) => r.textContent.includes('terminal'))`);
         const clusterRows = await js(`[...document.querySelectorAll('[data-testid=teleport-cluster]')].map((r) => [r.getAttribute('data-proxy'), r.getAttribute('data-state')])`);
         check('ui: both clusters listed as logged in', Array.isArray(clusterRows) && clusterRows.length === 2 && clusterRows.every((r: string[]) => r[1] === 'logged-in'), clusterRows);
         const clusterText = await js(`[...document.querySelectorAll('[data-testid=teleport-cluster]')].map((r) => r.textContent).join(' | ')`);
@@ -1319,7 +1320,8 @@ export default definePart({
         await wait(300);
         const collapsedKubes = await js(`[...document.querySelectorAll('[data-testid=teleport-kube]')].map((r) => r.textContent.trim().split(/\\s+/)[0])`);
         await run('teleport.kube.login', { proxy: fakeTsh.proxies.second, cluster: 'eu-eks' }, null);
-        await wait(1500);
+        await see(`[...document.querySelectorAll('[data-testid=teleport-pin]')].find((r) => r.textContent.includes('eu-eks'))?.querySelector('[aria-label=active]')`);
+        await wait(300);
         const pinnedActive = await js(
           `[...document.querySelectorAll('[data-testid=teleport-pin]')].map((r) => [r.textContent.includes('eu-eks') ? 'eu-eks' : r.textContent.includes('smoke-redis') ? 'smoke-redis' : 'other', Boolean(r.querySelector('[aria-label=active]'))])`,
         );
@@ -1329,12 +1331,12 @@ export default definePart({
           { collapsedKubes, pinnedActive },
         );
         await js(`${secondHeader}?.click()`);
-        await wait(800);
+        await see(`[...document.querySelectorAll('[data-testid=teleport-kube]')].find((r) => r.textContent.includes('eu-eks'))?.textContent.includes('terminal')`);
         // Switching the terminal to another kube cluster of the same Teleport cluster moves the tick and the "terminal" mark.
         await js(
           `(() => { const row = [...document.querySelectorAll('[data-testid=teleport-kube]')].find((r) => r.textContent.includes('dev-eks')); row?.querySelector('button[aria-label="Pin"]')?.click(); })()`,
         );
-        await wait(1000);
+        await see(`[...document.querySelectorAll('[data-testid=teleport-pin]')].find((r) => r.textContent.includes('dev-eks'))?.querySelector('[aria-label=active]')`);
         const tickOf = (name: string) => js(`Boolean([...document.querySelectorAll('[data-testid=teleport-pin]')].find((r) => r.textContent.includes('${name}'))?.querySelector('[aria-label=active]'))`);
         const devTickedBefore = await tickOf('dev-eks');
         await js(
@@ -1342,7 +1344,8 @@ export default definePart({
         );
         await wait(300);
         await js(`[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Set terminal context')?.click()`);
-        await wait(1500);
+        await see(`[...document.querySelectorAll('[data-testid=teleport-kube]')].find((r) => r.textContent.includes('prod-eks'))?.textContent.includes('terminal') && ![...document.querySelectorAll('[data-testid=teleport-kube]')].find((r) => r.textContent.includes('dev-eks'))?.textContent.includes('terminal')`);
+        await wait(300);
         const switched = {
           devTickedBefore,
           devTickedAfter: await tickOf('dev-eks'),
@@ -1370,14 +1373,15 @@ export default definePart({
           `(() => { const row = [...document.querySelectorAll('[data-testid=teleport-db]')].find((r) => r.textContent.includes('smoke-redis')); const btn = row && [...row.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Stop'); if (btn) btn.click(); return Boolean(btn); })()`,
         );
         check('ui: stop button on the tunnel row', clickedStop === true);
-        await wait(1500);
+        await see(`!/:\\d+/.test([...document.querySelectorAll('[data-testid=teleport-db]')].find((r) => r.textContent.includes('smoke-redis'))?.textContent ?? ':0')`);
         const afterStop = await js(`[...document.querySelectorAll('[data-testid=teleport-db]')].find((r) => r.textContent.includes('smoke-redis'))?.textContent ?? ''`);
         check('ui: row shows Connect after stopping', typeof afterStop === 'string' && !/:\d+/.test(afterStop), afterStop);
         const clickedConnect = await js(
           `(() => { const row = [...document.querySelectorAll('[data-testid=teleport-pin]')].find((r) => r.textContent.includes('smoke-redis')); if (row) row.click(); return Boolean(row); })()`,
         );
         check('ui: connect from the pinned row', clickedConnect === true);
-        await wait(2500);
+        await see(`document.querySelector('[data-tab-type="db.redis"]')`);
+        await wait(1500);
         const revealed = await js(`(() => { const aside = document.querySelector('aside'); return aside ? aside.textContent.includes('Databases') && aside.textContent.includes('smoke-redis') : false; })()`);
         check('ui: connect reveals the connection in the Databases tree', revealed === true);
         const keysTabOpen = await js(`Boolean(document.querySelector('[data-tab-type="db.redis"]'))`);
@@ -1388,14 +1392,20 @@ export default definePart({
         {
           const homeBeforeUi = await fs.readFile(fakeTsh.homeKubeconfig, 'utf8');
           await js(`(() => { const btn = [...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.title || '') === 'Teleport'); if (btn) btn.click(); })()`);
-          await wait(1200);
+          await see(`[...document.querySelectorAll('[data-testid=teleport-kube]')].find((r) => r.textContent.includes('prod-eks'))`);
           const openedKube = await js(
             `(() => { const row = [...document.querySelectorAll('[data-testid=teleport-kube]')].find((r) => r.textContent.includes('prod-eks')); if (row) row.click(); return Boolean(row); })()`,
           );
           check('ui: clicking a kube cluster opens the query view', openedKube === true);
+          await see(`document.querySelector('[data-testid=kube-query]')`);
           await wait(1500);
           const viewCluster = await js(`document.querySelector('[data-testid=kube-query]')?.getAttribute('data-cluster') ?? null`);
           check('ui: query view is for the clicked cluster', viewCluster === 'prod-eks', viewCluster);
+          /** Run once the form allows it: after a change it checks the fields again first. */
+          const clickRun = async () => {
+            await see(`document.querySelector('[data-testid=kube-run]')?.disabled === false`);
+            await js(`document.querySelector('[data-testid=kube-run]')?.click()`);
+          };
           // Set the value as a user would: the native setter, then the events a browser fires (a select fires input, then change).
           const setField = (testid: string, value: string) =>
             js(`(() => {
@@ -1411,18 +1421,18 @@ export default definePart({
           const runDisabled = () => js(`document.querySelector('[data-testid=kube-run]')?.disabled ?? null`);
           // A misspelt namespace: kubectl would answer "No resources found" with exit 0, so the form warns and suggests the real one.
           await setField('kube-field-namespace', 'paymetns');
-          await wait(300);
+          await see(`document.querySelector('[data-testid=kube-namespace-suggestion]')`);
           const nsWarning = await text('kube-field-warning');
           check('ui: unknown namespace warns and suggests the closest one', typeof nsWarning === 'string' && nsWarning.includes('Not a namespace') && nsWarning.includes('Use payments?') && (await runDisabled()) === false, nsWarning);
-          await js(`document.querySelector('[data-testid=kube-namespace-suggestion]').click()`);
+          await js(`document.querySelector('[data-testid=kube-namespace-suggestion]')?.click()`);
           await wait(200);
           const nsFixed = await js(`document.querySelector('[data-testid=kube-field-namespace]')?.value ?? null`);
           check('ui: the suggestion fixes the namespace', nsFixed === 'payments' && (await text('kube-field-warning')) === null, nsFixed);
           // Success with a note on stderr ("No resources found") is not shown as an error.
           await setField('kube-field-resource', 'services');
           await wait(200);
-          await js(`document.querySelector('[data-testid=kube-run]').click()`);
-          await wait(1500);
+          await clickRun();
+          await see(`document.querySelector('[data-testid=kube-stderr]')`);
           const emptyNote = await js(`(() => { const el = document.querySelector('[data-testid=kube-stderr]'); return el ? [el.textContent, el.className.includes('text-muted')] : null; })()`);
           check('ui: "No resources found" on success is a note, not an error', Array.isArray(emptyNote) && String(emptyNote[0]).includes('No resources found') && emptyNote[1] === true, emptyNote);
           await setField('kube-field-resource', 'pods');
@@ -1439,8 +1449,9 @@ export default definePart({
           );
           const infoTip = await js(`document.querySelector('[data-testid=kube-info]')?.title ?? null`);
           check('ui: the explanation lives in the info tooltip', typeof infoTip === 'string' && infoTip.includes('Read-only') && infoTip.includes('kubectl get <type>'), infoTip);
-          await js(`document.querySelector('[data-testid=kube-run]').click()`);
-          await wait(1500);
+          await see(`document.querySelector('[data-testid=kube-run]')`);
+          await clickRun();
+          await see(`document.querySelector('[data-testid=kube-output]')?.textContent.includes('api-7d9f-abc12')`);
           const outputText = await text('kube-output');
           const statusExit = await js(`document.querySelector('[data-testid=kube-status]')?.getAttribute('data-exit') ?? null`);
           check('ui: run shows the output with exit code', typeof outputText === 'string' && outputText.includes('api-7d9f-abc12') && statusExit === '0', { statusExit, outputText: String(outputText).slice(0, 120) });
@@ -1460,7 +1471,7 @@ export default definePart({
           const podError = await js(`(() => { const input = document.querySelector('[data-testid=kube-field-pod]'); return input?.parentElement?.querySelector('.text-danger')?.textContent ?? null; })()`);
           check('ui: invalid value shows inline and disables Run', typeof podError === 'string' && podError.includes('-') && (await runDisabled()) === true, podError);
           await setField('kube-field-pod', 'api-7d9f-abc12');
-          await wait(1500);
+          await see(`document.querySelectorAll('[data-testid=kube-field-container] option').length > 1`);
           const containerOptions = await js(`[...document.querySelectorAll('[data-testid=kube-field-container] option')].map((o) => o.value)`);
           check('ui: container picker filled from the pod', Array.isArray(containerOptions) && containerOptions.includes('api') && containerOptions.includes('istio-proxy'), containerOptions);
           await setField('kube-field-container', 'istio-proxy');
@@ -1468,11 +1479,11 @@ export default definePart({
           await wait(200);
           const logsPreview = await text('kube-preview');
           check('ui: logs preview', logsPreview === 'kubectl logs api-7d9f-abc12 --namespace payments --container istio-proxy --tail 25' && (await runDisabled()) === false, logsPreview);
-          await js(`document.querySelector('[data-testid=kube-run]').click()`);
-          await wait(1500);
+          await clickRun();
+          await see(`document.querySelector('[data-testid=kube-output]')?.textContent.includes('line 300') && document.querySelector('[data-testid=kube-ran-toggle]')`);
           const logText = await text('kube-output');
           const ranHidden = (await text('kube-ran')) === null;
-          await js(`document.querySelector('[data-testid=kube-ran-toggle]').click()`);
+          await js(`document.querySelector('[data-testid=kube-ran-toggle]')?.click()`);
           await wait(200);
           const ranLine = await text('kube-ran');
           check(
@@ -1514,7 +1525,7 @@ export default definePart({
                   cluster: Boolean(d.querySelector('[data-testid=kube-confirm-cluster]')),
                 };
               })()`) as Promise<{ destructive: string; protected: string; command: string; disabled: boolean; name: boolean; cluster: boolean } | null>;
-            await js(`document.querySelector('[data-testid=kube-run]').click()`);
+            await clickRun();
             await until(async () => (await confirmState()) !== null, 2000);
             const scaleDialog = await confirmState();
             check(
@@ -1537,8 +1548,8 @@ export default definePart({
             await wait(100);
             const typedEnabled = (await confirmState())?.disabled === false;
             const callsBeforeUiAction = (await fakeTsh.kubectlCalls()).length;
-            await js(`document.querySelector('[data-testid=kube-confirm-run]').click()`);
-            await until(async () => String(await text('kube-output')).includes('scaled'), 3000);
+            await js(`document.querySelector('[data-testid=kube-confirm-run]')?.click()`);
+            await see(`document.querySelector('[data-testid=kube-output]')?.textContent.includes('scaled') && document.querySelector('[data-testid=kube-status]')?.dataset.exit === '0' && document.querySelector('[data-testid=kube-history-entry][data-kind=action]')`);
             const uiActionCalls = await fakeTsh.kubectlCalls();
             check(
               'ui: typing the name enables Run; the action runs once and shows its output like a query',
@@ -1577,7 +1588,7 @@ export default definePart({
             );
             await setField('kube-operation', 'rollout-restart');
             await wait(400);
-            await js(`document.querySelector('[data-testid=kube-run]').click()`);
+            await clickRun();
             await until(async () => (await confirmState()) !== null, 2000);
             const protectedDialog = await confirmState();
             await js(`document.documentElement.classList.remove('dark')`);
@@ -1586,7 +1597,7 @@ export default definePart({
             await setField('kube-confirm-cluster', 'prod-eks');
             await wait(100);
             const clusterEnabled = (await confirmState())?.disabled === false;
-            await js(`document.querySelector('[data-testid=kube-confirm-run]').click()`);
+            await js(`document.querySelector('[data-testid=kube-confirm-run]')?.click()`);
             await until(async () => String(await text('kube-output')).includes('restarted'), 3000);
             check(
               'ui: on a protected cluster the confirmation asks for the cluster name, then the action runs',
@@ -1639,18 +1650,18 @@ export default definePart({
           const lastFollowPid = async () => (await fakeTsh.kubectlCalls()).findLast((c) => c.argv.includes('--follow'))?.pid;
           await setField('kube-operation', 'logs-follow');
           await wait(300);
-          await js(`document.querySelector('[data-testid=kube-run]').click()`);
+          await clickRun();
           const following = await until(async () => (await followState()) === 'running' && String(await text('kube-output')).includes('[istio-proxy] line 302'), 4000);
           const uiFollowPid = await lastFollowPid();
-          await js(`document.querySelector('[data-testid=kube-stop]').click()`);
+          await js(`document.querySelector('[data-testid=kube-stop]')?.click()`);
           const formBack = await until(async () => (await js(`Boolean(document.querySelector('[data-testid=kube-run]'))`)) === true && (await followState()) !== 'running', 2500);
           check('ui: Stop ends a followed log and frees the form', following && formBack && (await until(() => !processAlive(uiFollowPid), 1000)), { following, formBack, alive: processAlive(uiFollowPid) });
 
           // Closing the tab while following stops it too; nothing is left running.
-          await js(`document.querySelector('[data-testid=kube-run]').click()`);
+          await clickRun();
           const followingAgain = await until(async () => (await followState()) === 'running' && (await lastFollowPid()) !== uiFollowPid, 4000);
           const tabFollowPid = await lastFollowPid();
-          await js(`document.querySelector('[role=tab][aria-selected=true] [aria-label="Close tab"]').click()`);
+          await js(`document.querySelector('[role=tab][aria-selected=true] [aria-label="Close tab"]')?.click()`);
           const tabGone = await until(async () => (await js(`Boolean(document.querySelector('[data-testid=kube-query]'))`)) === false, 1000);
           check('ui: closing the tab stops its followed log', followingAgain && tabGone && (await until(() => !processAlive(tabFollowPid), 2500)), { followingAgain, tabGone, alive: processAlive(tabFollowPid) });
         }

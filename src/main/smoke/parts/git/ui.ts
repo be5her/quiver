@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GitCommit, GitDiffFile, GitStatus, TodoItem, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { writeFakeGh, type FakeGhPr, type FakeGhState } from '../../fake-gh';
 import { until, type SmokeSection } from '../../part';
 
@@ -93,7 +93,7 @@ const section: SmokeSection = async ({ check, run, ws: mainWs }) => ({
 
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-git-ui-'));
     const ghDir = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-git-ui-gh-'));
-    const sh = (...args: string[]) => runToEnd('git', args, { cwd: folder });
+    const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder });
     const previousGh = process.env.QUIVER_GH_PATH;
     const setInput = `(el, value) => { const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); }`;
     const visible = (selector: string) => `[...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.offsetParent !== null)`;

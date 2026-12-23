@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { Host } from '../../../src/main/host';
-import { buildMcpServer, toolNameFor } from './index';
+import { buildMcpServer, toolNameFor } from './tools';
 
 /**
  * Secrets are masked for agents. A command that returns a saved definition (a request, a server, a connection) masks

@@ -283,7 +283,7 @@ export default definePart({
 
     return {
       ui: async (u) => {
-        const { js, wait, shot } = u;
+        const { js, wait, see, shot } = u;
         // Env files: sidebar rows with kinds and git warnings, masked values, reveal, inline edits, the watcher, compare view.
         const clickedEnvModule = await js(
           `(() => { const btn = [...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.title || '') === 'Env files'); if (btn) btn.click(); return Boolean(btn); })()`,
@@ -302,7 +302,8 @@ export default definePart({
           envRows,
         );
         const clickedEnvRow = await js(`(() => { const row = document.querySelector('[data-testid=env-file][data-path=".env"]'); if (row) row.click(); return Boolean(row); })()`);
-        await wait(1200);
+        await see(`document.querySelectorAll('[data-testid=env-entry]').length > 0`);
+        await wait(300);
         const envValueRows = await js(`[...document.querySelectorAll('[data-testid=env-entry]')].map((r) => r.getAttribute('data-key') + ':' + r.getAttribute('data-masked') + ':' + r.querySelector('[data-testid=env-value]').textContent)`);
         check(
           'ui: secret-looking values are masked, the others shown',
@@ -323,7 +324,8 @@ export default definePart({
         );
         await wait(100);
         const clickedValueSave = await js(`(() => { const btn = document.querySelector('[data-testid=env-value-save]'); if (btn) btn.click(); return Boolean(btn); })()`);
-        await wait(1200);
+        await until(async () => (await fs.readFile(path.join(envRoot, '.env'), 'utf8')).includes('edited-in-ui'));
+        await wait(300);
         const editedOnDisk = await fs.readFile(path.join(envRoot, '.env'), 'utf8');
         check(
           'ui: editing a value inline rewrites that line only',
@@ -335,11 +337,10 @@ export default definePart({
         );
         await wait(200);
         const clickedAddKey = await js(`(() => { const btn = document.querySelector('[data-testid=env-add]'); if (btn && !btn.disabled) { btn.click(); return true; } return false; })()`);
-        await wait(1200);
+        await until(async () => (await fs.readFile(path.join(envRoot, '.env'), 'utf8')).includes('FROM_UI'));
         check('ui: adding a key appends it to the file', typedNewKey === true && clickedAddKey === true && (await fs.readFile(path.join(envRoot, '.env'), 'utf8')).endsWith('FROM_UI=yes\n'));
         await fs.appendFile(path.join(envRoot, '.env'), 'FROM_DISK=1\n');
-        await wait(2000);
-        const watched = await js(`[...document.querySelectorAll('[data-testid=env-entry]')].some((r) => r.getAttribute('data-key') === 'FROM_DISK')`);
+        const watched = await see(`[...document.querySelectorAll('[data-testid=env-entry]')].some((r) => r.getAttribute('data-key') === 'FROM_DISK')`);
         check('ui: a change made on disk shows up on its own', watched === true);
         const clickedCompare = await js(
           `(() => { const pane = [...document.querySelectorAll('[data-tab-type="env.file"]')].find((el) => !el.classList.contains('hidden')); const btn = pane && [...pane.querySelectorAll('[role=tab]')].find((b) => b.textContent.startsWith('Compare')); if (btn) btn.click(); return Boolean(btn); })()`,
@@ -370,10 +371,10 @@ export default definePart({
           );
         await js(`document.querySelector('[data-testid=env-reveal]')?.click()`);
         await clickEnvView('Text');
-        await wait(400);
+        await see(`document.querySelector('[data-testid=env-text-masked] .cm-content')`);
         const maskedTextView = await js(`document.querySelector('[data-testid=env-text-masked] .cm-content')?.textContent ?? ''`);
         await js(`document.querySelector('[data-testid=env-reveal]')?.click()`);
-        await wait(300);
+        await see(`document.querySelector('[data-testid=env-text] .cm-content')`);
         const envBefore = await fs.readFile(path.join(envRoot, '.env'), 'utf8');
         const typedText = await js(
           `(() => { const content = document.querySelector('[data-testid=env-text] .cm-content'); if (!content) return false; content.focus(); document.execCommand('selectAll'); return document.execCommand('insertText', false, ${JSON.stringify(`${envBefore}FROM_TEXT=1\n`)}); })()`,
@@ -381,7 +382,8 @@ export default definePart({
         await wait(200);
         const dirtyLabels = await envLabels();
         await js(`document.querySelector('[data-testid=env-save]')?.click()`);
-        await wait(1200);
+        await until(async () => (await fs.readFile(path.join(envRoot, '.env'), 'utf8')).includes('FROM_TEXT'));
+        await wait(500);
         const envAfter = await fs.readFile(path.join(envRoot, '.env'), 'utf8');
         const savedLabels = await envLabels();
         check(
@@ -396,7 +398,7 @@ export default definePart({
           { maskedTextView: String(maskedTextView).slice(0, 120), dirtyLabels, savedLabels, tail: envAfter.split('\n').slice(-3) },
         );
         await clickEnvView('History');
-        await wait(800);
+        await see(`document.querySelectorAll('[data-testid=env-backup]').length >= 3`);
         const backupRows = await js(`[...document.querySelectorAll('[data-testid=env-backup]')].map((r) => r.textContent)`);
         check('ui: history lists the backups kept before each change', Array.isArray(backupRows) && backupRows.length >= 3 && backupRows.every((t: string) => t.includes('Restore')), backupRows);
         await clickEnvView('Keys');

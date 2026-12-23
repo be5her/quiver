@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { GhStatus, GitAccountInfo, GitPullRequest, RunnerOutputChunk, RunnerTask, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { writeFakeGh, type FakeGhState } from '../../fake-gh';
 import { findNode } from '../../fake-tsh';
 import type { SmokeSection } from '../../part';
@@ -79,7 +79,7 @@ const section: SmokeSection = async (t) => {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
 
-  const sh = (...args: string[]) => runToEnd('git', args, { cwd: folder, env: { GIT_TERMINAL_PROMPT: '0' } });
+  const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder, env: { GIT_TERMINAL_PROMPT: '0' } });
   const used = async () => (await fs.readFile(credLog, 'utf8').catch(() => '')).split('\n').filter(Boolean);
   const failure = (fn: () => Promise<unknown>) =>
     fn().then(
@@ -163,14 +163,14 @@ const section: SmokeSection = async (t) => {
     );
 
     // A Runner task started in the workspace gets the same account, for the git and gh it runs.
-    const node = `"${process.execPath}"`;
+    const node = `"${findNode()}"`;
     await t.host.workspaces.get(id)!.store.put('runner', {
       id: 'smoke-account',
       name: 'smoke-account',
       cwd: '',
       autoRestart: false,
       source: 'saved',
-      env: [{ id: 'n', key: 'ELECTRON_RUN_AS_NODE', value: '1', enabled: true }],
+      env: [],
       command: `${node} -e "const e=process.env,n=Number(e.GIT_CONFIG_COUNT)-1;console.log('token='+e.GH_TOKEN+' ok='+(e.GH_TOKEN==='fake-token-smoke-home')+' git='+e['GIT_CONFIG_VALUE_'+n])"`,
     } satisfies RunnerTask);
     await run('runner.proc.start', { taskId: 'smoke-account' }, id);

@@ -174,6 +174,8 @@ interface ConfigScan {
   files: { file: string; stamp: string }[] | null;
   /** The workspaces this scan was found approved for, so a status poll reads no approvals file. */
   trusted: Set<string>;
+  /** Where the repository is (`repoDirs`), per folder it was asked for: as good as the scan, which every `.git`, HEAD and config file it follows from outdates. */
+  dirs: Map<string, RepoDirs>;
 }
 
 const scans = new Map<string, ConfigScan>();
@@ -303,11 +305,11 @@ async function scanOne(folder: string, check: GitDirCheck, at: ScanAt, into: Sca
   for (const file of check.files) into.watched.add(file);
   // HEAD for `includeIf "onbranch:…"`, the index for the gitlinks; the config files are among check.files.
   for (const dir of [check.gitDir, check.commonDir, at.gitDir]) if (dir) for (const name of ['HEAD', 'index', 'config', 'config.worktree']) into.watched.add(path.join(dir, name));
-  const records = await listConfig(folder, at);
+  // Two reads that do not need each other. The index is listed from the top of the working tree, so it has every path
+  // and not only those under a subfolder.
+  const [records, listed] = await Promise.all([listConfig(folder, at), scanGitOk(folder, ['-C', at.top, 'ls-files', '--stage', '-z'], at, true)]);
   into.entries.push(...commandConfigEntries(records, submodule).filter((e) => !isOwnWorktree(e, at.gitDir, folder)));
   for (const origin of configOrigins(records)) into.watched.add(path.resolve(folder, origin));
-  // From the top of the working tree, so the index lists every path and not only those under a subfolder.
-  const listed = await scanGitOk(folder, ['-C', at.top, 'ls-files', '--stage', '-z'], at, true);
   const links = parsed('git ls-files', () => parseGitlinks(listed));
   for (const link of links) {
     const sub = path.join(at.top, link);
@@ -360,10 +362,10 @@ async function locateRepository(folder: string, check: GitDirCheck, trustRoot: s
 
 async function scanRepository(cwd: string, check: GitDirCheck): Promise<ConfigScan & { gitDir: string | null }> {
   const at = await locateRepository(cwd, check, cwd);
-  if (!at) return { entries: [], files: null, trusted: new Set(), gitDir: null };
+  if (!at) return { entries: [], files: null, trusted: new Set(), dirs: new Map(), gitDir: null };
   const into: Scanned = { entries: [], watched: new Set(), submodules: 0 };
   await scanOne(path.resolve(cwd), check, at, into, undefined, 0);
-  return { entries: into.entries, files: [...into.watched].map((file) => ({ file, stamp: localFileStamp(file, cwd) })), trusted: new Set(), gitDir: at.gitDir };
+  return { entries: into.entries, files: [...into.watched].map((file) => ({ file, stamp: localFileStamp(file, cwd) })), trusted: new Set(), dirs: new Map(), gitDir: at.gitDir };
 }
 
 /**
@@ -388,15 +390,15 @@ async function configScan(cwd: string, fresh = false): Promise<ConfigScan> {
 }
 
 /** Refuse (details.reason "untrusted-git-config", details.entries) while the folder's command settings are not trusted for the workspace under way. */
-async function requireTrusted(cwd: string): Promise<void> {
+async function requireTrusted(cwd: string): Promise<ConfigScan> {
   const scan = await configScan(cwd);
-  if (!scan.entries.length) return;
+  if (!scan.entries.length) return scan;
   const ctx = trustContext.getStore();
   if (ctx) {
-    if (scan.trusted.has(ctx.ws.id)) return;
+    if (scan.trusted.has(ctx.ws.id)) return scan;
     if (await ctx.host.autoRun?.isApproved(ctx.ws, 'git-config', 'repo', gitConfigTrustSpec(scan.entries))) {
       scan.trusted.add(ctx.ws.id);
-      return;
+      return scan;
     }
   }
   throw new QuiverError('AUTH_REQUIRED', untrustedGitConfigMessage(scan.entries), { reason: 'untrusted-git-config', entries: scan.entries });
@@ -440,6 +442,19 @@ interface RepoDirs {
 
 /** Where the repository keeps its files, or a clear error when the folder is not inside one. */
 export async function repoDirs(cwd: string): Promise<RepoDirs> {
+  // Through the trust gate each time, then from the scan it checked. By real path too: a folder opened through a
+  // junction that points elsewhere now is another folder.
+  const scan = await requireTrusted(cwd);
+  const key = `${cwd}\0${realFolder(path.resolve(cwd))}`;
+  const known = scan.dirs.get(key);
+  if (known) return known;
+  const dirs = await findRepoDirs(cwd);
+  // Kept only when nothing the scan depends on changed while git looked.
+  if (scan.files && (await configScan(cwd)) === scan) scan.dirs.set(key, dirs);
+  return dirs;
+}
+
+async function findRepoDirs(cwd: string): Promise<RepoDirs> {
   const result = await git(cwd, ['rev-parse', '--absolute-git-dir', '--git-common-dir', '--show-toplevel'], { allowFailure: true });
   if (result.code !== 0) {
     const stderr = result.stderr.trim().replace(/^fatal: /, '');
@@ -565,11 +580,13 @@ export async function defaultBranch(root: string): Promise<{ ref: string; name: 
  */
 export async function branches(cwd: string): Promise<GitBranch[]> {
   const root = await repoRoot(cwd);
-  const base = await defaultBranch(root);
   const listArgs = (format: string) => ['for-each-ref', `--format=${format}`, '--sort=-committerdate', 'refs/heads', 'refs/remotes'];
-  const [listed, merged] = await Promise.all([
+  const [listed, { base, merged }] = await Promise.all([
     git(root, listArgs(GIT_BRANCH_FORMAT), { allowFailure: true }),
-    git(root, ['for-each-ref', `--merged=${base?.ref ?? 'HEAD'}`, '--format=%(refname)', 'refs/heads', 'refs/remotes'], { allowFailure: true }),
+    defaultBranch(root).then(async (base) => ({
+      base,
+      merged: await git(root, ['for-each-ref', `--merged=${base?.ref ?? 'HEAD'}`, '--format=%(refname)', 'refs/heads', 'refs/remotes'], { allowFailure: true }),
+    })),
   ]);
   // `%(worktreepath)` came with git 2.23; an older git refuses the whole format, and then no branch names a worktree.
   let list = listed;

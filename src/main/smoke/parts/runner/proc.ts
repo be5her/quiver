@@ -2,11 +2,12 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { HostEventMessage, RunnerOutputChunk, RunnerProcInfo, RunnerTask, RunnerWaitResult, WorkspaceInfo } from '@quiver/core';
+import { findNode } from '../../fake-tsh';
 import { freePort, processAlive, until, type SmokeSection } from '../../part';
 
 // A dev server stand-in: starts a grandchild (to check the whole tree is stopped), prints "ready on <port>" once it
 // listens, leaves a prompt without a line break, and answers stdin: `crash` exits with 3, `burst` prints 6000 lines,
-// anything else is echoed. Run by Electron's own binary as Node, so the smoke needs no Node on PATH.
+// anything else is echoed.
 const FIXTURE = `
 const net = require('net');
 const cp = require('child_process');
@@ -35,17 +36,16 @@ process.stdin.on('data', (d) => {
 const section: SmokeSection = async ({ host, check, run, ws, folder, rpc, toolNames }) => {
   const store = host.workspaces.get(ws.id)!.store;
   await fs.writeFile(path.join(folder, 'runner-fixture.cjs'), FIXTURE);
-  const node = `"${process.execPath}"`;
-  const asNode = [{ id: 'n', key: 'ELECTRON_RUN_AS_NODE', value: '1', enabled: true }];
+  const node = `"${findNode()}"`;
   const task = (t: Partial<RunnerTask> & Pick<RunnerTask, 'id' | 'command'>): RunnerTask => ({ name: t.id, cwd: '', env: [], autoRestart: false, source: 'saved', ...t });
   const port = await freePort();
   const port2 = await freePort();
-  await store.put('runner', task({ id: 'smoke-srv', command: `${node} runner-fixture.cjs ${port}`, env: asNode, readyPattern: 'ready on \\d+', autoRestart: true, port }));
-  await store.put('runner', task({ id: 'smoke-port', command: `${node} runner-fixture.cjs ${port2}`, env: asNode, port: port2 }));
+  await store.put('runner', task({ id: 'smoke-srv', command: `${node} runner-fixture.cjs ${port}`, readyPattern: 'ready on \\d+', autoRestart: true, port }));
+  await store.put('runner', task({ id: 'smoke-port', command: `${node} runner-fixture.cjs ${port2}`, port: port2 }));
   await store.put('runner', task({ id: 'smoke-echo', command: 'echo hello from %RUNNER_WORD%$RUNNER_WORD', env: [{ id: 'w', key: 'RUNNER_WORD', value: 'quiver', enabled: true }] }));
   await store.put('runner', task({ id: 'smoke-bad', command: 'exit 7' }));
   // A task whose port the fixture server already holds: it must not be called ready because of it.
-  await store.put('runner', task({ id: 'smoke-held', command: `${node} -e "setTimeout(() => {}, 20000)"`, env: asNode, port }));
+  await store.put('runner', task({ id: 'smoke-held', command: `${node} -e "setTimeout(() => {}, 20000)"`, port }));
   await store.put('runner', task({ id: 'smoke-unsafe', command: 'exit 0', readyPattern: '(a+)+$' }));
 
   // Count what the supervisor announces.
@@ -259,7 +259,7 @@ const section: SmokeSection = async ({ host, check, run, ws, folder, rpc, toolNa
     await fs.writeFile(path.join(otherFolder, 'runner-fixture.cjs'), FIXTURE);
     const other = await run<WorkspaceInfo>('workspace.open', { path: otherFolder }, null);
     const otherPort = await freePort();
-    await host.workspaces.get(other.id)!.store.put('runner', task({ id: 'smoke-close', command: `${node} runner-fixture.cjs ${otherPort}`, env: asNode, readyPattern: 'ready on' }));
+    await host.workspaces.get(other.id)!.store.put('runner', task({ id: 'smoke-close', command: `${node} runner-fixture.cjs ${otherPort}`, readyPattern: 'ready on' }));
     const closing = await run<RunnerProcInfo>('runner.proc.start', { taskId: 'smoke-close' }, other.id);
     await run('runner.proc.wait', { taskId: 'smoke-close', timeoutMs: 15_000 }, other.id);
     const closeGrand = Number(/grandchild (\d+)/.exec((await run<RunnerOutputChunk>('runner.proc.output', { taskId: 'smoke-close', after: 0, limit: 50 }, other.id)).lines.map((l) => l.text).join('\n'))?.[1]);

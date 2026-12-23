@@ -1,14 +1,7 @@
 import { inject, untracked } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { Database } from 'lucide';
-import { ConnectionTab } from './connection-tab';
 import { DbActions } from './db-actions';
-import { DbSidebar } from './db-sidebar';
-import { HistoryTab } from './history-tab';
-import { QueryTab } from './query-tab';
-import { RedisTab } from './redis-tab';
-import { SearchTab } from './search-tab';
-import { TableTab } from './table-tab';
 
 export { DbActions } from './db-actions';
 export { DbError } from './db-error';
@@ -22,14 +15,14 @@ export const dbModuleUI = defineModuleUI({
   icon: Database,
   order: 20,
   availability: 'workspace',
-  sidebar: DbSidebar,
+  sidebar: () => import('./db-sidebar').then((m) => m.DbSidebar),
   tabs: {
-    'db.connection': ConnectionTab,
-    'db.query': QueryTab,
-    'db.table': TableTab,
-    'db.redis': RedisTab,
-    'db.history': HistoryTab,
-    'db.search': SearchTab,
+    'db.connection': () => import('./connection-tab').then((m) => m.ConnectionTab),
+    'db.query': () => import('./query-tab').then((m) => m.QueryTab),
+    'db.table': () => import('./table-tab').then((m) => m.TableTab),
+    'db.redis': () => import('./redis-tab').then((m) => m.RedisTab),
+    'db.history': () => import('./history-tab').then((m) => m.HistoryTab),
+    'db.search': () => import('./search-tab').then((m) => m.SearchTab),
   },
   actions: () => {
     const db = inject(DbActions);

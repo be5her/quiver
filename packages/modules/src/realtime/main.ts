@@ -455,14 +455,16 @@ export const realtimeModule = defineModule({
   id: 'realtime',
   collections: { [REALTIME_COLLECTION]: RealtimeConnectionSchema },
   commands: [connectionList, connectionGet, connectionSave, connectionDelete, connect, disconnect, send, messageList, messageClear, messageWait],
-  onWorkspaceOpen: async (workspace, host) => {
+  onWorkspaceOpened: async (workspace, host) => {
     if (!autoRunEnabled(host)) return;
     for (const conn of await listConnections(workspace)) {
       if (!conn.autoConnect) continue;
       if (!(await mayAutoRun(workspace, host, 'realtime-connection', conn.id, `realtime connection "${conn.name}"`, () => autoRunSpec(workspace, host, conn)))) continue;
       try {
         const { target, resolved } = await resolveTarget(workspace, host, conn);
-        await runtime.connect(workspace, host, conn, target, await resolvedSecretValues(workspace, host, resolved, target.url));
+        const secrets = await resolvedSecretValues(workspace, host, resolved, target.url);
+        if (host.workspaces.get(workspace.id) !== workspace) return;
+        await runtime.connect(workspace, host, conn, target, secrets);
       } catch (err) {
         console.warn(`[quiver] connection "${conn.name}" did not open: ${(err as Error).message}`);
       }

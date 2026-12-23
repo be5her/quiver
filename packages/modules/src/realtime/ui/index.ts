@@ -1,9 +1,7 @@
 import { inject, untracked } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { Radio } from 'lucide';
-import { RealtimeConnectionTab } from './connection-tab';
 import { RealtimeActions } from './realtime-actions';
-import { RealtimeSidebar } from './realtime-sidebar';
 
 export const realtimeModuleUI = defineModuleUI({
   id: 'realtime',
@@ -11,9 +9,9 @@ export const realtimeModuleUI = defineModuleUI({
   icon: Radio,
   order: 15,
   availability: 'workspace',
-  sidebar: RealtimeSidebar,
+  sidebar: () => import('./realtime-sidebar').then((m) => m.RealtimeSidebar),
   tabs: {
-    'realtime.connection': RealtimeConnectionTab,
+    'realtime.connection': () => import('./connection-tab').then((m) => m.RealtimeConnectionTab),
   },
   actions: () => {
     const realtime = inject(RealtimeActions);

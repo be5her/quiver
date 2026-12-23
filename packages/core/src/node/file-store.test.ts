@@ -39,6 +39,20 @@ describe('collectionOf', () => {
   });
 });
 
+describe('FileStore writes', () => {
+  it('tries again when Windows refuses the rename because another program has the file open', async () => {
+    const { store } = await tempStore();
+    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(new Error('EPERM'), { code: 'EPERM' }));
+    try {
+      await store.writeLocal('secrets', { a: 1 });
+      expect(rename).toHaveBeenCalledTimes(2);
+    } finally {
+      rename.mockRestore();
+    }
+    expect(await store.readLocal('secrets', null)).toEqual({ a: 1 });
+  });
+});
+
 describe('FileStore external changes', () => {
   it('reload picks up a file written outside the store and reports it once', async () => {
     const { store, root, changes } = await tempStore();
@@ -191,7 +205,39 @@ describe('FileStore item files', () => {
   });
 });
 
+describe('FileStore reads', () => {
+  it('lists a collection larger than one batch in the order of its files', async () => {
+    const { store, root } = await tempStore();
+    const dir = path.join(root, 'things');
+    await fs.mkdir(dir, { recursive: true });
+    const ids = Array.from({ length: 50 }, (_, i) => `t${String(i).padStart(2, '0')}`);
+    await Promise.all(ids.map((id) => fs.writeFile(path.join(dir, `${id}.json`), JSON.stringify({ id }))));
+    expect((await store.list('things')).map((t) => t.id)).toEqual(ids);
+  });
+});
+
 describe('FileStore logs', () => {
+  it('reads the newest entries of a log far longer than one read, whatever its line lengths', async () => {
+    const { store, root } = await tempStore();
+    const file = path.join(root, 'local', 'long.jsonl');
+    // Lines of a few bytes, of more than one read (256 KB) and with characters of several bytes across its borders.
+    const entries = Array.from({ length: 400 }, (_, id) => ({ id, text: 'é€😀'.repeat(id % 97 === 0 ? 40_000 : id % 50) }));
+    await fs.writeFile(file, entries.map((e) => JSON.stringify(e) + '\n').join(''));
+    const newest = [...entries].reverse();
+    expect(await store.readLog('long', 1)).toEqual(newest.slice(0, 1));
+    expect(await store.readLog('long', 150)).toEqual(newest.slice(0, 150));
+    expect(await store.readLog('long', 10_000)).toEqual(newest);
+    expect(await store.readLog('long', 0)).toEqual([]);
+  });
+
+  it('skips blank and corrupt lines, and takes a last line without a line break', async () => {
+    const { store, root } = await tempStore();
+    await fs.writeFile(path.join(root, 'local', 'odd.jsonl'), '\n{"id":1}\n{"id":\n\n{"id":2}\r\n{"id":3}');
+    expect(await store.readLog('odd', 10)).toEqual([{ id: 3 }, { id: 2 }, { id: 1 }]);
+    await fs.writeFile(path.join(root, 'local', 'empty.jsonl'), '');
+    expect(await store.readLog('empty', 10)).toEqual([]);
+  });
+
   it('writeLog replaces the log in one step, oldest first, and leaves no temp file behind', async () => {
     const { store, root } = await tempStore();
     for (const id of [1, 2, 3]) await store.appendLog('history', { id });

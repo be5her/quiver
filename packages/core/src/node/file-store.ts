@@ -3,8 +3,13 @@ import path from 'node:path';
 import type { z } from 'zod';
 import type { Entity, StoreApi } from '../types';
 import { keepUnknownFields } from '../unknown-fields';
+import { withRetry } from './auto-run-store';
 
 const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
+/** How many items of a collection are read at once: more than the four file threads Node has gains nothing. */
+const READ_AT_ONCE = 16;
+/** How much of a log is read at a time, from its end. */
+const LOG_CHUNK_BYTES = 256 * 1024;
 
 function assertSafe(name: string, what: string): void {
   if (!SAFE_NAME.test(name)) throw new Error(`Unsafe ${what} name: ${name}`);
@@ -13,12 +18,12 @@ function assertSafe(name: string, what: string): void {
 async function writeAtomic(file: string, content: string): Promise<void> {
   const tmp = `${file}.${process.pid}.tmp`;
   await fs.writeFile(tmp, content, 'utf8');
-  await fs.rename(tmp, file);
+  await withRetry(() => fs.rename(tmp, file));
 }
 
 async function readJson<T>(file: string): Promise<T | undefined> {
   try {
-    return JSON.parse(await fs.readFile(file, 'utf8')) as T;
+    return JSON.parse(await withRetry(() => fs.readFile(file, 'utf8'))) as T;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw err;
@@ -101,9 +106,13 @@ export class FileStore implements StoreApi {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     }
-    for (const file of files) {
-      if (!file.endsWith('.json')) continue;
-      const item = await readJson<Entity>(path.join(dir, file));
+    files = files.filter((file) => file.endsWith('.json'));
+    const items: (Entity | undefined)[] = [];
+    for (let at = 0; at < files.length; at += READ_AT_ONCE) {
+      items.push(...(await Promise.all(files.slice(at, at + READ_AT_ONCE).map((file) => readJson<Entity>(path.join(dir, file))))));
+    }
+    for (const [i, file] of files.entries()) {
+      const item = items[i];
       if (!item || typeof item.id !== 'string') continue;
       // put and remove act on `<id>.json`, so an item in a file of another name (a committed `z.json` saying it is
       // `b`) would win over `b.json` on every load: edits and deletes of `b` would not stick. Such files are left out.
@@ -300,25 +309,53 @@ export class FileStore implements StoreApi {
     await fs.appendFile(path.join(this.localDir, `${name}.jsonl`), JSON.stringify(entry) + '\n', 'utf8');
   }
 
+  /** The newest `limit` entries, newest first. Read from the end of the file, so an old, long log costs no more than its last entries. */
   async readLog<T>(name: string, limit: number): Promise<T[]> {
     assertSafe(name, 'log');
-    let text: string;
+    let file: Awaited<ReturnType<typeof fs.open>>;
     try {
-      text = await fs.readFile(path.join(this.localDir, `${name}.jsonl`), 'utf8');
+      file = await fs.open(path.join(this.localDir, `${name}.jsonl`), 'r');
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
       throw err;
     }
-    const lines = text.split('\n').filter(Boolean);
     const out: T[] = [];
-    for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
+    const take = (parts: Buffer[]) => {
+      const line = Buffer.concat(parts).toString('utf8');
+      if (!line || out.length >= limit) return;
       try {
-        out.push(JSON.parse(lines[i]) as T);
+        out.push(JSON.parse(line) as T);
       } catch {
         // skip corrupt line
       }
+    };
+    try {
+      let at = (await file.stat()).size;
+      // The start of the line whose end was read already, in file order.
+      let rest: Buffer[] = [];
+      while (at > 0 && out.length < limit) {
+        const size = Math.min(LOG_CHUNK_BYTES, at);
+        at -= size;
+        const chunk = Buffer.allocUnsafe(size);
+        for (let got = 0; got < size; ) {
+          const { bytesRead } = await file.read(chunk, got, size - got, at + got);
+          // Cut short meanwhile (the log was cleared): nothing below is known to be whole.
+          if (!bytesRead) return out;
+          got += bytesRead;
+        }
+        let end = size;
+        for (let i = chunk.lastIndexOf(10, end - 1); i !== -1 && out.length < limit; i = end > 0 ? chunk.lastIndexOf(10, end - 1) : -1) {
+          take([chunk.subarray(i + 1, end), ...rest]);
+          rest = [];
+          end = i;
+        }
+        rest.unshift(chunk.subarray(0, end));
+      }
+      if (at === 0) take(rest);
+      return out;
+    } finally {
+      await file.close();
     }
-    return out;
   }
 
   async writeLog(name: string, entries: unknown[]): Promise<void> {

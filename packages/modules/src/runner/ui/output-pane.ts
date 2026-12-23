@@ -53,7 +53,7 @@ interface ShownLine {
         @if (l.stream === 'divider') {
           <div class="flex items-center gap-2 px-3 py-1 text-[10px] text-muted uppercase tracking-wide select-none"><span class="h-px flex-1 bg-edge"></span>{{ l.plain }}<span class="h-px flex-1 bg-edge"></span></div>
         } @else {
-          <div class="px-3 whitespace-pre-wrap break-all hover:bg-surface" [class.text-danger]="l.stream === 'stderr'" [class.text-muted]="l.stream === 'system'" [class.italic]="l.stream === 'system'" [attr.data-stream]="l.stream" [attr.title]="l.at" data-testid="runner-output-line">@for (s of l.spans; track $index) {<span [style]="s.css">{{ s.text }}</span>}</div>
+          <div class="px-3 whitespace-pre-wrap break-all hover:bg-surface" [class.skip-offscreen-17]="$index < $count - drawnTail" [class.text-danger]="l.stream === 'stderr'" [class.text-muted]="l.stream === 'system'" [class.italic]="l.stream === 'system'" [attr.data-stream]="l.stream" [attr.title]="l.at" data-testid="runner-output-line">@for (s of l.spans; track $index) {<span [style]="s.css">{{ s.text }}</span>}</div>
         }
       }
       @if (!lines().length) {
@@ -78,6 +78,8 @@ export class RunnerOutput {
   /** Whether the task has a process to write to. */
   readonly live = input(false);
 
+  /** The last lines are always drawn, so following scrolls to where the output really ends. */
+  protected readonly drawnTail = 150;
   protected readonly icons = { ArrowDownToLine, CornerDownLeft, Eraser, Search, TriangleAlert };
   protected readonly lines = signal<ShownLine[]>([]);
   protected readonly dropped = signal(0);

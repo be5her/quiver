@@ -6,9 +6,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { app } from 'electron';
 import { CLI_EXIT, CLI_TOKEN_HEADER, keyValue, newApiRequest, newCollection, newEnvironment, type ApiRun, type Check, type Environment, type GitStatus, type RealtimeConnectionSummary, type TodoItem, type WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { CliAccess } from '../../cli-access';
 import { CLI_ENDPOINT_FILE, CLI_TOKEN_FILE, type CliEndpointInfo } from '../../cli-files';
+import { findNode } from '../fake-tsh';
 import { definePart } from '../part';
 
 interface CliRun {
@@ -17,13 +18,17 @@ interface CliRun {
   stderr: string;
 }
 
-/** The built CLI, run the way the packaged shims run it: this Electron as plain Node on out/main/cli.js. */
-function quiver(args: string[], env: Record<string, string> = {}): Promise<CliRun> {
-  const childEnv: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1', ...env };
+/**
+ * The built CLI (out/main/cli.js) on plain Node. `program` is this Electron run as Node for the one call that checks
+ * what the packaged shims do; the rest run on Node itself, which starts and ends far faster.
+ */
+function quiver(args: string[], env: Record<string, string> = {}, program = findNode()): Promise<CliRun> {
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  if (program === process.execPath) childEnv.ELECTRON_RUN_AS_NODE = '1';
   for (const key of Object.keys(childEnv)) if (key.startsWith('QUIVER_SMOKE') || key.startsWith('QUIVER_SECRET_')) delete childEnv[key];
   Object.assign(childEnv, env);
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [path.join(app.getAppPath(), 'out', 'main', 'cli.js'), ...args], { env: childEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawn(program, [path.join(app.getAppPath(), 'out', 'main', 'cli.js'), ...args], { env: childEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (c) => (stdout += c));
@@ -77,10 +82,23 @@ export default definePart({
       { info, tokenLength: token.length, tokenMode: tokenMode.toString(8) },
     );
 
-    const listed = await connected(['list']);
+    // The way of the packaged shims, this Electron as plain Node: started here and looked at last, since it ends slowly.
+    const packaged = quiver(['--user-data-dir', userData, '--json', 'list', 'todo'], {}, process.execPath);
+
+    // The calls that only read run at once.
+    const [listed, listedTodo, listedAll, described, envs, listedGit, listedTeleport, describedKube] = await Promise.all([
+      connected(['list']),
+      connected(['list', 'todo']),
+      connected(['list', '--all']),
+      connected(['describe', 'todo.add']),
+      connected(['api.environment.list', '--workspace', folder]),
+      connected(['list', 'git']),
+      connected(['list', 'teleport']),
+      connected(['describe', 'teleport.kube.action']),
+    ]);
     const rows = json<{ id: string; mutating: boolean; hidden: boolean }[]>(listed.stdout) ?? [];
-    const todoOnly = json<{ id: string }[]>((await connected(['list', 'todo'])).stdout) ?? [];
-    const withHidden = json<{ id: string }[]>((await connected(['list', '--all'])).stdout) ?? [];
+    const todoOnly = json<{ id: string }[]>(listedTodo.stdout) ?? [];
+    const withHidden = json<{ id: string }[]>(listedAll.stdout) ?? [];
     check(
       'cli: list gives every command with whether it changes data, a module filter, hidden ones only with --all',
       listed.code === 0 &&
@@ -93,7 +111,6 @@ export default definePart({
       { code: listed.code, count: rows.length, todo: todoOnly.map((r) => r.id), stderr: listed.stderr },
     );
 
-    const described = await connected(['describe', 'todo.add']);
     const description = json<{ id: string; input: { properties?: Record<string, unknown>; required?: string[] }; example: { args: string[] } }>(described.stdout);
     check(
       'cli: describe gives the input schema and an example',
@@ -102,7 +119,6 @@ export default definePart({
     );
 
     // A read command in the workspace, with the secret unmasked: the CLI is the user, not an agent.
-    const envs = await connected(['api.environment.list', '--workspace', folder]);
     const local = (json<Environment[]>(envs.stdout) ?? []).find((e) => e.name === 'local');
     const agentEnvs = await host.invoke('api.environment.list', {}, { caller: 'mcp', workspaceId: ws.id });
     const agentToken = agentEnvs.ok ? (agentEnvs.result as Environment[]).find((e) => e.name === 'local')?.variables.find((v) => v.key === 'token')?.value : undefined;
@@ -125,9 +141,9 @@ export default definePart({
     );
 
     // The new git and kube commands are listed, and the CLI runs git as the user while the agent permissions refuse agents.
-    const gitRows = json<{ id: string; mutating: boolean }[]>((await connected(['list', 'git'])).stdout) ?? [];
-    const kubeRows = json<{ id: string; mutating: boolean }[]>((await connected(['list', 'teleport'])).stdout) ?? [];
-    const describedAction = json<{ id: string; input: { properties?: Record<string, unknown> } }>((await connected(['describe', 'teleport.kube.action'])).stdout);
+    const gitRows = json<{ id: string; mutating: boolean }[]>(listedGit.stdout) ?? [];
+    const kubeRows = json<{ id: string; mutating: boolean }[]>(listedTeleport.stdout) ?? [];
+    const describedAction = json<{ id: string; input: { properties?: Record<string, unknown> } }>(describedKube.stdout);
     check(
       'cli: list shows the git branch, stash and tag commands and the kube actions, with whether they change data, and describe gives their schema',
       ['git.branch.delete', 'git.merge', 'git.rebase', 'git.stash.push', 'git.reset', 'git.discard', 'git.tag.push'].every((id) => gitRows.find((r) => r.id === id)?.mutating === true) &&
@@ -139,7 +155,7 @@ export default definePart({
       { git: gitRows.length, kube: kubeRows.map((r) => r.id), described: Boolean(describedAction) },
     );
     const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-cli-git-'));
-    const inRepo = (...args: string[]) => runToEnd('git', args, { cwd: repo });
+    const inRepo = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: repo });
     await inRepo('init', '-q', '-b', 'main');
     await inRepo('config', 'user.name', 'Smoke');
     await inRepo('config', 'user.email', 'smoke@quiver.test');
@@ -266,8 +282,10 @@ export default definePart({
     // No app: exit 3, unless --headless=auto runs it in-process instead.
     const nowhere = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-cli-nowhere-'));
     const autoData = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-cli-auto-'));
-    const unreachable = await quiver(['--user-data-dir', nowhere, '--json', 'todo.list', '--workspace', nowhere]);
-    const auto = await quiver(['--user-data-dir', nowhere, '--headless=auto', '--data-dir', autoData, '--json', 'tools.uuid.generate']);
+    const [unreachable, auto] = await Promise.all([
+      quiver(['--user-data-dir', nowhere, '--json', 'todo.list', '--workspace', nowhere]),
+      quiver(['--user-data-dir', nowhere, '--headless=auto', '--data-dir', autoData, '--json', 'tools.uuid.generate']),
+    ]);
     check(
       'cli: with no app to reach it exits 3, and --headless=auto runs in-process instead',
       unreachable.code === CLI_EXIT.unreachable && unreachable.stderr.includes('not running') && auto.code === 0 && auto.stdout.length > 0,
@@ -323,7 +341,7 @@ export default definePart({
           }
         }
         // The app removes an endpoint file whose pid is gone (at start and when it cannot listen); a live pid keeps its file.
-        const gone = spawn(process.execPath, ['-e', ''], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: 'ignore', windowsHide: true });
+        const gone = spawn(findNode(), ['-e', ''], { stdio: 'ignore', windowsHide: true });
         const deadPid = await new Promise<number>((resolve) => gone.on('close', () => resolve(gone.pid ?? 0)));
         const access = new CliAccess(stale, 'x');
         await writeEndpoint(impostorPort, process.pid);
@@ -385,16 +403,20 @@ export default definePart({
       await write('requests', newApiRequest({ name: 'Expects 201', collectionId: mixed.id, url: '{{baseUrl}}/anything', checks: [check200('c3', '201')] }));
 
       const tokenOf = (r: CliRun) => json<Environment>(r.stdout)?.variables.find((v) => v.key === 'token')?.value;
-      const fromEnv = await headless(['api.environment.get', '--id', environment.id], { QUIVER_SECRET_TOKEN: 'from-env' });
       const secretsFile = path.join(data, 'secrets.json');
       await fs.writeFile(secretsFile, JSON.stringify({ token: 'from-file' }));
-      const fromFile = await headless(['api.environment.get', '--id', environment.id, '--secrets', secretsFile], { QUIVER_SECRET_TOKEN: 'from-env' });
+      const [fromEnv, fromFile] = await Promise.all([
+        headless(['api.environment.get', '--id', environment.id], { QUIVER_SECRET_TOKEN: 'from-env' }),
+        headless(['api.environment.get', '--id', environment.id, '--secrets', secretsFile], { QUIVER_SECRET_TOKEN: 'from-env' }),
+      ]);
       // A secret the app encrypted on this machine cannot be read headless: a clear error, unless the value is handed in.
       const secretsDoc = path.join(project, '.quiver', 'local', 'secrets.json');
       await fs.writeFile(secretsDoc, JSON.stringify({ [`${environment.id}/s`]: 'enc:c2VhbGVk' }));
-      const sealed = await headless(['api.environment.get', '--id', environment.id]);
+      const [sealed, handedIn] = await Promise.all([
+        headless(['api.environment.get', '--id', environment.id]),
+        headless(['api.environment.get', '--id', environment.id], { QUIVER_SECRET_TOKEN: 'from-env' }),
+      ]);
       const sealedError = json<{ code: string; message: string }>(sealed.stderr);
-      const handedIn = await headless(['api.environment.get', '--id', environment.id], { QUIVER_SECRET_TOKEN: 'from-env' });
       check(
         'cli: headless reads a secret from QUIVER_SECRET_<NAME> or --secrets, and refuses one only the app can decrypt with SECRET_UNAVAILABLE',
         tokenOf(fromEnv) === 'from-env' && tokenOf(fromFile) === 'from-file' && sealed.code === CLI_EXIT.failed && sealedError?.code === 'SECRET_UNAVAILABLE' && sealedError.message.includes('QUIVER_SECRET_TOKEN') && tokenOf(handedIn) === 'from-env',
@@ -420,9 +442,11 @@ export default definePart({
       const mixedRun = await headless(['api.collection.run', '--collection', mixed.id, '--environment', environment.id, '--reporter', 'junit', '--out', report], { QUIVER_SECRET_TOKEN: 'from-env' });
       const finished = json<ApiRun>(mixedRun.stdout);
       const xml = await fs.readFile(report, 'utf8').catch(() => '');
-      const passRun = await headless(['api.collection.run', '--collection', passing.id, '--environment', environment.id], { QUIVER_SECRET_TOKEN: 'from-env' });
+      const [passRun, junitStdout] = await Promise.all([
+        headless(['api.collection.run', '--collection', passing.id, '--environment', environment.id], { QUIVER_SECRET_TOKEN: 'from-env' }),
+        headless(['api.collection.run', '--collection', passing.id, '--environment', environment.id, '--reporter', 'junit'], { QUIVER_SECRET_TOKEN: 'from-env' }),
+      ]);
       const passed = json<ApiRun>(passRun.stdout);
-      const junitStdout = await headless(['api.collection.run', '--collection', passing.id, '--environment', environment.id, '--reporter', 'junit'], { QUIVER_SECRET_TOKEN: 'from-env' });
       check(
         'cli: api.collection.run waits for the run, writes JUnit, and exits 4 on a failed check and 0 when all pass',
         mixedRun.code === CLI_EXIT.checksFailed &&
@@ -450,6 +474,9 @@ export default definePart({
         if (at !== -1) leaked.push(`${name}: ${text.slice(Math.max(0, at - 300), at + 40)}`);
       }
       check('cli: a secret from the environment is never written to the project', leaked.length === 0, leaked);
+
+      const shim = await packaged;
+      check("cli: the packaged shims' way, Electron run as Node, answers the same", shim.code === 0 && shim.stdout === listedTodo.stdout, { code: shim.code, stderr: shim.stderr });
     } finally {
       for (const dir of [project, data, nowhere, autoData]) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
     }

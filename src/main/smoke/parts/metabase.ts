@@ -627,6 +627,8 @@ export default definePart({
         await until(async () => Boolean(await js(`Boolean(${treeItem('Orders by customer')})`)), 4000);
         await js(`${treeItem('Orders by customer')}?.click()`);
         await until(async () => Boolean(await js(`Boolean(${v('[data-testid=mb-param-customer]')})`)), 6000);
+        // The tab ran on open; Run answers again once that is done.
+        await until(async () => /\d/.test(await text('[data-testid=mb-rowcount]')));
         await setValue('[data-testid=mb-param-customer]', 'Linus');
         await wait(200);
         await click('[data-testid=mb-run]');
@@ -710,6 +712,8 @@ export default definePart({
           await until(async () => Boolean(await js(`Boolean(${tableItem(name)})`)), 6000);
           await js(`${tableItem(name)}?.click()`);
           await until(async () => (await tableText('[data-testid=mb-table-name]')).includes(name) && (await loadedRows()) >= 0, 6000);
+          // The fields come with the list of tables, and the rows can be faster: a sort or a filter needs both.
+          await until(async () => Number(await js(`${inTable('[data-testid=mb-filter-field]')}?.options.length ?? 0`)) > 0);
         };
         const mbql0 = fakeMetabase.seen.mbql.length;
         await openTable('orders');

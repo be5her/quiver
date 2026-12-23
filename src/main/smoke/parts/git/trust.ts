@@ -2,7 +2,7 @@ import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GitConfigCommandEntry, GitDiffFile, GitStatus, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { findNode } from '../../fake-tsh';
 import { until, type SmokeSection } from '../../part';
 
@@ -32,7 +32,7 @@ const section: SmokeSection = async (t) => {
   const repo = async (name: string) => {
     const folder = path.join(dir, name);
     await fs.mkdir(folder);
-    const sh = (...args: string[]) => runToEnd('git', args, { cwd: folder });
+    const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder });
     await sh('init', '-q', '-b', 'main');
     await sh('config', 'user.name', 'Smoke');
     await sh('config', 'user.email', 'smoke@quiver.test');

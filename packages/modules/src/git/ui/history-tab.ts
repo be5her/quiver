@@ -30,7 +30,7 @@ const PAGE = 100;
           @for (c of commits(); track c.hash) {
             <button
               type="button"
-              class="w-full flex flex-col gap-0.5 px-3 py-1.5 text-left border-b border-edge/50 hover:bg-elevated"
+              class="skip-offscreen-51 w-full flex flex-col gap-0.5 px-3 py-1.5 text-left border-b border-edge/50 hover:bg-elevated"
               [class.bg-elevated]="c.hash === current()"
               data-testid="git-commit-row"
               [attr.data-hash]="c.hash"

@@ -134,8 +134,12 @@ export async function writeFakeTsh(dir: string, redisPort: number): Promise<Fake
   };
 }
 
-/** `npm run smoke` always has node on PATH; resolve it to an absolute path so spawn needs no shell. */
+/**
+ * The Node that runs the fakes and fixtures, as an absolute path so spawn needs no shell: the one `npm run smoke` runs
+ * on, else the one on PATH. Electron run as Node would do as well, but it starts and above all ends far slower.
+ */
 export function findNode(): string {
+  if (process.env.QUIVER_SMOKE_NODE) return process.env.QUIVER_SMOKE_NODE;
   const name = process.platform === 'win32' ? 'node.exe' : 'node';
   for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
     const candidate = path.join(dir, name);

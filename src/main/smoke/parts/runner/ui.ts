@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { RunnerTask } from '@quiver/core';
+import { findNode } from '../../fake-tsh';
 import { freePort, until, type SmokeSection } from '../../part';
 
 // A dev server stand-in for the panel: prints a coloured line, then "ready on <port>" in green once it listens, and
@@ -29,8 +30,7 @@ const section: SmokeSection = async ({ host, check, run, ws, folder }) => {
   const port = await freePort();
   await fs.writeFile(path.join(folder, 'runner-ui-fixture.cjs'), FIXTURE);
   await fs.writeFile(path.join(folder, 'Makefile'), 'ui-hello:\n\techo hello from make\n');
-  const asNode = [{ id: 'n', key: 'ELECTRON_RUN_AS_NODE', value: '1', enabled: true }];
-  const task = await run<RunnerTask>('runner.task.save', { task: { name: 'ui server', command: `"${process.execPath}" runner-ui-fixture.cjs ${port}`, env: asNode, readyPattern: 'ready on \\d+', port } }, ws.id);
+  const task = await run<RunnerTask>('runner.task.save', { task: { name: 'ui server', command: `"${findNode()}" runner-ui-fixture.cjs ${port}`, readyPattern: 'ready on \\d+', port } }, ws.id);
 
   return {
     ui: async ({ js, wait, shot }) => {

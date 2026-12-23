@@ -2,7 +2,6 @@ import { inject, untracked } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { ListChecks } from 'lucide';
 import { TodoActions } from './todo-actions';
-import { TodoSidebar } from './todo-sidebar';
 
 export const todoModuleUI = defineModuleUI({
   id: 'todo',
@@ -10,7 +9,7 @@ export const todoModuleUI = defineModuleUI({
   icon: ListChecks,
   order: 60,
   availability: 'workspace',
-  sidebar: TodoSidebar,
+  sidebar: () => import('./todo-sidebar').then((m) => m.TodoSidebar),
   tabs: {},
   actions: () => {
     const todos = inject(TodoActions);

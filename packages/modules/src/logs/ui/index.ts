@@ -1,9 +1,7 @@
 import { inject, untracked } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { Logs } from 'lucide';
-import { LogsConnectionTab } from './connection-tab';
 import { LogsActions } from './logs-actions';
-import { LogsSidebar } from './logs-sidebar';
 
 export const logsModuleUI = defineModuleUI({
   id: 'logs',
@@ -11,9 +9,9 @@ export const logsModuleUI = defineModuleUI({
   icon: Logs,
   order: 27,
   availability: 'workspace',
-  sidebar: LogsSidebar,
+  sidebar: () => import('./logs-sidebar').then((m) => m.LogsSidebar),
   tabs: {
-    'logs.connection': LogsConnectionTab,
+    'logs.connection': () => import('./connection-tab').then((m) => m.LogsConnectionTab),
   },
   actions: () => {
     const logs = inject(LogsActions);

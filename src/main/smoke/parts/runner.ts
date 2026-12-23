@@ -1,10 +1,10 @@
-import { definePart, runSections } from '../part';
+import { defineSections } from '../part';
 import tasks from './runner/tasks';
 import proc from './runner/proc';
 import ui from './runner/ui';
 
-export default definePart({
+export default defineSections({
   name: 'runner',
   summary: 'Process runner: tasks, processes, output',
-  run: (t) => runSections(t, [tasks, proc, ui]),
+  sections: { tasks, proc, ui },
 });

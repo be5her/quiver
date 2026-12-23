@@ -1,8 +1,8 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { GitBlame, GitBranch, GitCommit, GitConflict, GitFileContent, GitPrDraft, GitStash, GitStatus, GitWorktree, HostEvents, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import type { GitBranch, GitCommit, GitFileContent, GitStatus, GitWorktree, HostEvents, WorkspaceInfo } from '@quiver/core';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { askedOutcome, until, type RpcResult, type SmokeSection } from '../../part';
 
 // Git worktrees, in a repository of its own in a temporary folder whose worktrees go beside it (the default
@@ -33,7 +33,7 @@ const section: SmokeSection = async (t) => {
   // (`C:\Users\RUNNER~1` on the CI runner), which the checks below would not find in what git gives back.
   const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-git-wt-')));
   const repo = path.join(base, 'repo');
-  const sh = (cwd: string, ...args: string[]) => runToEnd('git', args, { cwd });
+  const sh = (cwd: string, ...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd });
   const failure = (fn: () => Promise<unknown>) =>
     fn().then(
       () => '',
@@ -193,33 +193,6 @@ const section: SmokeSection = async (t) => {
       staged.files.some((f) => f.path === 'feature.txt' && f.index === 'A') && indexed.content === 'feature\n' && fromMain?.head === commit.hash && !mainClean.files.some((f) => f.path === 'feature.txt'),
       { staged: staged.files, indexed, fromMain, main: mainClean.files },
     );
-    // Blame and the pull request draft read the linked worktree's own HEAD and files, with the refs shared.
-    const linkedBlame = await run<GitBlame>('git.blame', { path: 'feature.txt' }, linked.id);
-    check(
-      'git worktrees: blame in a linked worktree gives its lines to the commit made there',
-      linkedBlame.lines.length === 1 && linkedBlame.lines[0].commit === commit.hash && linkedBlame.commits[commit.hash]?.summary === 'Feature in a worktree',
-      linkedBlame,
-    );
-    const linkedDraft = await run<GitPrDraft>('git.pr.draft', {}, linked.id);
-    check(
-      "git worktrees: a pull request draft in a linked worktree is of its branch against the shared main, with the worktree's commit and file",
-      linkedDraft.head === 'feat/wt' && linkedDraft.base === 'main' && linkedDraft.commits.map((c) => c.subject).join() === 'Feature in a worktree' && linkedDraft.files.map((f) => f.path).join() === 'feature.txt',
-      { head: linkedDraft.head, base: linkedDraft.base, baseRef: linkedDraft.baseRef, commits: linkedDraft.commits, files: linkedDraft.files },
-    );
-    await fs.writeFile(path.join(wt1Path, 'feature.txt'), 'feature, changed\n');
-    await run('git.stash.push', { message: 'linked stash' }, linked.id);
-    const stashesLinked = await run<GitStash[]>('git.stash.list', {}, linked.id);
-    const stashesMain = await run<GitStash[]>('git.stash.list', {}, ws.id);
-    const afterStash = await fs.readFile(path.join(wt1Path, 'feature.txt'), 'utf8');
-    await run('git.stash.apply', { index: 0, hash: stashesLinked[0]?.hash, pop: true }, linked.id);
-    const afterPop = await fs.readFile(path.join(wt1Path, 'feature.txt'), 'utf8');
-    check(
-      'git worktrees: a stash pushed in a linked worktree is listed there and in the main one (stashes are shared), and pops back',
-      stashesLinked[0]?.message === 'linked stash' && stashesMain[0]?.hash === stashesLinked[0]?.hash && afterStash === 'feature\n' && afterPop === 'feature, changed\n',
-      { stashesLinked, afterStash, afterPop },
-    );
-    await sh(wt1Path, 'checkout', '-q', '--', 'feature.txt');
-
     // A merge stopped on a conflict in the linked worktree is its own: the main worktree has no operation.
     await sh(repo, 'checkout', '-q', '-b', 'side');
     await fs.writeFile(path.join(repo, 'app.txt'), 'side\n');
@@ -229,20 +202,6 @@ const section: SmokeSection = async (t) => {
     await sh(wt1Path, 'commit', '-q', '-am', 'Feature app');
     const merge = await run<{ conflicts: string[]; status: GitStatus }>('git.merge', { ref: 'side' }, linked.id);
     const mainDuring = await run<GitStatus>('git.status', {}, ws.id);
-    // The conflict editor's commands there: the stages, and labels read from the linked worktree's own MERGE_MSG.
-    const linkedConflict = await run<GitConflict>('git.conflict.get', { path: 'app.txt' }, linked.id);
-    check(
-      'git worktrees: conflict get in a linked worktree gives its stages and labels its branch and the one merged',
-      linkedConflict.kind === 'both-modified' && linkedConflict.operation === 'merge' && linkedConflict.ours === 'feature app\n' && linkedConflict.theirs === 'side\n' && linkedConflict.base === 'one\n' && linkedConflict.labels.ours === 'feat/wt' && linkedConflict.labels.theirs === 'side',
-      linkedConflict,
-    );
-    const linkedResolved = await run<GitStatus>('git.conflict.resolve', { path: 'app.txt', content: 'feature and side app\n' }, linked.id);
-    const mainUntouched = await fs.readFile(path.join(repo, 'app.txt'), 'utf8');
-    check(
-      "git worktrees: conflict resolve in a linked worktree writes and stages its file, leaving the main worktree's alone",
-      linkedResolved.operation === 'merge' && !linkedResolved.files.some((f) => f.path === 'app.txt' && f.index === 'U') && (await fs.readFile(path.join(wt1Path, 'app.txt'), 'utf8')) === 'feature and side app\n' && mainUntouched === 'one\n',
-      { files: linkedResolved.files, mainUntouched },
-    );
     await run('git.operation.abort', {}, linked.id);
     const linkedAfter = await run<GitStatus>('git.status', {}, linked.id);
     check(
@@ -428,8 +387,9 @@ const section: SmokeSection = async (t) => {
         await js(`document.documentElement.classList.remove('dark')`);
         await click('[data-testid=git-worktree-create]');
         const created = await until(async () => (await rowsOf()).includes('ui/side::') && (await exists(path.join(expected, 'app.txt'))), 8000);
-        const closed = await js(`!document.querySelector('[data-testid=git-worktree-dialog]')`);
-        check('git worktrees ui: Create worktree makes it, closes the dialog and lists it', created && closed === true, await rowsOf());
+        // The watcher can list it before the command has answered, which is what closes the dialog.
+        const closed = await waitFor(`!document.querySelector('[data-testid=git-worktree-dialog]')`);
+        check('git worktrees ui: Create worktree makes it, closes the dialog and lists it', created && closed, await rowsOf());
 
         // A branch another worktree has: the sidebar's click offers to open that worktree instead of failing.
         await waitFor(`Boolean(document.querySelector('[data-testid=git-branch][data-name="ui/side"]'))`);

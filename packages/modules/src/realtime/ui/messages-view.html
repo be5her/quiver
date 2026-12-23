@@ -15,6 +15,7 @@
         type="button"
         class="w-full text-left px-2 py-1 border-b border-edge/60 hover:bg-elevated flex items-center gap-2 min-w-0"
         [class.bg-elevated]="m.id === selectedId()"
+        [class.skip-offscreen-25]="$index < $count - drawnTail"
         data-testid="realtime-message"
         [attr.data-direction]="m.direction"
         [attr.data-kind]="m.kind"

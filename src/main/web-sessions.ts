@@ -1,4 +1,4 @@
-import { BrowserWindow, app, session, type BrowserWindowConstructorOptions, type Cookie, type Session } from 'electron';
+import { BrowserWindow, app, session, type BrowserWindowConstructorOptions, type ClearStorageDataOptions, type Cookie, type Session } from 'electron';
 import { QuiverError, SIGN_IN_URL_REFUSED, isSignInUrl, type WebResponse, type WebSessionsApi, type WebSignInOptions } from '@quiver/core';
 import { iconPath } from './window';
 
@@ -12,6 +12,13 @@ const BROWSER_TOKENS = new Set(['Mozilla', 'AppleWebKit', 'Chrome', 'Safari']);
 export function browserUserAgent(ua: string = app.userAgentFallback): string {
   return ua.replace(/\s+([^\s/()]+)\/\S+/g, (token, name: string) => (BROWSER_TOKENS.has(name) ? token : '')).trim();
 }
+
+/**
+ * Every kind of storage a page can keep in a session. Named rather than left out: "everything" makes Chromium also go
+ * through browsing data Quiver's sessions never hold (ad measurement, shared storage), which takes it 2 to 12 seconds
+ * and had every sign-out wait for it.
+ */
+const STORAGES: NonNullable<ClearStorageDataOptions['storages']> = ['cookies', 'filesystem', 'indexdb', 'localstorage', 'shadercache', 'serviceworkers', 'cachestorage'];
 
 /** The window title for a page at `url`: what the window is for and the origin it shows, as there is no address bar. */
 function titleFor(title: string, url: string): string {
@@ -207,7 +214,12 @@ export class ElectronWebSessions implements WebSessionsApi {
         win.webContents.on('did-stop-loading', () => armReveal(idleMs));
       }
       win.webContents.on('did-navigate-in-page', (_event, url, isMainFrame) => isMainFrame && void check(url));
-      win.webContents.on('did-finish-load', () => void check(win.webContents.getURL()));
+      // A page can still report that it finished while its window closes, and by then there is nothing left to ask.
+      const page = win.webContents;
+      const checkPage = () => {
+        if (!settled && !page.isDestroyed()) void check(page.getURL());
+      };
+      page.on('did-finish-load', checkPage);
       win.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
         // Only an address that never loads is an error; -3 is an aborted load, which redirects produce.
         if (isMainFrame && !committed && code !== -3) settle(false, new Error(`Could not open ${url}: ${description}`));
@@ -216,7 +228,7 @@ export class ElectronWebSessions implements WebSessionsApi {
       // swaps its view, a popup that posted back) is caught by looking again every couple of seconds.
       const poll = setInterval(() => {
         if (settled || win.isDestroyed()) return clearInterval(poll);
-        if (committed) void check(win.webContents.getURL());
+        if (committed) checkPage();
       }, 2000);
       void win.loadURL(options.url).catch(() => {});
     });
@@ -279,8 +291,6 @@ export class ElectronWebSessions implements WebSessionsApi {
     const open = this.pending.get(partition);
     if (open && !open.win.isDestroyed()) open.win.close();
     const ses = this.get(partition);
-    await ses.clearStorageData();
-    await ses.clearCache();
-    await ses.clearAuthCache();
+    await Promise.all([ses.clearStorageData({ storages: STORAGES }), ses.clearCache(), ses.clearAuthCache()]);
   }
 }

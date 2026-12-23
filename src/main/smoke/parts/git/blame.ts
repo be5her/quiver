@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GitBlame, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { until, type RpcResult, type SmokeSection } from '../../part';
 
 // Git blame (lane A of docs/plans/git-blame-conflicts-pr-worktrees.md), on a repository of its own in a temporary
@@ -26,7 +26,7 @@ interface Repo {
 }
 
 async function buildRepo(folder: string): Promise<Repo> {
-  const sh = (...args: string[]) => runToEnd('git', args, { cwd: folder });
+  const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder });
   const commit = async (author: string, date: string, message: string) => {
     await sh('add', '-A');
     await sh('commit', '-q', `--author=${author} <${author.toLowerCase()}@quiver.test>`, `--date=${date}`, '-m', message);

@@ -22,13 +22,13 @@
   ],
   "scripts": {
     "dev": "node scripts/dev.mjs",
-    "build": "electron-vite build && npm run build -w @quiver/renderer",
+    "build": "node scripts/build.mjs",
     "preview": "npm run build -w @quiver/renderer && electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && npm run typecheck -w @quiver/renderer",
     "test": "vitest run",
     "smoke": "node scripts/smoke.mjs",
     "cli": "node scripts/cli.mjs",
-    "package": "npm run build && electron-builder --publish never",
+    "package": "npm run build -- --force && electron-builder --publish never",
     "icon": "electron scripts/render-icon.cjs",
     "release:plan": "node scripts/release/plan.mjs stable"
   },

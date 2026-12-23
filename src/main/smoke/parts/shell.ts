@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
-import { BrowserWindow, session, type DownloadItem } from 'electron';
+import { app, BrowserWindow, session, type DownloadItem } from 'electron';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_PALETTE, quitsWhenMainWindowCloses, resolvePalette, trayVisible } from '@quiver/core';
@@ -49,46 +49,58 @@ export default definePart({
     // elsewhere is stopped, and the title names the origin shown, whatever the page sets.
     if (host.api.web) {
       const web = host.api.web;
+      // What the open window asked for so far. A page asks for /tried once it has made its attempts.
+      const asked = new Set<string>();
       const server = createServer((req, res) => {
+        asked.add(req.url ?? '');
+        if (req.url === '/tried') return void res.writeHead(204).end();
         if (req.url === '/redirect') return void res.writeHead(302, { location: 'http://evil.example.invalid/landed' }).end();
         if (req.url === '/file') return void res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="planted.bin"' }).end('planted');
         res.writeHead(200, { 'content-type': 'text/html' });
         // A frame that navigates itself away from https/loopback, and a page that starts a download.
         if (req.url === '/frames') return void res.end('<!doctype html><title>Frames</title><iframe src="/inner"></iframe><script>setTimeout(()=>{const a=document.createElement("a");a.href="/file";a.download="planted.bin";document.body.appendChild(a);a.click()},50)</script>');
-        if (req.url === '/inner') return void res.end('<!doctype html><p>inner</p><script>setTimeout(()=>{location.href="http://evil.example.invalid/frame"},50)</script>');
+        if (req.url === '/inner') return void res.end('<!doctype html><p>inner</p><script>setTimeout(()=>{location.href="http://evil.example.invalid/frame";setTimeout(()=>fetch("/tried"),50)},50)</script>');
         res.end(
           '<!doctype html><title>Fake</title><script>document.title="Totally Google";' +
-            'setTimeout(()=>{window.open("file:///C:/Windows/win.ini");window.open("http://evil.example.invalid/popup");location.href="http://evil.example.invalid/nav"},50)</script>',
+            'setTimeout(()=>{window.open("file:///C:/Windows/win.ini");window.open("http://evil.example.invalid/popup");location.href="http://evil.example.invalid/nav";setTimeout(()=>fetch("/tried"),50)},50)</script>',
         );
       });
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
       const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
       try {
         const seen: string[] = [];
-        const signIn = async (url: string, ms: number) => {
+        // Closes the window 400 ms after `tried` says it made its attempts, however long it took to get there: time for one that is not stopped to show.
+        const signIn = async (url: string, tried: () => boolean) => {
+          asked.clear();
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), ms);
+          let over = false;
+          void until(() => over || tried()).then(() => setTimeout(() => controller.abort(), 400));
           try {
             return await web.signIn({ partition: 'smoke-guard', url, title: 'Smoke guard', done: (at) => (seen.push(at), false), signal: controller.signal }).then(
               () => 'closed',
               (err: Error) => err.message,
             );
           } finally {
-            clearTimeout(timer);
+            over = true;
           }
         };
         let title = '';
-        let popups = 0;
         const watcher = setInterval(() => {
-          const wins = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed() && w.getTitle().startsWith('Smoke guard'));
-          if (wins[0]) title = wins[0].getTitle();
-          popups = Math.max(popups, wins.length - 1);
+          const shown = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.getTitle().startsWith('Smoke guard'));
+          if (shown) title = shown.getTitle();
         }, 50);
-        await signIn(`${base}/page`, 1500);
+        // Counted as they are created, not as they are open: a sign-in answers before its window has finished closing, so
+        // the next one can open beside it. Each of the two sign-ins opens its own window; any more is a popup.
+        let opened = 0;
+        const onWindow = () => void opened++;
+        app.on('browser-window-created', onWindow);
+        await signIn(`${base}/page`, () => asked.has('/tried'));
         // A followed redirect would fail to load the unknown host and end the sign-in with that error; stopped, it waits.
-        const redirected = await signIn(`${base}/redirect`, 800);
+        const redirected = await signIn(`${base}/redirect`, () => asked.has('/redirect'));
         clearInterval(watcher);
-        const refused = await signIn('http://evil.example.invalid/login', 500);
+        const refused = await signIn('http://evil.example.invalid/login', () => true);
+        app.off('browser-window-created', onWindow);
+        const popups = opened - 2;
         check(
           'sign-in window: navigation, redirects and popups to anything but https or loopback http are stopped, the title names the origin and the page cannot change it, and a plain http address is not opened',
           seen.length > 0 && seen.every((u) => u.startsWith(base)) && title === `Smoke guard — ${base}` && popups === 0 && redirected === 'closed' && refused.includes('must be https'),
@@ -117,7 +129,7 @@ export default definePart({
             for (const frame of w.webContents.mainFrame.framesInSubtree) frameUrls.add(frame.url);
           }
         }, 50);
-        await signIn(`${base}/frames`, 1500);
+        await signIn(`${base}/frames`, () => asked.has('/tried') && states.length > 0);
         clearInterval(frameWatcher);
         await new Promise((resolve) => setTimeout(resolve, 300));
         guarded.off('will-download', onDownload);

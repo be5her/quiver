@@ -3,6 +3,16 @@
 @source '../../../packages/modules/src';
 @custom-variant dark (&:where(.dark, .dark *));
 
+/*
+ * A row of a long list that is not laid out or painted while it is scrolled out of view; the number is its height in
+ * pixels until it has been drawn once. In a list that follows its end, leave it off the last screenful of rows: the end
+ * must be measured, not estimated, to scroll to it.
+ */
+@utility skip-offscreen-* {
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(--value(integer) * 1px);
+}
+
 /* Default palette (Slate & Mint). The Theme service overrides these with the palette chosen in Settings. */
 :root {
   --canvas: #eef1f3;

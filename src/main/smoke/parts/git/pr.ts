@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GhStatus, GitDiffFile, GitPrCheckWithLog, GitPullRequest, GitPullRequestDetail, GitStatus, HostEvents, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { writeFakeGh, type FakeGhPr, type FakeGhState } from '../../fake-gh';
 import type { RpcResult, SmokeSection } from '../../part';
 
@@ -97,7 +97,7 @@ const section: SmokeSection = async (t) => {
     else process.env.QUIVER_GH_PATH = previousGh;
     await fs.rm(ghDir, { recursive: true, force: true }).catch(() => {});
   };
-  const sh = (...args: string[]) => runToEnd('git', args, { cwd: folder });
+  const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder });
   const failure = (fn: () => Promise<unknown>) =>
     fn().then(
       () => '',

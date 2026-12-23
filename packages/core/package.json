@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "description": "Quiver engine: command registry, models, variable resolution, storage. No Electron or UI framework imports.",
   "exports": {
     ".": "./src/index.ts",

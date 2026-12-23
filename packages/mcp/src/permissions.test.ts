@@ -5,7 +5,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CommandRegistry, defaultGlobalConfig, defineCommand, type AgentPermissionRule, type CommandContext, type GlobalConfig, type HostApi, type WorkspaceApi } from '@quiver/core';
 import { afterEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { buildMcpServer, startMcpServer, type McpCallEntry, type McpSession, type RunningMcpServer } from './index';
+import { startMcpServer, type McpCallEntry, type McpSession, type RunningMcpServer } from './index';
+import { buildMcpServer } from './tools';
 
 function fakeHost(mcp: Partial<GlobalConfig['mcp']> = {}): HostApi {
   const config = defaultGlobalConfig();

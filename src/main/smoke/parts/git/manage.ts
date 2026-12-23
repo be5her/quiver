@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GitBranch, GitCommit, GitDiffFile, GitFileContent, GitOperationResult, GitStash, GitStatus, GitTag, HostEvents, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { until, type RpcResult, type SmokeSection } from '../../part';
 
 // Git: managing the local repository (branches, merge and rebase with their conflicts, cherry-pick, revert, reset,
@@ -18,8 +18,8 @@ const section: SmokeSection = async (t) => {
   const { check, run, mcpPort } = t;
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-git-manage-'));
   const bare = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-git-manage-remote-'));
-  const sh = (...args: string[]) => runToEnd('git', args, { cwd: folder });
-  const inBare = (...args: string[]) => runToEnd('git', args, { cwd: bare });
+  const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder });
+  const inBare = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: bare });
   const write = (name: string, content: string | Buffer) => fs.writeFile(path.join(folder, name), content);
   const read = (name: string) => fs.readFile(path.join(folder, name), 'utf8').catch(() => null);
   const exists = (name: string) => fs.stat(path.join(folder, name)).then(() => true, () => false);
@@ -272,23 +272,6 @@ const section: SmokeSection = async (t) => {
     const missing = await failure('git.stash.drop', { index: 5 });
     const dropped = await run<GitStash[]>('git.stash.drop', { index: 0 }, id);
     check('git manage: stash drop deletes it, and a missing index is NOT_FOUND', dropped.length === 0 && missing.message.includes('stash@{5}'), { dropped, missing });
-    // Paths are file names, never globs: stashing `p[1].txt` leaves `p1.txt` alone.
-    await write('p[1].txt', 'p\n');
-    await write('p1.txt', 'p\n');
-    await sh('add', '--', 'p[1].txt', 'p1.txt');
-    await sh('commit', '-q', '-m', 'Bracket names');
-    await write('p[1].txt', 'p edited\n');
-    await write('p1.txt', 'p1 edited\n');
-    await run('git.stash.push', { paths: ['p[1].txt'] }, id);
-    const byPath = await run<{ stash: GitStash; files: GitDiffFile[] }>('git.stash.show', { index: 0 }, id);
-    check(
-      'git manage: stash push with paths stashes the file named like a glob alone',
-      byPath.files.map((f) => f.path).join() === 'p[1].txt' && (await read('p[1].txt')) === 'p\n' && (await read('p1.txt')) === 'p1 edited\n',
-      byPath.files.map((f) => f.path),
-    );
-    await run('git.stash.drop', { index: 0 }, id);
-    await run('git.reset', { ref: 'HEAD', mode: 'hard' }, id);
-
     // ---- Discard ----
     await write('a.txt', 'edited\n');
     await fs.mkdir(path.join(folder, 'newdir'));

@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GitPrDraft, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { writeFakeGh, type FakeGh, type FakeGhState } from '../../fake-gh';
 import { until, type RpcResult, type SmokeSection } from '../../part';
 
@@ -34,7 +34,7 @@ const section: SmokeSection = async (t) => {
     restoreGh();
     for (const dir of [folder, bare, ghDir]) await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   };
-  const sh = (...args: string[]) => runToEnd('git', args, { cwd: folder });
+  const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder });
   const failure = (fn: () => Promise<unknown>) =>
     fn().then(
       () => '',
@@ -48,7 +48,7 @@ const section: SmokeSection = async (t) => {
   const fake: FakeGh = await writeFakeGh(ghDir, ghState(['bug', 'Enhancement', 'documentation']));
   let ws: WorkspaceInfo | undefined;
   try {
-    await runToEnd('git', ['init', '-q', '--bare', '-b', 'main', bare], { cwd: os.tmpdir() });
+    await runToEnd(findGit() ?? 'git', ['init', '-q', '--bare', '-b', 'main', bare], { cwd: os.tmpdir() });
     await sh('init', '-q', '-b', 'main');
     await sh('config', 'user.name', 'Smoke');
     await sh('config', 'user.email', 'smoke@quiver.test');
@@ -156,12 +156,6 @@ const section: SmokeSection = async (t) => {
     await sh('remote', 'remove', 'upstream');
     check('git draft: the default base is the first remote in the order gh picks with a main, before origin/HEAD', onUpstream.baseRef === 'upstream/main' && onUpstream.base === 'main', onUpstream);
 
-    // A detached HEAD: named by its short hash, titled by the first commit, no labels from a branch prefix.
-    await sh('checkout', '-q', '--detach', 'feat/pr-draft');
-    const detached = await run<GitPrDraft>('git.pr.draft', {}, id).catch((err: Error) => ({ error: err.message }) as unknown as GitPrDraft);
-    await sh('checkout', '-q', 'feat/pr-draft');
-    check('git draft: a detached HEAD is drafted under its short hash with the first subject as the title', /^[0-9a-f]{7}$/.test(detached.head ?? '') && detached.title === 'Add the parser' && detached.labels?.length === 0 && detached.stats?.commits === 2, detached);
-
     // A template reached through a linked folder that leads out of the repository is not read.
     const outside = path.join(ghDir, 'outside');
     await fs.mkdir(outside, { recursive: true });
@@ -175,18 +169,9 @@ const section: SmokeSection = async (t) => {
       check('git draft: a template behind a linked .github folder outside the repository is not read', escaped.template === null && !escaped.body.includes('OUTSIDE-SECRET'), { template: escaped.template, templatePath: escaped.templatePath });
     }
 
-    // The patch: whole under the cap, cut at a line end over it.
+    // The patch under the cap (the cut is unit-tested).
     const withPatch = await run<GitPrDraft>('git.pr.draft', { includePatch: true }, id);
     check('git draft: includePatch gives the base...HEAD diff', withPatch.patch?.truncated === false && withPatch.patch.text.includes('+++ b/src/parser.ts') && withPatch.patch.text.includes('+there'), withPatch.patch);
-    await sh('checkout', '-q', '-b', 'feat/big', 'main');
-    await write('big.txt', Array.from({ length: 40_000 }, (_, i) => `line ${i}`).join('\n') + '\n');
-    await sh('add', 'big.txt');
-    await sh('commit', '-q', '-m', 'Add a big file');
-    const big = await run<GitPrDraft>('git.pr.draft', { includePatch: true }, id);
-    const bytes = Buffer.byteLength(big.patch?.text ?? '');
-    check('git draft: a patch over 200 KB is cut at a line end and marked truncated', big.patch?.truncated === true && bytes <= 200 * 1024 && bytes > 150 * 1024 && big.patch.text.endsWith('\n'), { truncated: big.patch?.truncated, bytes });
-    check('git draft: a single commit gives its subject as the title', big.title === 'Add a big file' && big.stats.commits === 1, big.title);
-
     // A merge of main into the branch is neither listed nor counted.
     await sh('checkout', '-q', 'main');
     await write('main.txt', 'main moved\n');

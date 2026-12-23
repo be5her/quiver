@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { checkGitDir, localFileStamp, localPathKind, networkGitDirRefusal } from './git';
+import { checkGitDir, localFileStamp, localPathKind, networkGitDirRefusal, unwrapGit } from './git';
 
 // The pre-check reads a repository's files as text before any git runs; these repositories are folders made by hand
 // (HEAD, objects, refs), no git needed.
@@ -177,5 +177,27 @@ describe('checkGitDir', () => {
     const inner = path.join(outer, 'inner');
     mkdirSync(path.join(inner, '.git'), { recursive: true });
     expect(networkGitDirRefusal(inner)).toContain('core.worktree');
+  });
+});
+
+describe('unwrapGit', () => {
+  const root = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'quiver-gitexe-')));
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+  const put = (...parts: string[]) => {
+    const file = path.join(root, ...parts);
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, '');
+    return file;
+  };
+
+  it('gives the real git of the same installation for the wrapper on PATH, and any other git as it is', () => {
+    const real = put('Git', 'mingw64', 'bin', 'git.exe');
+    expect(unwrapGit(put('Git', 'cmd', 'git.exe'))).toBe(real);
+    expect(unwrapGit(put('Git', 'bin', 'git.exe'))).toBe(real);
+    expect(unwrapGit(real)).toBe(real);
+    const arm = put('Arm', 'clangarm64', 'bin', 'git.exe');
+    expect(unwrapGit(put('Arm', 'cmd', 'git.exe'))).toBe(arm);
+    // No real git beside it, a shim of a package manager, another name: untouched.
+    for (const other of [put('Alone', 'cmd', 'git.exe'), put('Git', 'shims', 'git.exe'), put('Git', 'cmd', 'git.com')]) expect(unwrapGit(other)).toBe(other);
   });
 });

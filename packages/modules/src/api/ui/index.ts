@@ -2,16 +2,6 @@ import { inject, untracked } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { Globe } from 'lucide';
 import { ApiActions } from './api-actions';
-import { RunTab } from './run-tab';
-import { DiffTab } from './diff-tab';
-import { CertificatesTab } from './certificates-tab';
-import { ApiSidebar } from './api-sidebar';
-import { CollectionTab } from './collection-tab';
-import { CookieJarTab } from './cookie-jar-tab';
-import { EnvironmentTab } from './environment-tab';
-import { HistoryTab } from './history-tab';
-import { RequestTab } from './request-tab';
-import { SchemaTab } from './schema-tab';
 
 export { ApiActions } from './api-actions';
 export { ApiVariables } from './api-variables';
@@ -24,17 +14,17 @@ export const apiModuleUI = defineModuleUI({
   icon: Globe,
   order: 10,
   availability: 'workspace',
-  sidebar: ApiSidebar,
+  sidebar: () => import('./api-sidebar').then((m) => m.ApiSidebar),
   tabs: {
-    'api.request': RequestTab,
-    'api.environment': EnvironmentTab,
-    'api.collection': CollectionTab,
-    'api.graphql.schema': SchemaTab,
-    'api.history': HistoryTab,
-    'api.cookies': CookieJarTab,
-    'api.run': RunTab,
-    'api.diff': DiffTab,
-    'api.certificates': CertificatesTab,
+    'api.request': () => import('./request-tab').then((m) => m.RequestTab),
+    'api.environment': () => import('./environment-tab').then((m) => m.EnvironmentTab),
+    'api.collection': () => import('./collection-tab').then((m) => m.CollectionTab),
+    'api.graphql.schema': () => import('./schema-tab').then((m) => m.SchemaTab),
+    'api.history': () => import('./history-tab').then((m) => m.HistoryTab),
+    'api.cookies': () => import('./cookie-jar-tab').then((m) => m.CookieJarTab),
+    'api.run': () => import('./run-tab').then((m) => m.RunTab),
+    'api.diff': () => import('./diff-tab').then((m) => m.DiffTab),
+    'api.certificates': () => import('./certificates-tab').then((m) => m.CertificatesTab),
   },
   actions: () => {
     const api = inject(ApiActions);

@@ -1,10 +1,8 @@
 import { inject } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { ShieldCheck } from 'lucide';
-import { KubeQueryTab } from './kube-query-tab';
 import { TeleportActions } from './teleport-actions';
 import { TeleportRenewalStatusItem } from './teleport-renewal-status-item';
-import { TeleportSidebar } from './teleport-sidebar';
 
 /**
  * App-wide Teleport access: one section per cluster (a tsh profile), pinned resources on top,
@@ -19,8 +17,8 @@ export const teleportModuleUI = defineModuleUI({
   icon: ShieldCheck,
   order: 25,
   availability: 'always',
-  sidebar: TeleportSidebar,
-  tabs: { 'teleport.kube': KubeQueryTab },
+  sidebar: () => import('./teleport-sidebar').then((m) => m.TeleportSidebar),
+  tabs: { 'teleport.kube': () => import('./kube-query-tab').then((m) => m.KubeQueryTab) },
   // Keep me logged in: reports whether the window is in front and announces renewals, also while Teleport is hidden.
   statusItems: [TeleportRenewalStatusItem],
   statusItemsWhenHidden: true,

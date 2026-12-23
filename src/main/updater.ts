@@ -1,5 +1,5 @@
 import { app } from 'electron';
-import { autoUpdater } from 'electron-updater';
+import type { AppUpdater } from 'electron-updater';
 import { QuiverError, type UpdateChannel, type UpdateState, type UpdatesApi } from '@quiver/core';
 
 export const RELEASES_URL = 'https://github.com/be5her/quiver/releases';
@@ -60,11 +60,11 @@ function describe(err: unknown): string {
 export class Updater implements UpdatesApi {
   private current: UpdateState;
   private pending: Promise<UpdateState> | null = null;
+  private updater: Promise<AppUpdater> | null = null;
 
   constructor(private readonly opts: UpdaterOptions) {
     const s = support();
     this.current = { supported: s.supported, installable: s.installable, reason: s.reason, current: opts.version, status: 'idle', url: RELEASES_URL, channel: 'stable', betaSupported: s.beta };
-    if (s.supported) this.attach();
   }
 
   state(): UpdateState {
@@ -80,7 +80,12 @@ export class Updater implements UpdatesApi {
     this.opts.emit(this.state());
   }
 
-  private attach(): void {
+  /** electron-updater, loaded and set up with the first check, which comes a while after the start. */
+  private autoUpdater(): Promise<AppUpdater> {
+    return (this.updater ??= import('electron-updater').then((m) => this.attach(m.default.autoUpdater)));
+  }
+
+  private attach(autoUpdater: AppUpdater): AppUpdater {
     autoUpdater.autoDownload = false;
     // The default, kept explicit: a copy leaving beta must not go back to the older stable release.
     autoUpdater.allowDowngrade = false;
@@ -105,6 +110,7 @@ export class Updater implements UpdatesApi {
       // Errors during a check or download surface through their promises; this catches the rest (e.g. the install on quit).
       if (!this.pending) this.set({ status: 'error', error: describe(err), progress: undefined });
     });
+    return autoUpdater;
   }
 
   async check(trigger: 'manual' | 'auto' = 'manual'): Promise<UpdateState> {
@@ -113,9 +119,10 @@ export class Updater implements UpdatesApi {
     if (this.current.status === 'downloading' || this.current.status === 'downloaded') return this.state();
     this.pending = (async () => {
       this.set({ status: 'checking', trigger, error: undefined });
-      // electron-updater turns prereleases on by itself when the running version is one; the channel decides instead.
-      autoUpdater.allowPrerelease = this.followsBeta();
       try {
+        const autoUpdater = await this.autoUpdater();
+        // electron-updater turns prereleases on by itself when the running version is one; the channel decides instead.
+        autoUpdater.allowPrerelease = this.followsBeta();
         const result = await autoUpdater.checkForUpdates();
         const checkedAt = new Date().toISOString();
         if (result?.isUpdateAvailable) {
@@ -145,7 +152,7 @@ export class Updater implements UpdatesApi {
     this.pending = (async () => {
       this.set({ status: 'downloading', progress: { percent: 0, transferred: 0, total: 0, bytesPerSecond: 0 }, error: undefined });
       try {
-        await autoUpdater.downloadUpdate();
+        await (await this.autoUpdater()).downloadUpdate();
         if (this.current.status !== 'downloaded') this.set({ status: 'downloaded', progress: undefined });
       } catch (err) {
         this.set({ status: 'error', error: describe(err), progress: undefined });
@@ -160,6 +167,7 @@ export class Updater implements UpdatesApi {
   async install(): Promise<void> {
     if (this.current.status !== 'downloaded') throw new QuiverError('INVALID_INPUT', 'No update has been downloaded yet.');
     // Let the command's reply reach the caller before the app goes away.
+    const autoUpdater = await this.autoUpdater();
     setTimeout(() => autoUpdater.quitAndInstall(true, true), 300);
   }
 }

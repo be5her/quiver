@@ -558,14 +558,16 @@ export const mcpModule = defineModule({
   id: 'mcp',
   collections: { [MCP_COLLECTION]: McpServerSchema },
   commands: [serverList, serverGet, serverSave, serverDelete, serverDiscover, serverImport, connect, disconnect, ping, toolList, toolCall, resourceList, resourceRead, promptList, promptGet, rawRequest, loggingLevel, logList, logClear],
-  onWorkspaceOpen: async (workspace, host) => {
+  onWorkspaceOpened: async (workspace, host) => {
     if (!autoRunEnabled(host)) return;
     for (const server of await listServers(workspace)) {
       if (!server.autoConnect) continue;
       if (!(await mayAutoRun(workspace, host, 'mcp-server', server.id, `MCP server "${server.name}"`, () => autoRunSpec(workspace, host, server)))) continue;
       try {
         const target = await resolveTarget(workspace, host, server);
-        await runtime.connect(workspace, host, server, target, await resolvedSecretValues(workspace, host, server));
+        const secrets = await resolvedSecretValues(workspace, host, server);
+        if (host.workspaces.get(workspace.id) !== workspace) return;
+        await runtime.connect(workspace, host, server, target, secrets);
       } catch (err) {
         console.warn(`[quiver] MCP server "${server.name}" did not connect: ${(err as Error).message}`);
       }

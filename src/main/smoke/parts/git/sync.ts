@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GitBranch, GitBranchSyncItem, GitBranchSyncResult, HostEvents, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { until, type RpcResult, type SmokeSection } from '../../part';
 
 // Pulling, pushing and syncing branches other than the current one, against a bare repository as the remote and a
@@ -22,7 +22,7 @@ const section: SmokeSection = async (t) => {
   const other = path.join(base, 'other');
   const wt = path.join(base, 'side-wt');
   const sh = async (cwd: string, ...args: string[]) => {
-    const r = await runToEnd('git', args, { cwd });
+    const r = await runToEnd(findGit() ?? 'git', args, { cwd });
     if (r.code !== 0) throw new Error(`git ${args.join(' ')} in ${cwd}: ${r.stderr}`);
     return r.stdout.trim();
   };
@@ -305,7 +305,7 @@ const section: SmokeSection = async (t) => {
         const mainBehind = await behind('main');
 
         // The menu of main, which is not checked out: Pull from origin/main, Push, Sync.
-        await js(`document.querySelector('[data-testid=git-branches-row][data-kind=local][data-name=main] [data-testid=git-branches-menu]').click()`);
+        await js(`document.querySelector('[data-testid=git-branches-row][data-kind=local][data-name=main] [data-testid=git-branches-menu]')?.click()`);
         await waitFor(`Boolean(document.querySelector('[data-testid=context-menu] [data-testid=git-menu-pull]'))`, 2000);
         const items = (await js(`[...document.querySelectorAll('[data-testid=context-menu] [data-testid^=git-menu-]')].filter((e) => ['git-menu-pull', 'git-menu-push', 'git-menu-sync'].includes(e.getAttribute('data-testid'))).map((e) => e.textContent.trim() + (e.disabled ? ' (disabled)' : ''))`)) as string[];
         check('git sync ui: a branch that is not checked out offers Pull from its upstream and Sync, and Push only once it has commits to push', JSON.stringify(items) === JSON.stringify(['Pull from origin/main', 'Push to origin/main (disabled)', 'Sync (pull, then push)']), { items, listed, mainBehind });
@@ -334,9 +334,9 @@ const section: SmokeSection = async (t) => {
         await sh(uiRepo, 'branch', '--track', 'ui/from-main', 'origin/main');
         await click('[data-testid=git-branches-refresh]');
         await waitFor(`Boolean(document.querySelector('[data-testid=git-branches-row][data-kind=local][data-name="ui/from-main"] [data-testid=git-branches-menu]'))`, 4000);
-        await js(`document.querySelector('[data-testid=git-branches-row][data-kind=local][data-name="ui/from-main"] [data-testid=git-branches-menu]').click()`);
+        await js(`document.querySelector('[data-testid=git-branches-row][data-kind=local][data-name="ui/from-main"] [data-testid=git-branches-menu]')?.click()`);
         await waitFor(`Boolean(document.querySelector('[data-testid=context-menu] [data-testid=git-menu-push]'))`, 2000);
-        const pushLabel = (await js(`(() => { const e = document.querySelector('[data-testid=context-menu] [data-testid=git-menu-push]'); return e.textContent.trim() + (e.disabled ? ' (disabled)' : ''); })()`)) as string;
+        const pushLabel = (await js(`(() => { const e = document.querySelector('[data-testid=context-menu] [data-testid=git-menu-push]'); return e ? e.textContent.trim() + (e.disabled ? ' (disabled)' : '') : ''; })()`)) as string;
         await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
         check('git sync ui: a branch tracking origin/main under another name is offered Publish to origin/<its name>, not a push to main', pushLabel === 'Publish to origin/ui/from-main', pushLabel);
       } finally {

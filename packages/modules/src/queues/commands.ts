@@ -29,11 +29,7 @@ import { z } from 'zod';
 import { byUser } from '../auto-run';
 import { assertSecretBound, bindSecret, forgetSecret, isNotEncryptedHere, notEncryptedHereError, storedHere } from '../secret-binding';
 import { QueueConsumers, waitForMessage } from './consumers';
-import { DRIVERS } from './drivers';
-import { kafkaCloseAll } from './drivers/kafka';
-import { memoryCloseAll } from './drivers/memory';
-import { rabbitCloseAll } from './drivers/rabbit';
-import { sqsCloseAll } from './drivers/sqs';
+import { closeAllDrivers, closeConnection, driverOf } from './drivers';
 
 /** `.quiver/queues/<id>.json`, one committed file per connection. */
 export const QUEUES_COLLECTION = 'queues';
@@ -149,10 +145,6 @@ async function getConnection(w: WorkspaceApi, id: string, host?: HostApi): Promi
   return { ...parsed.data, secrets: Object.keys((await secretNames(w, host))[id] ?? {}).sort() };
 }
 
-function driverFor(c: QueueConnection): QueueDriver {
-  return DRIVERS[c.kind];
-}
-
 /**
  * Drivers keep state per connection id (the memory broker's topics, Kafka's pooled clients), and a connection file is
  * committed, so two checkouts of one repository opened at once carry the same id. The id a driver sees is scoped by
@@ -168,7 +160,7 @@ async function open(ctx: CommandContext, connectionId: string): Promise<{ connec
   const stored = await readSecrets(ws(ctx), ctx.host, connectionId);
   refuseNotHere(connection, stored.notHere);
   const secrets = await boundSecrets(ctx, connectionId, connection.name, connection, stored.secrets);
-  return { connection, target: { ...connection, id: driverId(ws(ctx), connectionId) }, driver: driverFor(connection), secrets };
+  return { connection, target: { ...connection, id: driverId(ws(ctx), connectionId) }, driver: await driverOf(connection.kind), secrets };
 }
 
 function unsupported(c: QueueConnection, what: string): never {
@@ -322,7 +314,7 @@ const connectionDelete = defineCommand({
     const item = await w.store.get<QueueConnection>(QUEUES_COLLECTION, id);
     await consumers.stopConnection(w.id, id);
     const kind = QueueKindSchema.safeParse(item?.kind);
-    await DRIVERS[kind.success ? kind.data : 'memory'].close?.(driverId(w, id));
+    await closeConnection(kind.success ? kind.data : 'memory', driverId(w, id));
     await writeSecrets(w, ctx.host, id, Object.fromEntries(Object.keys((await secretNames(w))[id] ?? {}).map((n) => [n, null])));
     await forgetSecret(ctx, 'queue-secret', id);
     const deleted = await w.store.remove(QUEUES_COLLECTION, id);
@@ -359,7 +351,7 @@ const connectionTest = defineCommand({
       if (base) refuseNotHere({ ...target, name: base.name, id: base.id }, read.notHere, secrets ?? {});
       const merged: QueueSecrets = base ? await boundSecrets(ctx, base.id, base.name, target, stored) : {};
       for (const [name, value] of Object.entries(secrets ?? {})) if (value) merged[name] = value;
-      const result = await driverFor(target).test(target, merged);
+      const result = await (await driverOf(target.kind)).test(target, merged);
       return { ...result, message: scrub(result.message) };
     } catch (err) {
       return { ok: false, message: scrub((err as Error).message || String(err)) };
@@ -617,7 +609,7 @@ export async function closeQueues(w: WorkspaceApi): Promise<void> {
   await Promise.all(
     items.map((c) => {
       const kind = QueueKindSchema.safeParse(c.kind);
-      return DRIVERS[kind.success ? kind.data : 'memory'].close?.(driverId(w, c.id)).catch(() => undefined);
+      return closeConnection(kind.success ? kind.data : 'memory', driverId(w, c.id)).catch(() => undefined);
     }),
   );
 }
@@ -625,7 +617,7 @@ export async function closeQueues(w: WorkspaceApi): Promise<void> {
 /** Stop every tail and release every broker client, when the app quits. */
 export async function stopQueues(): Promise<void> {
   await consumers.stopAll();
-  await Promise.all([kafkaCloseAll(), memoryCloseAll(), rabbitCloseAll(), sqsCloseAll()]);
+  await closeAllDrivers();
 }
 
 export const queueCommands: CommandDefinition[] = [

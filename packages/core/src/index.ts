@@ -79,3 +79,4 @@ export * from './file-tree';
 export * from './qr';
 export * from './dns-lookup';
 export * from './net-scan';
+export * from './shared-reads';

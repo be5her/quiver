@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GitStatus, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { until, type SmokeSection } from '../../part';
 
 // Changed files as a tree (UI checks, with --shots), on a repository of its own in a temporary folder opened as a
@@ -16,7 +16,7 @@ import { until, type SmokeSection } from '../../part';
 const section: SmokeSection = async ({ check, run, ws: mainWs }) => ({
   ui: async ({ win, js, wait, shot }) => {
     const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-git-tree-'));
-    const sh = (...args: string[]) => runToEnd('git', args, { cwd: folder });
+    const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder });
     const write = async (rel: string, text: string) => {
       await fs.mkdir(path.dirname(path.join(folder, rel)), { recursive: true });
       await fs.writeFile(path.join(folder, rel), text);

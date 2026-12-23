@@ -667,5 +667,5 @@ const inspector = definePart({
 export default definePart({
   name: 'mcp',
   summary: 'MCP inspector and call recorder: stdio, HTTP and SSE servers, Quiver itself, the inspector and recorder UI; agent permissions, approvals, pause and activity; rules per action and per agent',
-  run: (t) => runSections(t, [inspector.run, agents, permissions]),
+  run: (t) => runSections(t, 'mcp', { inspector: inspector.run, agents, permissions }),
 });

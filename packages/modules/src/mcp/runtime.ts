@@ -1,18 +1,7 @@
 import { pathToFileURL } from 'node:url';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import type { Transport, TransportSendOptions } from '@modelcontextprotocol/sdk/shared/transport.js';
-import {
-  ListRootsRequestSchema,
-  PromptListChangedNotificationSchema,
-  ResourceListChangedNotificationSchema,
-  ResultSchema,
-  ToolListChangedNotificationSchema,
-  type JSONRPCMessage,
-  type LoggingLevel,
-} from '@modelcontextprotocol/sdk/types.js';
+import type { JSONRPCMessage, LoggingLevel } from '@modelcontextprotocol/sdk/types.js';
 import {
   QuiverError,
   newId,
@@ -256,14 +245,18 @@ export class McpRuntime {
     s.error = null;
     s.status = 'connecting';
     this.notify(s, 'status');
-    await this.ensureLog(s);
     const gen = ++s.generation;
+    await this.ensureLog(s);
+    // Loaded with the first connection: the SDK is slow to load, and starting Quiver does not need it.
+    const sdk = await import('./sdk');
+    // Disconnected (or the workspace closed) meanwhile: nothing may start any more.
+    if (gen !== s.generation) return this.summary(ws, s.definition);
     s.pendingOut.clear();
     s.pendingIn.clear();
 
     let inner: Transport;
     try {
-      inner = this.buildTransport(s, target);
+      inner = this.buildTransport(sdk, s, target);
     } catch (err) {
       return this.failConnect(s, errorMessage(err, 'Invalid server definition'));
     }
@@ -271,11 +264,11 @@ export class McpRuntime {
       out: (message) => this.tapMessage(s, gen, 'out', message),
       in: (message) => this.tapMessage(s, gen, 'in', message),
     });
-    const client = new Client({ name: 'quiver', version: host.version }, { capabilities: { roots: { listChanged: true } } });
-    client.setRequestHandler(ListRootsRequestSchema, async () => ({ roots: [{ uri: pathToFileURL(ws.path).href, name: ws.name }] }));
-    client.setNotificationHandler(ToolListChangedNotificationSchema, () => void this.refreshLists(s, gen, 'tools'));
-    client.setNotificationHandler(ResourceListChangedNotificationSchema, () => void this.refreshLists(s, gen, 'resources'));
-    client.setNotificationHandler(PromptListChangedNotificationSchema, () => void this.refreshLists(s, gen, 'prompts'));
+    const client = new sdk.Client({ name: 'quiver', version: host.version }, { capabilities: { roots: { listChanged: true } } });
+    client.setRequestHandler(sdk.ListRootsRequestSchema, async () => ({ roots: [{ uri: pathToFileURL(ws.path).href, name: ws.name }] }));
+    client.setNotificationHandler(sdk.ToolListChangedNotificationSchema, () => void this.refreshLists(s, gen, 'tools'));
+    client.setNotificationHandler(sdk.ResourceListChangedNotificationSchema, () => void this.refreshLists(s, gen, 'resources'));
+    client.setNotificationHandler(sdk.PromptListChangedNotificationSchema, () => void this.refreshLists(s, gen, 'prompts'));
     client.onerror = (err) => {
       if (gen !== s.generation) return;
       const message = errorMessage(err);
@@ -316,7 +309,7 @@ export class McpRuntime {
     s.capabilities = (client.getServerCapabilities() as Record<string, unknown> | undefined) ?? null;
     s.instructions = client.getInstructions() ?? null;
     s.protocolVersion = transport.protocolVersion ?? null;
-    s.pid = inner instanceof StdioClientTransport ? inner.pid : null;
+    s.pid = inner instanceof sdk.StdioClientTransport ? inner.pid : null;
     const who = s.serverInfo ? `${s.serverInfo.name} ${s.serverInfo.version}` : 'server';
     this.record(s, system(s, 'open', `Connected to ${who}${s.protocolVersion ? ` (protocol ${s.protocolVersion})` : ''}`));
     this.notify(s, 'status');
@@ -352,6 +345,7 @@ export class McpRuntime {
     if (client) {
       const transport = client.transport;
       const inner = transport instanceof TappedTransport ? transport.inner : transport;
+      const { StreamableHTTPClientTransport } = await import('./sdk');
       if (inner instanceof StreamableHTTPClientTransport && inner.sessionId) await Promise.race([inner.terminateSession(), delay(CLOSE_TIMEOUT_MS)]).catch(() => undefined);
       await Promise.race([client.close(), delay(CLOSE_TIMEOUT_MS)]).catch(() => undefined);
     }
@@ -471,6 +465,7 @@ export class McpRuntime {
   /** Any JSON-RPC request, for methods the inspector has no button for. */
   async request(ws: WorkspaceApi, definition: McpServer, method: string, params: Record<string, unknown> | undefined, timeoutMs: number): Promise<{ result: unknown; durationMs: number }> {
     const { client } = this.live(ws, definition);
+    const { ResultSchema } = await import('./sdk');
     const { value, durationMs } = await this.timed(() => client.request({ method, params }, ResultSchema, { timeout: timeoutMs }));
     return { result: value, durationMs };
   }
@@ -515,9 +510,9 @@ export class McpRuntime {
 
   // ---------- transports ----------
 
-  private buildTransport(s: ServerState, target: ResolvedMcpTarget): Transport {
+  private buildTransport(sdk: typeof import('./sdk'), s: ServerState, target: ResolvedMcpTarget): Transport {
     if (target.transport === 'stdio') {
-      const transport = new StdioClientTransport({ command: target.command, args: target.args, env: { ...processEnv(), ...target.env }, cwd: target.cwd, stderr: 'pipe' });
+      const transport = new sdk.StdioClientTransport({ command: target.command, args: target.args, env: { ...processEnv(), ...target.env }, cwd: target.cwd, stderr: 'pipe' });
       const gen = s.generation;
       let rest = '';
       transport.stderr?.on('data', (chunk: Buffer | string) => {
@@ -538,8 +533,8 @@ export class McpRuntime {
     // The headers carry the server's credentials, so a redirect is only followed within the server's own origin.
     const plain = s.definition.insecure ? insecureFetch : (fetch as (url: string | URL, init?: RequestInit) => Promise<Response>);
     const fetchImpl = ((input: string | URL, init?: RequestInit) => fetchSameOrigin((u: string, i: RequestInit) => plain(u, i), String(input), init ?? {}, 'The MCP server')) as typeof fetch;
-    if (target.transport === 'sse') return new SSEClientTransport(url, { requestInit: { headers }, fetch: fetchImpl });
-    return new StreamableHTTPClientTransport(url, { requestInit: { headers }, fetch: fetchImpl });
+    if (target.transport === 'sse') return new sdk.SSEClientTransport(url, { requestInit: { headers }, fetch: fetchImpl });
+    return new sdk.StreamableHTTPClientTransport(url, { requestInit: { headers }, fetch: fetchImpl });
   }
 
   // ---------- log ----------

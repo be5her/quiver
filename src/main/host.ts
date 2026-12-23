@@ -91,6 +91,13 @@ const ruleSchema = z.object({
   agent: z.string().trim().max(200).optional().describe('The agent the rule applies to, by the client name from the MCP handshake; every agent when absent'),
 });
 
+/** Something others wait for: `opened` resolves once `open` was called. */
+function gate(): { opened: Promise<void>; open: () => void } {
+  let open = () => {};
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  return { opened, open };
+}
+
 export interface InvokeOptions {
   caller: Caller;
   workspaceId?: string | null;
@@ -106,6 +113,17 @@ export class Host {
   readonly workspaces: WorkspaceManager;
   readonly api: HostApi;
   private mcp: RunningMcpServer | null = null;
+  /** Starting and stopping the MCP server, one at a time. */
+  private mcpTurn: Promise<void> = Promise.resolve();
+  private starting: Promise<void> | null = null;
+  private stopped = false;
+  private readonly configRead = gate();
+  private readonly sessionsRestored = gate();
+  private readonly mayServe = gate();
+  /** The configuration has been read; `config.get()` answers with the user's settings from here on. */
+  readonly configLoaded = this.configRead.opened;
+  /** The workspaces that were open are open again (what their modules prepare may still run). */
+  readonly restored = this.sessionsRestored.opened;
   /** The calls agents make to the MCP server, while the user records them. Lives across server restarts, in memory only. */
   readonly recorder = new McpRecorder({ onChange: () => this.recordingChanged() });
   private recordingTimer: NodeJS.Timeout | null = null;
@@ -136,7 +154,20 @@ export class Host {
       onStateChange: (workspaceId, key) => this.emit('state.changed', { workspaceId, key }),
       schemaOf: (collection) => this.registry.listModules().find((mod) => mod.collections?.[collection])?.collections?.[collection],
       onOpen: async (ws) => {
-        for (const mod of this.registry.listModules()) await mod.onWorkspaceOpen?.(ws, this.api);
+        const done = await Promise.allSettled(this.registry.listModules().map(async (mod) => mod.onWorkspaceOpen?.(ws, this.api)));
+        const failed = done.find((r) => r.status === 'rejected');
+        if (failed) throw failed.reason;
+      },
+      onOpened: async (ws) => {
+        await Promise.all(
+          this.registry.listModules().map(async (mod) => {
+            try {
+              await mod.onWorkspaceOpened?.(ws, this.api);
+            } catch (err) {
+              console.warn(`[quiver] module ${mod.id}, after opening ${ws.path}: ${(err as Error).message}`);
+            }
+          }),
+        );
       },
       onClose: async (ws) => {
         for (const mod of this.registry.listModules()) await mod.onWorkspaceClose?.(ws, this.api);
@@ -175,8 +206,18 @@ export class Host {
     this.opts.broadcast({ event, payload });
   }
 
-  async start(): Promise<void> {
+  /**
+   * Starts everything and resolves when it runs. The window need not wait that long: `configLoaded` says what it looks
+   * like, and `restored` when the open workspaces are there, which is when the UI's commands are answered.
+   */
+  start(): Promise<void> {
+    this.starting ??= this.run();
+    return this.starting;
+  }
+
+  private async run(): Promise<void> {
     const config = await this.config.load();
+    this.configRead.open();
     // An endpoint file a crashed run left names a port another process may take: gone before anything else.
     if (this.opts.serve !== false) await this.cli.cleanStale();
     for (const mod of this.registry.listModules()) {
@@ -186,18 +227,22 @@ export class Host {
         console.warn(`[quiver] module ${mod.id} failed to start: ${(err as Error).message}`);
       }
     }
-    for (const folder of config.openWorkspaces) {
-      try {
-        await this.workspaces.open(folder);
-      } catch (err) {
-        console.warn(`[quiver] could not reopen workspace ${folder}: ${(err as Error).message}`);
-      }
-    }
+    const { prepared } = await this.workspaces.restore(config.openWorkspaces, (folder, err) => console.warn(`[quiver] could not reopen workspace ${folder}: ${err.message}`));
     this.activeWorkspaceId = this.workspaces.list()[0]?.id ?? null;
-    if (config.mcp.enabled) await this.startMcp();
+    this.sessionsRestored.open();
+    // Agents are served only once every module has prepared the workspaces: what the modules mask for agents (secret
+    // values of the env files among it) is known by then.
+    await prepared;
+    this.mayServe.open();
+    if (!this.stopped && this.config.get().mcp.enabled && !this.mcp) await this.startMcp();
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
+    // Nothing is served any more: a server start that waits for the workspaces gives up instead.
+    this.mayServe.open();
+    // A start still going on: its sessions must be there to be closed.
+    if (this.starting) await Promise.race([this.restored, this.starting.catch(() => {})]);
     await this.stopMcp();
     await this.workspaces.closeAll();
     for (const mod of this.registry.listModules()) {
@@ -279,10 +324,27 @@ export class Host {
 
   // ---------- MCP ----------
 
-  async startMcp(): Promise<void> {
+  startMcp(): Promise<void> {
     // The headless CLI never serves, also when a command it runs (mcp.restart, config.update) asks for it.
-    if (this.opts.serve === false) return;
-    await this.stopMcp();
+    if (this.opts.serve === false) return Promise.resolve();
+    return this.inMcpTurn(() => this.serve());
+  }
+
+  stopMcp(): Promise<void> {
+    return this.inMcpTurn(() => this.stopServing());
+  }
+
+  private inMcpTurn(work: () => Promise<void>): Promise<void> {
+    const turn = this.mcpTurn.then(work);
+    this.mcpTurn = turn.catch(() => {});
+    return turn;
+  }
+
+  private async serve(): Promise<void> {
+    await this.mayServe.opened;
+    // Turned off, or Quiver quits, since this was asked for.
+    if (this.stopped || !this.config.get().mcp.enabled) return;
+    await this.stopServing();
     const { port } = this.config.get().mcp;
     try {
       this.mcp = await startMcpServer({
@@ -307,7 +369,7 @@ export class Host {
     }
   }
 
-  async stopMcp(): Promise<void> {
+  private async stopServing(): Promise<void> {
     if (!this.mcp) return;
     await this.mcp.close();
     this.mcp = null;

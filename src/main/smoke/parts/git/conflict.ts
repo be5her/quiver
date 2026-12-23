@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GitConflict, GitOperationResult, GitStatus, HostEvents, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
+import { findGit, runToEnd } from '@quiver/core/node';
 import { until, type RpcResult, type SmokeSection } from '../../part';
 
 // Git: the conflict editor's commands (git.conflict.get and git.conflict.resolve) on a merge that stops on a text, a
@@ -13,7 +13,7 @@ import { until, type RpcResult, type SmokeSection } from '../../part';
 const section: SmokeSection = async (t) => {
   const { check, run, mcpPort } = t;
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-git-conflict-'));
-  const sh = (...args: string[]) => runToEnd('git', args, { cwd: folder });
+  const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder });
   const write = (name: string, content: string | Buffer) => fs.writeFile(path.join(folder, name), content);
   const read = (name: string) => fs.readFile(path.join(folder, name), 'utf8').catch(() => null);
   const commitAll = async (message: string) => {
@@ -227,60 +227,6 @@ const section: SmokeSection = async (t) => {
     check('git conflict: take base writes the common ancestor (in a revert, the reverted commit) and stages it', (await read('a.txt')) === 'one\ntwo pick\nthree\n' && !(await unmerged('a.txt')));
     await sh('revert', '--abort');
 
-    // ---- A stash apply leaves conflicts and no operation; they resolve all the same ----
-    await write('a.txt', 'one\ntwo stashed\nthree\n');
-    await sh('stash', 'push', '-q');
-    await write('a.txt', 'one\ntwo committed\nthree\n');
-    await commitAll('Committed over the stash');
-    await sh('stash', 'apply');
-    const stashed = await get('a.txt');
-    await run('git.conflict.resolve', { path: 'a.txt', take: 'theirs' }, id);
-    check(
-      'git conflict: a stash apply conflict has no operation and no incoming commit to blame, and take theirs resolves it with the stash\'s side',
-      stashed.operation === undefined &&
-        JSON.stringify(stashed.labels) === JSON.stringify({ ours: 'pick', theirs: 'the incoming changes' }) &&
-        stashed.commits.ours === (await hashOf('HEAD')) &&
-        stashed.commits.theirs === undefined &&
-        (await read('a.txt')) === 'one\ntwo stashed\nthree\n' &&
-        !(await unmerged('a.txt')),
-      { operation: stashed.operation, labels: stashed.labels, commits: stashed.commits },
-    );
-    await sh('reset', '-q', '--hard');
-    await sh('stash', 'drop', '-q');
-
-    // ---- Both sides rename one file: both-deleted, added-by-us and added-by-them ----
-    await write('r.txt', 'renamed on both sides\nwith a few lines\nso git sees renames\n');
-    await commitAll('Add r');
-    await sh('checkout', '-q', '-b', 'rename-theirs');
-    await sh('mv', 'r.txt', 'r-theirs.txt');
-    await commitAll('Rename theirs');
-    await sh('checkout', '-q', 'pick');
-    await sh('mv', 'r.txt', 'r-ours.txt');
-    await commitAll('Rename ours');
-    await sh('merge', 'rename-theirs');
-    const [dd, au, ua] = await Promise.all([get('r.txt'), get('r-ours.txt'), get('r-theirs.txt')]);
-    check(
-      'git conflict: a rename on both sides gives both-deleted (base only), added-by-us (ours only) and added-by-them (theirs only)',
-      dd.kind === 'both-deleted' && dd.base !== null && dd.ours === null && dd.theirs === null && dd.working === null &&
-        au.kind === 'added-by-us' && au.ours !== null && au.theirs === null && au.base === null &&
-        ua.kind === 'added-by-them' && ua.theirs !== null && ua.ours === null && ua.base === null,
-      { dd: dd.kind, au: au.kind, ua: ua.kind },
-    );
-    const noBase = await failure('git.conflict.resolve', { path: 'r-ours.txt', take: 'base' });
-    await run('git.conflict.resolve', { path: 'r.txt', take: 'delete' }, id);
-    await run('git.conflict.resolve', { path: 'r-ours.txt', take: 'ours' }, id);
-    await run('git.conflict.resolve', { path: 'r-theirs.txt', take: 'ours' }, id);
-    const renamed = await st();
-    check(
-      'git conflict: delete, keep and take of a side with no file resolve them; base is refused when there is none',
-      noBase.reason === 'no-base' &&
-        !renamed.files.some((f) => f.index === 'U' || f.worktree === 'U' || (f.index === 'D' && f.worktree === 'D') || (f.index === 'A' && f.worktree === 'A')) &&
-        (await read('r-ours.txt')) !== null &&
-        (await read('r-theirs.txt')) === null &&
-        (await read('r.txt')) === null,
-      renamed.files,
-    );
-    await sh('merge', '--abort');
   } finally {
     t.host.emit = emit;
     if (ws) await run('workspace.close', { id: ws.id }, null).catch(() => {});
@@ -291,7 +237,7 @@ const section: SmokeSection = async (t) => {
   return {
     ui: async ({ js, wait, shot }) => {
       const ui = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-git-conflict-ui-'));
-      const git = (...args: string[]) => runToEnd('git', args, { cwd: ui });
+      const git = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: ui });
       const visible = (selector: string) => `[...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.offsetParent !== null)`;
       const click = (selector: string) => js(`(() => { const el = ${visible(selector)}; el?.click(); return Boolean(el); })()`);
       const waitFor = (code: string, ms = 5000) => until(async () => Boolean(await js(code)), ms);

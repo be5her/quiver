@@ -182,8 +182,9 @@ export class RealtimeRuntime {
     // A fresh connect starts over; only automatic reconnects resume with Last-Event-ID.
     s.lastEventId = null;
     s.retryMs = null;
+    const gen = s.generation;
     await this.ensureLog(s);
-    await this.open(s);
+    if (gen === s.generation) await this.open(s);
     return this.summary(ws, s.definition);
   }
 
@@ -357,8 +358,11 @@ export class RealtimeRuntime {
   private async open(s: ConnState): Promise<void> {
     s.status = s.attempts > 0 ? 'reconnecting' : 'connecting';
     this.notify(s, 'status');
+    const gen = s.generation;
     s.network = s.host ? await resolveNetwork(s.host, s.workspace) : undefined;
     if (s.network && s.target) await s.network.prepare(toHttpUrl(s.target.url)).catch(() => undefined);
+    // Disconnected (or the workspace closed) meanwhile: nothing may open any more.
+    if (gen !== s.generation) return;
     return s.definition.kind === 'sse' ? this.openSse(s) : this.openSocket(s);
   }
 
