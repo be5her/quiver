@@ -67,34 +67,26 @@ Copying a connection to another workspace (`metabase.connection.copy`) is not av
 
 ## Verified by
 
-The smoke runs a fake Metabase. Its login page signs in the way Google's button does: it opens a popup, which sets the `metabase.SESSION` cookie without an expiry, as Metabase does after a Google sign-in, and posts the outcome back, without anyone clicking (the Logs part's fake Grafana covers the redirect flow); it also accepts a fixed API key. It has one database with two tables, a collection tree with a sub-collection, two native questions (one with a text parameter it echoes in a column) and a dashboard with both. `/api/dataset` records the SQL it gets, fails a query that mentions `boom` the way Metabase fails one, and truncates a large one at 2000 rows. It answers query builder (MBQL) table queries from the table's fixed rows, applying the filters, the order, the limit and the page, records each body it gets, and fails a table that does not exist the way Metabase does. The export endpoints answer CSV, JSON and Excel bytes, for table queries too. A separate local server answering 307 to another origin checks that an API-key connection's test fails naming it, with no second request.
+The smoke runs a fake Metabase. Its login page signs in the way Google's button does: it opens a popup, which sets the `metabase.SESSION` cookie without an expiry, as Metabase does after a Google sign-in, and posts the outcome back, without anyone clicking (the Logs part's fake Grafana covers the redirect flow); it also accepts a fixed API key. It has one database with two tables, a collection tree with a sub-collection, two native questions (one with a text parameter it echoes in a column) and a dashboard with both. `/api/dataset` records the SQL it gets and fails a query that mentions `boom` the way Metabase fails one. It answers query builder (MBQL) table queries from the table's fixed rows, applying the filters, the order, the limit and the page, and records each body it gets. The export endpoints answer CSV, JSON and Excel bytes, for table queries too. A separate local server answers 307 to another origin.
 
 The host-level checks cover:
-- normalising the address and refusing a bad one
-- an agent moving a browser connection to another address gated (the same address not), and a sign-in at a plain http address on the network refused
-- an API key not encrypted on this machine reported as not stored, the session saying to enter it again, and deleting the connection removing it
-- `SIGN_IN_REQUIRED` before signing in, then sign-in, who is signed in, the session cookie kept for 14 days so it survives a restart, and a second sign-in that opens no window and keeps a session cookie that has no expiry yet
-- databases, tables with their fields, the collection tree and items, and search
-- a question with a parameter and its columns, and a dashboard's questions
-- native query rows, a failed query's message and the truncated flag
-- table rows: the first page, a later page, a descending order, the `=`, `contains`, `>` and `is-null` filters and two filters together, the body sent with its source table, page size and order, and a missing table's message
-- a CSV export as text and an Excel export to a file, and a table export through a filter as CSV text
-- the history and clearing it
-- an API key connection: `AUTH_REQUIRED` before a key, setting it, the test with the key, a summary that says a key is stored but never holds it, and clearing it
-- the key's binding: a UI `apikey.set` binds it and calls work; a change of address in the committed file on disk (as a pull makes it) refuses the next call, an agent's test and the session check with `secret-unbound`, and the fake sees no key; a UI save of the new address, an agent's `apikey.set` (mutations allowed) and a UI `apikey.set` whose `forUrl` is the old address (`CONFLICT`) still refuse; setting it again works; a key written straight into the local secrets file is refused with the "before Quiver recorded" message; deleting drops the binding
-- what agents may call: no sign-in tool, `metabase_table_rows` allowed, an `INSERT` refused and a `SELECT` allowed, and the gated commands refused, and moving a connection with a stored key to another address refused while a rename is allowed
-- sign-out on Metabase and locally
+- a browser connection: the address normalised, `SIGN_IN_REQUIRED` before signing in, the sign-in and who is signed in, the session cookie kept for 14 days so it survives a restart, and the sign-out on Metabase and locally
+- refused: an address that is not http(s), a sign-in at a plain http address on the network, and an agent moving a browser connection to another address
+- databases, tables with their fields, the collection tree and items, search, a question and a dashboard's questions
+- a question run with a parameter, a native query's rows, a failed query's message, and both queries in the history
+- a table page through the query builder with two filters, an order and a page, without native SQL
+- a table exported through a filter as CSV text, a question exported as Excel to a file outside the project, and an agent's export file refused outside the project and in `.quiver` before anything reaches Metabase
+- an API key connection: `AUTH_REQUIRED` before a key, working with it, and the key in no answer, not in the committed file and only encrypted in the per-machine one
+- the key's binding: after a change of address in the committed file on disk (as a pull makes it) calls by the user and by an agent are refused with `secret-unbound` and the fake sees no key, also after the user saved the new address, an agent set the key or a form that showed the old address did (`CONFLICT`); setting it again works
+- a redirect to another origin not followed with the key, a key without a recorded address or not encrypted on this machine not used, and deleting a connection removing its key and binding
+- agents: a `SELECT` allowed; an `INSERT`, a file export, setting or clearing a key, moving or deleting a keyed connection, signing out and clearing the history gated; no sign-in or copy tool
 
 In the UI, the checks cover:
-- the sidebar's signed-in row and its tree
-- the connection tab in both modes
-- a question tab with rows
-- a table tab opened from the tree with its rows and row count, a filter that narrows them, a header click that sorts, and Next and Prev
-- the query tab with a result and the export menu
-- the error box with its Sign in button
+- a new query while signed out: the Sign in button, then the SQL typed and its rows
+- a question with a parameter, opened from its collection in the tree
+- a table opened from its database in the tree, sorted by a header click and narrowed by a filter
+- the connection tab of an API key connection, which says a key is stored and does not show it
 
-The smoke checks are in [`src/main/smoke/parts/metabase.ts`](../../../../src/main/smoke/parts/metabase.ts); `npm run smoke -- metabase` runs them alone, with `--shots` for the UI checks.
+The smoke checks are in [`src/main/smoke/parts/metabase.ts`](../../../../src/main/smoke/parts/metabase.ts); `npm run smoke -- metabase` runs them alone, with `--shots` for the UI checks. The other filters, the truncated flag and address normalising are unit-tested in `packages/core/src/models/metabase.test.ts`.
 
-An agent's `metabase_export` to an absolute path outside the project, a `..` path or `.quiver` is refused before anything reaches the fake Metabase and before the user is asked; inside the project it writes the file.
-
-Copying to another workspace is checked with what the three connection modules share (`src/main/smoke/copy-connection.ts`): the copy lands under a new id without the secret, the source file is untouched, the secret goes along only when asked with the preview's fingerprint and works there, it is in no project file, answer or agent read, a taken name gets a number, an agent is refused also with every change allowed, and the dialog in both themes, with the menu item off while no other workspace is open. For Metabase also: a browser connection's copy using the same sign-in.
+Copying to another workspace is unit-tested for this module in [`copy-connection.test.ts`](../copy-connection.test.ts) (the preview, and the fingerprint asked for before the secret goes along); the smoke runs a whole copy, dialog included, in the db part.

@@ -66,8 +66,6 @@ interface RedisQuery {
   cursor?: string;
   match?: string;
   count?: number;
-  min?: string;
-  max?: string;
 }
 
 type Field = { name: string; type: string; values: unknown[] };
@@ -75,17 +73,12 @@ type Result = { frames?: unknown[]; error?: string };
 
 const frame = (fields: Field[]) => ({ schema: { fields: fields.map(({ name, type }) => ({ name, type })) }, data: { values: fields.map((f) => f.values) } });
 const isError = (v: unknown): v is { error: string } => typeof v === 'object' && v !== null && !Array.isArray(v) && 'error' in v;
-/** createFrameValue: a number when the text parses as one, as the plugin does. */
-const valueFrame = (value: unknown) => {
-  const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : typeof value === 'number' ? value : Number.NaN;
-  return Number.isFinite(n) ? frame([{ name: 'Value', type: 'number', values: [n] }]) : frame([{ name: 'Value', type: 'string', values: [String(value ?? '')] }]);
-};
 
 /**
  * Grafana's Redis data source plugin in front of the fake Redis. `redis-smoke` answers the CLI as the plugin
  * does: the line split like a shell, the reply as redis-cli text in one `Value` field, a Redis error as the
- * query's error. `redis-down` cannot reach its Redis, so Grafana answers 500 "Query data error".
- * `redis-ro` has the CLI turned off and answers the plugin's fixed commands only.
+ * query's error. `redis-down` is there to be listed only. `redis-ro` has the CLI turned off and answers just the
+ * plugin's fixed commands that connecting and scanning keys take: INFO, TMSCAN and TTL.
  */
 export function fakeRedisDatasources(redisPort: number, seen: { redis: string[] }) {
   const call = (argv: string[]) => redisCall(redisPort, argv);
@@ -94,33 +87,9 @@ export function fakeRedisDatasources(redisPort: number, seen: { redis: string[] 
     seen.redis.push(`command:${q.command}`);
     const key = q.keyName ?? '';
     switch (q.command) {
-      case 'type':
-      case 'ttl':
-      case 'get':
-      case 'llen':
-      case 'hlen':
-      case 'scard':
-      case 'xlen': {
-        const v = await call([q.command.toUpperCase(), key]);
-        return isError(v) ? { error: v.error } : { frames: [valueFrame(v)] };
-      }
-      case 'hgetall': {
-        const v = await call(['HGETALL', key]);
-        if (!Array.isArray(v)) return { error: isError(v) ? v.error : 'bad reply' };
-        const fields: Field[] = [];
-        for (let i = 0; i + 1 < v.length; i += 2) fields.push({ name: String(v[i]), type: 'string', values: [String(v[i + 1])] });
-        return { frames: [frame(fields)] };
-      }
-      case 'smembers': {
-        const v = await call(['SMEMBERS', key]);
-        return Array.isArray(v) ? { frames: [frame([{ name: 'Value', type: 'string', values: v.map(String) }])] } : { error: 'bad reply' };
-      }
-      case 'zrange': {
-        const v = await call(['ZRANGE', key, q.min ?? '0', q.max ?? '-1', 'WITHSCORES']);
-        if (!Array.isArray(v)) return { error: 'bad reply' };
-        const fields: Field[] = [];
-        for (let i = 0; i + 1 < v.length; i += 2) fields.push({ name: String(v[i]), type: 'number', values: [Number(v[i + 1])] });
-        return { frames: [frame(fields)] };
+      case 'ttl': {
+        const v = await call(['TTL', key]);
+        return isError(v) ? { error: v.error } : { frames: [frame([{ name: 'Value', type: 'number', values: [Number(v)] }])] };
       }
       case 'info': {
         const v = await call(['INFO', q.section ?? '']);
@@ -185,7 +154,6 @@ export function fakeRedisDatasources(redisPort: number, seen: { redis: string[] 
     /** `/api/ds/query` for these data sources: the queries in order, 400 when one failed, as Grafana answers. */
     async query(body: { queries: RedisQuery[] }): Promise<{ status: number; body: unknown }> {
       const uid = body.queries[0]?.datasource.uid;
-      if (uid === 'redis-down') return { status: 500, body: { message: 'Query data error', traceID: '' } };
       const results: Record<string, Result & { status: number }> = {};
       let failed = false;
       for (const q of body.queries) {

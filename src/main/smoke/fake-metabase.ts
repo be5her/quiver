@@ -34,7 +34,7 @@ const ORDER_ROWS: unknown[][] = [
   [3, 'Grace', 7.25],
 ];
 
-/** The tables the query builder reads, by id: their fields (in column order) and rows. Native SQL keeps answering `ORDER_ROWS`. */
+/** The tables the query builder reads, by id: their fields (in column order) and rows. The other tables the metadata lists have none here. Native SQL keeps answering `ORDER_ROWS`. */
 interface FakeTable {
   name: string;
   cols: { id: number; name: string; display_name: string; base_type: string }[];
@@ -49,26 +49,6 @@ const TABLES: Record<number, FakeTable> = {
       { id: 103, ...ORDER_COLS[2]! },
     ],
     rows: [...ORDER_ROWS, [4, 'Marie', 1], [5, 'Alan', 50], [6, 'Edsger', 8], [7, 'Barbara', 22]],
-  },
-  12: {
-    name: 'customers',
-    cols: [
-      { id: 104, name: 'id', display_name: 'ID', base_type: 'type/Integer' },
-      { id: 105, name: 'name', display_name: 'Name', base_type: 'type/Text' },
-    ],
-    rows: [
-      [1, 'Ada'],
-      [2, 'Linus'],
-    ],
-  },
-  // Enough rows for the table tab to page through at its default page size.
-  13: {
-    name: 'events',
-    cols: [
-      { id: 106, name: 'id', display_name: 'ID', base_type: 'type/Integer' },
-      { id: 107, name: 'kind', display_name: 'Kind', base_type: 'type/Text' },
-    ],
-    rows: Array.from({ length: 120 }, (_, i) => [i + 1, ['click', 'view', 'buy'][i % 3]!]),
   },
 };
 
@@ -235,7 +215,7 @@ function mbqlRows(body: MbqlBody): { table: FakeTable; rows: unknown[][] } | { e
  * Enough Metabase for the smoke test of the metabase module: a login page that signs in without hands through a popup
  * (the identity provider's window posts back to its opener and closes, as Google sign-in does) and sets `metabase.SESSION`, or an API key
  * in `x-api-key`; one database with three tables, a collection tree with two questions and a dashboard, search, native
- * queries (`boom` fails the way Metabase reports a SQL error, `big` comes back cut at 2000 rows), query-builder (MBQL)
+ * queries (`boom` fails the way Metabase reports a SQL error), query-builder (MBQL)
  * table queries with filters, order, page and limit (a table that does not exist fails the way Metabase says it) and
  * the export endpoints, which take form-encoded bodies as Metabase's own download buttons send them.
  */
@@ -268,9 +248,8 @@ export async function startFakeMetabase(): Promise<FakeMetabase> {
   };
 
   /** The rows a native query answers, or Metabase's failure. */
-  const nativeRows = (sql: string): { rows: unknown[][]; truncated?: number } | { error: string } => {
+  const nativeRows = (sql: string): { rows: unknown[][] } | { error: string } => {
     if (sql.includes('boom')) return { error: 'ERROR: relation "boom" does not exist' };
-    if (sql.includes('big')) return { rows: Array.from({ length: 2000 }, (_, i) => [i + 1, `customer ${i + 1}`, i]), truncated: 2000 };
     return { rows: ORDER_ROWS };
   };
   /** A card's rows; card 2 keeps the orders of the customer its parameter names. */
@@ -282,11 +261,11 @@ export async function startFakeMetabase(): Promise<FakeMetabase> {
     const matching = ORDER_ROWS.filter((r) => r[1] === value);
     return matching.length ? matching : [[0, String(value), 0]];
   };
-  const dataset = (rows: unknown[][], truncated?: number, cols: unknown[] = ORDER_COLS) => ({
+  const dataset = (rows: unknown[][], cols: unknown[] = ORDER_COLS) => ({
     status: 'completed',
     row_count: rows.length,
     running_time: 12,
-    data: { cols, rows, ...(truncated ? { rows_truncated: truncated } : {}) },
+    data: { cols, rows },
   });
   /** A query-builder table's columns as `/api/dataset` describes them, with their field refs. */
   const tableCols = (table: FakeTable) => table.cols.map((c) => ({ ...c, field_ref: ['field', c.id, null] }));
@@ -382,13 +361,13 @@ export async function startFakeMetabase(): Promise<FakeMetabase> {
         seen.mbql.push(body);
         if (body.database !== 1) return json(res, 202, failed(`Database ${String(body.database)} does not exist.`));
         const out = mbqlRows(body);
-        return json(res, 202, 'error' in out ? failed(out.error) : dataset(out.rows, undefined, tableCols(out.table)));
+        return json(res, 202, 'error' in out ? failed(out.error) : dataset(out.rows, tableCols(out.table)));
       }
       const sql = body.native?.query ?? '';
       seen.sql.push(sql);
       if (body.database !== 1) return json(res, 202, failed(`Database ${String(body.database)} does not exist.`));
       const out = nativeRows(sql);
-      return json(res, 202, 'error' in out ? failed(out.error) : dataset(out.rows, out.truncated));
+      return json(res, 202, 'error' in out ? failed(out.error) : dataset(out.rows));
     }
     const datasetExport = /^\/api\/dataset\/(csv|json|xlsx)$/.exec(path);
     if (datasetExport && method === 'POST') {

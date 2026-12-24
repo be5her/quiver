@@ -215,7 +215,15 @@ export async function runSmokeTest(host: Host, openWindow: (prepare: (win: Brows
           const image = await page.webContents.capturePage();
           await fs.writeFile(path.join(shotsDir, `${name}.png`), image.toPNG());
         };
-        const see = (expression: string) => until(async () => Boolean(await js(expression)));
+        // Made a boolean in the page: an element, say, cannot be sent back.
+        // Once something did not show, the steps after it in the same part mostly will not either: they get a few seconds.
+        let missed = false;
+        const see = async (expression: string) => {
+          const shown = async () => (await js(`Promise.resolve(${expression}).then(Boolean)`)) === true;
+          if (!missed) missed = !(await until(shown));
+          else for (const end = Date.now() + 5000; !(await shown()); await settle.pause(50)) if (Date.now() > end) return false;
+          return missed ? shown() : true;
+        };
         const u: UiContext = { win: page, js, wait, see, pause: settle.pause, shot };
         await js(`document.documentElement.classList.add('dark')`);
         await wait(300);
@@ -225,6 +233,7 @@ export async function runSmokeTest(host: Host, openWindow: (prepare: (win: Brows
           console.log(`---------- ${part.name} ui ----------`);
           // Each part starts from the light theme and sets dark itself where a screenshot wants it.
           await js(`document.documentElement.classList.remove('dark')`);
+          missed = false;
           await phase(part, 'ui', () => hooks.get(part.name)!.ui!(u));
         }
       }

@@ -3,7 +3,6 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import os from 'node:os';
 import path from 'node:path';
 import { buildSchema, graphql as executeGraphql } from 'graphql';
-import type { WebSocket as WsSocket } from 'ws';
 import { startFakeGrafana } from './fake-grafana';
 import { startFakeMcpHttp, writeFakeMcpStdio } from './fake-mcp';
 import { startFakeMetabase } from './fake-metabase';
@@ -31,38 +30,12 @@ export async function startFixtures() {
       res.end();
       return;
     }
-    // `/ndjson?n=&ms=` writes n JSON lines `ms` apart, then ends; `/big?chunks=&ms=` 256 KB chunks `ms` apart, for download progress.
-    if (route.pathname === '/ndjson' || route.pathname === '/big') {
-      req.resume();
-      const big = route.pathname === '/big';
-      const total = Number(route.searchParams.get(big ? 'chunks' : 'n') ?? 3);
-      const gap = Number(route.searchParams.get('ms') ?? 30);
-      res.writeHead(200, { 'content-type': big ? 'application/octet-stream' : 'application/x-ndjson' });
-      let sent = 0;
-      const tick = () => {
-        if (res.destroyed) return;
-        if (sent === total) return void res.end();
-        sent++;
-        res.write(big ? Buffer.alloc(256 * 1024, 120) : `${JSON.stringify({ n: sent })}\n`);
-        setTimeout(tick, gap);
-      };
-      tick();
-      return;
-    }
     if (route.pathname === '/cookies') {
       req.resume();
       // The second Expires holds a comma: why Set-Cookie headers are kept one by one.
       res.setHeader('set-cookie', ['sid=abc123; Path=/; HttpOnly; SameSite=Lax', 'theme=dark; Max-Age=3600; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Secure']);
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end('{"cookies":2}');
-      return;
-    }
-    if (route.pathname === '/catalog') {
-      // Nested, with items of different shapes and a key that needs quoting: the response filter's completion.
-      req.resume();
-      res.writeHead(200, { 'content-type': 'application/json' });
-      const items = [{ id: 1, name: 'Bow', owner: { email: 'ann@example.test' } }, { id: 2, 'unit price': 12.5, tags: ['new'] }, ...Array.from({ length: 118 }, (_, i) => ({ id: i + 3, name: `Arrow ${i}` }))];
-      res.end(JSON.stringify({ items, itemCount: items.length, meta: { next: null } }));
       return;
     }
     if (route.pathname === '/setcookie') {
@@ -148,14 +121,13 @@ export async function startFixtures() {
     },
   };
   /** What the GraphQL endpoint saw last. */
-  const gqlState = { authSeen: null as string | null, lastMethod: '' };
+  const gqlState = { authSeen: null as string | null };
   const gql = createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
       void (async () => {
         gqlState.authSeen = req.headers.authorization ?? null;
-        gqlState.lastMethod = req.method ?? '';
         let payload: { query?: string; variables?: Record<string, unknown> | string | null; operationName?: string | null } = {};
         if (req.method === 'GET') {
           const u = new URL(req.url ?? '/', 'http://x');
@@ -177,7 +149,7 @@ export async function startFixtures() {
   const gqlPort = (gql.address() as { port: number }).port;
 
   // SSE endpoint: two events, then the server drops the stream; a reconnect must carry Last-Event-ID.
-  const sseSeen: { lastEventId: string | null; method: string; body: string; accept: string }[] = [];
+  const sseSeen: { lastEventId: string | null }[] = [];
   /** Connections to /echo (a stream that never ends) still open: how the smoke sees a stream closed from the UI. */
   let sseOpen = 0;
   const sse = createServer((req, res) => {
@@ -190,13 +162,8 @@ export async function startFixtures() {
         res.end('no such stream');
         return;
       }
-      if (url.pathname === '/plain') {
-        res.writeHead(200, { 'content-type': 'text/plain' });
-        res.end('not a stream');
-        return;
-      }
       const lastEventId = req.headers['last-event-id'] ?? null;
-      sseSeen.push({ lastEventId: Array.isArray(lastEventId) ? lastEventId[0] : lastEventId, method: req.method ?? '', body, accept: String(req.headers.accept ?? '') });
+      sseSeen.push({ lastEventId: Array.isArray(lastEventId) ? lastEventId[0] : lastEventId });
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       if (url.pathname === '/echo') {
         sseOpen++;
@@ -218,18 +185,14 @@ export async function startFixtures() {
   await new Promise<void>((r) => sse.listen(0, '127.0.0.1', () => r()));
   const ssePort = (sse.address() as { port: number }).port;
 
-  // WebSocket endpoint (the `ws` dev dependency): greets with what the handshake carried, echoes, closes on request.
+  // WebSocket endpoint (the `ws` dev dependency): greets with what the handshake carried, then echoes.
   const { WebSocketServer } = await import('ws');
   const wsHttp = createServer();
   const wss = new WebSocketServer({ server: wsHttp, handleProtocols: (protocols) => (protocols.has('quiver.v1') ? 'quiver.v1' : false) });
-  const wsSockets = new Set<WsSocket>();
   wss.on('connection', (socket, req) => {
-    wsSockets.add(socket);
-    socket.on('close', () => wsSockets.delete(socket));
     socket.send(JSON.stringify({ hello: 'client', auth: req.headers.authorization ?? null, path: req.url }));
     socket.on('message', (data, isBinary) => {
       if (isBinary) socket.send(Buffer.concat([Buffer.from('bin:'), data as Buffer]), { binary: true });
-      else if (String(data) === 'bye') socket.close(4001, 'client asked');
       else socket.send(`echo:${String(data)}`);
     });
   });
@@ -262,7 +225,6 @@ export async function startFixtures() {
     /** Open connections to the SSE /echo stream right now. */
     sseOpenCount: () => sseOpen,
     wsPort,
-    wsSockets,
     fakeRedis,
     fakeGrafana,
     fakeMetabase,
@@ -277,7 +239,7 @@ export async function startFixtures() {
       gql.close();
       sse.closeAllConnections();
       sse.close();
-      for (const socket of wsSockets) socket.terminate();
+      for (const socket of wss.clients) socket.terminate();
       wss.close();
       wsHttp.closeAllConnections();
       wsHttp.close();

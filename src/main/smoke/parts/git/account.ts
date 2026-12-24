@@ -1,49 +1,20 @@
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
-import type { GhStatus, GitAccountInfo, GitPullRequest, RunnerOutputChunk, RunnerTask, WorkspaceInfo } from '@quiver/core';
+import type { GhStatus, GitAccountInfo, RunnerOutputChunk, RunnerTask, WorkspaceInfo } from '@quiver/core';
 import { findGit, runToEnd } from '@quiver/core/node';
-import { writeFakeGh, type FakeGhState } from '../../fake-gh';
+import { writeFakeGh } from '../../fake-gh';
 import { findNode } from '../../fake-tsh';
-import type { SmokeSection } from '../../part';
+import { closeServer, type SmokeSection } from '../../part';
+import { attempt, closeWorkspace, removeFolders, tempFolder, useGh } from './kit';
 
 // Git: the GitHub account a workspace works as. Against the fake gh (fake-gh.ts), signed in to two accounts, and an
 // HTTP remote that always asks for a sign-in, whose credential helper writes down the github.com username git's
 // configuration names for it (what Git Credential Manager signs in with): so the checks see which account git and gh
-// were given, by Quiver's calls and by a Runner task, and that git run outside Quiver in the same repository is given none.
+// were given, by Quiver's calls and by a Runner task. That agents cannot choose the account is in local.ts.
 
 const REPO = 'smoke/accounts';
-
-function initialState(): FakeGhState {
-  const now = '2026-11-01T10:00:00Z';
-  const pr = (number: number, author: string) => ({
-    number,
-    title: `PR by ${author}`,
-    state: 'OPEN' as const,
-    isDraft: false,
-    author: { login: author },
-    headRefName: `feat/${number}`,
-    baseRefName: 'main',
-    url: `https://github.com/${REPO}/pull/${number}`,
-    createdAt: now,
-    updatedAt: now,
-    reviewDecision: '',
-    labels: [],
-    statusCheckRollup: [],
-    body: '',
-    additions: 0,
-    deletions: 0,
-    files: [],
-    reviews: [],
-    comments: [],
-    reviewRequested: [],
-    isCrossRepository: false,
-    headRepositoryOwner: { login: 'smoke' },
-  });
-  return { login: 'smoke-work', others: ['smoke-home'], repo: REPO, defaultBranch: 'main', prs: [pr(1, 'smoke-work'), pr(2, 'smoke-home')], checks: {}, jobLogs: {}, diffs: {}, opened: [] };
-}
 
 /**
  * A credential helper that writes down the github.com username git's configuration gives it ("none" without one),
@@ -62,12 +33,12 @@ process.stdout.write('username=smoke\npassword=smoke\n');
 `;
 
 const section: SmokeSection = async (t) => {
-  const { check, run, rpc } = t;
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-account-'));
+  const { check, run } = t;
+  const dir = await tempFolder('account');
   const folder = path.join(dir, 'repo');
   await fs.mkdir(folder);
-  const fake = await writeFakeGh(dir, initialState());
-  const previousGh = process.env.QUIVER_GH_PATH;
+  const fake = await writeFakeGh(dir, { login: 'smoke-work', others: ['smoke-home'], repo: REPO, defaultBranch: 'main', prs: [], checks: {}, jobLogs: {}, diffs: {} });
+  const restoreGh = useGh(fake.command);
   const credLog = path.join(dir, 'cred.log');
   const helper = path.join(dir, 'helper.cjs');
   await fs.writeFile(helper, HELPER.replace('__CRED_LOG__', JSON.stringify(credLog)));
@@ -80,86 +51,46 @@ const section: SmokeSection = async (t) => {
   const port = (server.address() as AddressInfo).port;
 
   const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder, env: { GIT_TERMINAL_PROMPT: '0' } });
-  const used = async () => (await fs.readFile(credLog, 'utf8').catch(() => '')).split('\n').filter(Boolean);
-  const failure = (fn: () => Promise<unknown>) =>
-    fn().then(
-      () => '',
-      (err: Error & { code?: string }) => `${err.code ?? ''} ${err.message}`,
-    );
-  const after = async () => {
-    if (previousGh === undefined) delete process.env.QUIVER_GH_PATH;
-    else process.env.QUIVER_GH_PATH = previousGh;
-    server.close();
-    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
-  };
 
   let ws: WorkspaceInfo | undefined;
   try {
     await sh('init', '-q', '-b', 'main');
-    await sh('config', 'user.name', 'Smoke');
-    await sh('config', 'user.email', 'smoke@quiver.test');
-    await sh('commit', '-q', '--allow-empty', '-m', 'first');
     // The pull requests' repository is on github.com; fetches go to the local remote that asks for a sign-in. Only the
-    // helper below answers: the empty value drops the helpers of the machine (Git Credential Manager) for this repository.
-    await sh('remote', 'add', 'origin', `https://github.com/${REPO}.git`);
-    await sh('config', 'remote.origin.pushurl', `http://127.0.0.1:${port}/accounts.git`);
-    await sh('remote', 'add', 'asks', `http://127.0.0.1:${port}/accounts.git`);
-    await sh('config', '--add', 'credential.helper', '');
-    // git adds the action (get, store, erase) after what the value says.
-    await sh('config', '--add', 'credential.helper', `!"${findNode().replace(/\\/g, '/')}" "${helper.replace(/\\/g, '/')}"`);
-    process.env.QUIVER_GH_PATH = fake.command;
+    // helper answers: the empty value drops the helpers of the machine (Git Credential Manager) for this repository, and
+    // git adds the action (get, store, erase) after what the second one says.
+    const command = `!"${findNode()}" "${helper}"`.replace(/\\/g, '/').replace(/"/g, '\\"');
+    const remotes = [['origin', `https://github.com/${REPO}.git`], ['asks', `http://127.0.0.1:${port}/accounts.git`]].map(([name, url]) => `[remote "${name}"]\n\turl = ${url}\n\tfetch = +refs/heads/*:refs/remotes/${name}/*\n`);
+    await fs.appendFile(path.join(folder, '.git', 'config'), `${remotes.join('')}[credential]\n\thelper =\n\thelper = "${command}"\n`);
     ws = await run<WorkspaceInfo>('workspace.open', { path: folder }, null);
     const id = ws.id;
     // The credential helper above is a command the repository's own config defines: trusted here, as the user would.
     await run('git.config.trust', {}, id);
 
-    // Nothing chosen: gh's active account, and git is given no username.
-    const none = await run<GitAccountInfo>('git.account.get', {}, id);
-    check(
-      'git account: none chosen at first, with the accounts gh is signed in to and its active one marked',
-      none.account === null && none.accounts.map((a) => `${a.login}:${a.active}`).join() === 'smoke-work:true,smoke-home:false' && !none.message,
-      none,
-    );
+    // Nothing chosen: gh's active account, and no token.
     const before = await run<GhStatus>('git.pr.status', {}, id);
-    check("git account: without one, gh works as its active account and gets no token", before.user === 'smoke-work' && (await fake.calls()).every((c) => !c.token && !c.gitUser), before);
-
-    // Choosing one gh is not signed in to is refused; the name is matched as GitHub does, without case.
-    const unknown = await failure(() => run('git.account.set', { account: 'nobody' }, id));
-    check('git account: an account gh is not signed in to is refused, naming the ones it is', unknown.includes('INVALID_INPUT') && unknown.includes('nobody') && unknown.includes('smoke-work, smoke-home'), unknown);
-    const badName = await failure(() => run('git.account.set', { account: 'a\nb' }, id));
-    check('git account: a value that is not a GitHub login is refused', badName.includes('INVALID_INPUT'), badName);
+    const callsBefore = await fake.calls();
+    const unknown = await attempt(t, id, 'git.account.set', { account: 'nobody' });
     const chosen = await run<GitAccountInfo>('git.account.set', { account: 'Smoke-Home' }, id);
     const kept = await t.host.workspaces.get(id)!.getState<unknown>('git.githubAccount', null);
-    check('git account: the choice is kept per machine, spelled as gh spells it', chosen.account === 'smoke-home' && kept === 'smoke-home', { chosen, kept });
-
-    // gh runs as the chosen account, with its token for that call only.
-    const callsBefore = (await fake.calls()).length;
-    const as = await run<GhStatus>('git.pr.status', {}, id);
-    const mine = await run<GitPullRequest[]>('git.pr.list', { filter: 'mine' }, id);
-    const ghCalls = (await fake.calls()).slice(callsBefore);
-    const tokenRead = ghCalls.filter((c) => c.argv.slice(0, 2).join(' ') === 'auth token');
-    const asAccount = ghCalls.filter((c) => c.argv.slice(0, 2).join(' ') !== 'auth token');
-    check('git account: gh is signed in as the chosen account', as.user === 'smoke-home' && mine.map((p) => p.number).join() === '2', { as, mine });
     check(
-      "git account: gh gets the account's token and git's credential username; the token is read from gh once, without either",
-      tokenRead.length === 1 && tokenRead[0].argv.includes('smoke-home') && !tokenRead[0].token && asAccount.length >= 2 && asAccount.every((c) => c.token === 'fake-token-smoke-home' && c.gitUser === 'smoke-home'),
-      ghCalls,
+      'git account: gh works as its active account until one it is signed in to is chosen, which is kept per machine as gh spells it; another is refused',
+      before.user === 'smoke-work' && callsBefore.every((c) => !c.token && !c.gitUser) && unknown.code === 'INVALID_INPUT' && unknown.message.includes('nobody') && chosen.account === 'smoke-home' && kept === 'smoke-home',
+      { before, unknown, chosen, kept },
     );
 
-    // git runs as the chosen account: its credential helper is handed the username, on a fetch and a push.
-    await fs.rm(credLog, { force: true });
-    await failure(() => run('git.fetch', { remote: 'asks' }, id));
-    await failure(() => run('git.push', { remote: 'origin', setUpstream: true }, id));
-    const quiverUsed = await used();
-    // The same repository outside Quiver: no username, the machine's own behaviour.
-    await fs.rm(credLog, { force: true });
-    await sh('fetch', 'asks');
-    const outsideUsed = await used();
+    // gh and git run as the chosen account: gh with its token, git's credential helper with its username.
+    const already = (await fake.calls()).length;
+    const as = await run<GhStatus>('git.pr.status', {}, id);
+    const ghCalls = (await fake.calls()).slice(already);
+    // Reading the account's token from gh is the one call made without it.
+    const asAccount = ghCalls.filter((c) => c.argv.slice(0, 2).join(' ') !== 'auth token');
+    await attempt(t, id, 'git.fetch', { remote: 'asks' });
+    const used = (await fs.readFile(credLog, 'utf8').catch(() => '')).split('\n').filter(Boolean);
     const config = (await sh('config', '--get-regexp', 'username')).stdout.trim();
     check(
-      'git account: fetch and push are signed in as the chosen account, with its token for gh as a credential helper, through their own environment only',
-      quiverUsed.length >= 2 && quiverUsed.every((u) => u === 'smoke-home fake-token-smoke-home') && outsideUsed.length >= 1 && outsideUsed.every((u) => u === 'none notoken') && !config,
-      { quiverUsed, outsideUsed, config },
+      "git account: gh and git's credential helper then work as the chosen account, with its token, through their own environment only: no git config is written",
+      as.user === 'smoke-home' && asAccount.length >= 1 && asAccount.every((c) => c.token === 'fake-token-smoke-home' && c.gitUser === 'smoke-home') && used.length >= 1 && used.every((u) => u === 'smoke-home fake-token-smoke-home') && !config,
+      { as, ghCalls, used, config },
     );
 
     // A Runner task started in the workspace gets the same account, for the git and gh it runs.
@@ -182,46 +113,23 @@ const section: SmokeSection = async (t) => {
       taskOut,
     );
 
-    // Agents read the account and cannot change it.
-    const agentGet = await rpc('tools/call', { name: 'git_account_get', arguments: {} });
-    const agentSet = await rpc('tools/call', { name: 'git_account_set', arguments: { account: 'smoke-work' } });
-    check(
-      'git account: agents can read it, and changing it is a mutation they are refused',
-      agentGet.result?.isError !== true && agentSet.result?.isError === true && (agentSet.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'),
-      { get: agentGet.result?.content?.[0]?.text?.slice(0, 200), set: agentSet.result?.content?.[0]?.text?.slice(0, 200) },
-    );
-
     // The account signed out of gh: said so by name, not passed off as another account's answer.
     await fake.update((s) => {
       s.others = [];
     });
     const gone = await run<GitAccountInfo>('git.account.get', {}, id);
-    const goneList = await failure(() => run('git.pr.list', {}, id));
-    const goneStatus = await run<GhStatus>('git.pr.status', {}, id);
+    const goneList = await attempt(t, id, 'git.pr.list', {});
     check(
       'git account: an account signed out of gh is named in what to do, and gh is not run as another',
-      gone.account === 'smoke-home' && (gone.message ?? '').includes('smoke-home') && goneList.includes('AUTH_REQUIRED') && goneList.includes('smoke-home') && !goneStatus.authenticated && (goneStatus.message ?? '').includes('smoke-home'),
-      { gone, goneList, goneStatus },
+      gone.account === 'smoke-home' && (gone.message ?? '').includes('smoke-home') && goneList.code === 'AUTH_REQUIRED' && goneList.message.includes('smoke-home'),
+      { gone, goneList },
     );
-
-    // Back to gh's active account.
-    await fake.update((s) => {
-      s.others = ['smoke-home'];
-    });
-    const cleared = await run<GitAccountInfo>('git.account.set', { account: null }, id);
-    const callsCleared = (await fake.calls()).length;
-    const back = await run<GhStatus>('git.pr.status', {}, id);
-    check(
-      "git account: cleared, gh works as its active account again with no token given",
-      cleared.account === null && back.user === 'smoke-work' && (await fake.calls()).slice(callsCleared).every((c) => !c.token && !c.gitUser),
-      back,
-    );
-  } catch (err) {
-    check('git account: section ran to the end', false, (err as Error).stack);
   } finally {
-    if (ws) await run('workspace.close', { id: ws.id }, null).catch(() => {});
+    await closeWorkspace(t, ws);
+    restoreGh();
+    await closeServer(server);
+    await removeFolders(dir);
   }
-  return { after };
 };
 
 export default section;

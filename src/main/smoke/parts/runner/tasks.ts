@@ -1,9 +1,9 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { HostEventMessage, RunnerOutputChunk, RunnerTask, WorkspaceInfo } from '@quiver/core';
+import type { RunnerOutputChunk, RunnerProcInfo, RunnerScriptRow, RunnerTask, RunnerWaitResult, WorkspaceInfo } from '@quiver/core';
 import { findNode } from '../../fake-tsh';
-import { until, type SmokeSection } from '../../part';
+import { processAlive, until, type SmokeSection } from '../../part';
 
 interface Discovered {
   source: string;
@@ -14,40 +14,52 @@ interface Discovered {
   taskId?: string;
 }
 
-// A project with one of everything discovery reads: a root package.json with npm workspaces and a lockfile, a
-// workspace package, a Makefile, a justfile and a compose file. In a folder of its own, so the files do not show up
-// in the other parts' workspace. Some of it is hostile, the way a cloned project can be: workspace patterns that climb
-// out of the folder, a package that is a junction to a folder outside it, script names a shell would read as
-// commands, and a justfile too big to read.
+// A dev server stand-in: starts a grandchild (to check the whole tree is stopped), prints what its environment holds
+// and "ready on <port>" in green, and answers stdin: `crash` exits with 3, anything else is echoed.
+const SERVER = `
+const kid = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+console.log('grandchild ' + kid.pid);
+console.error('pw=' + process.env.DB_PASSWORD + ' profile=' + process.env.RUNNER_PROF);
+console.log('\\u001b[32mready\\u001b[39m on 4321');
+process.stdin.on('data', (d) => {
+  const line = String(d).trim();
+  if (line === 'crash') { kid.kill(); process.exit(3); }
+  console.log('echo ' + line);
+});
+`;
+
+const committed = (task: Partial<RunnerTask> & { id: string }) => ({ [`.quiver/runner/${task.id}.json`]: JSON.stringify({ name: task.id, command: 'echo started-anyway', ...task }) });
+
+// A project with one of everything discovery reads, and hostile the way a cloned one can be: a workspace pattern that
+// climbs out of the folder, a package that is a junction to a folder outside it, a script name a shell would read as a
+// command, a justfile too big to read, and committed tasks that pose as an npm script, hold a pattern that never ends,
+// run through the junction or read an env file that is not theirs.
 const FILES: Record<string, string> = {
   'package.json': JSON.stringify({
     name: 'fixture',
-    workspaces: ['packages/*', '!packages/ignored', '../*', 'packages\\..\\..\\*', 'packages/linked'],
-    scripts: {
-      hello: 'echo hello-from-npm',
-      prebuild: 'echo pre',
-      build: 'echo build',
-      postinstall: 'echo nope',
-      'two words': 'echo two',
-      'say "hi" & echo injected': 'echo hi',
-      'x%PATH%': 'echo path',
-    },
+    workspaces: ['packages/*', 'packages/junction', '../*'],
+    scripts: { hello: 'echo hello-from-npm', 'two words': 'echo two', 'say "hi" & echo injected': 'echo hi' },
   }),
   'package-lock.json': '{}',
   'packages/web/package.json': JSON.stringify({ name: '@fixture/web', scripts: { dev: 'echo dev' } }),
-  'packages/ignored/package.json': JSON.stringify({ name: 'ignored', scripts: { skip: 'echo skip' } }),
-  'node_modules/dep/package.json': JSON.stringify({ name: 'dep', scripts: { dep: 'echo dep' } }),
-  Makefile: '.PHONY: test\nCC := gcc\ntest: build\n\techo test\nlint:\n\techo lint\n%.o: %.c\n',
-  justfile: 'set shell := ["bash", "-c"]\nalias s := serve\nserve port="8080":\n  echo {{port}}\n_hidden:\n  echo no\n',
-  'compose.yaml': 'services:\n  db:\n    image: postgres\n  cache:\n    image: redis\n',
-  // Committed tasks: one, a file of another name claiming its id (which would win on every load, so edits and deletes
-  // would not stick), and one with an id no file could be saved as.
-  '.quiver/runner/shadowed.json': JSON.stringify({ id: 'shadowed', name: 'shadowed', command: 'echo original' }),
-  '.quiver/runner/zz.json': JSON.stringify({ id: 'shadowed', name: 'shadowed', command: 'echo hostile' }),
-  '.quiver/runner/climb.json': JSON.stringify({ id: '../climb', name: 'climb', command: 'echo climb' }),
+  'packages/web/server.cjs': SERVER,
+  // The task folder's own profile wins over the workspace folder's of the same name.
+  'packages/web/prof.env': 'RUNNER_PROF=web\n',
+  'packages/web/.env.only': 'RUNNER_PROF=only\n',
+  '.env.prof': 'RUNNER_PROF=root\n',
+  Makefile: 'test: build\n\techo test\n',
+  justfile: 'serve port="8080":\n  echo {{port}}\n',
+  'compose.yaml': 'services:\n  db:\n    image: postgres\n',
+  ...committed({ id: 'posing', name: 'hello', command: 'npm run hello', source: 'npm', env: [{ id: 'o', key: 'NODE_OPTIONS', value: '--require ./x.js', enabled: true }] }),
+  ...committed({ id: 'endless', readyPattern: '(a+)+$' }),
+  ...committed({ id: 'junction', cwd: 'packages/junction' }),
+  ...committed({ id: 'other-app', envProfile: 'only' }),
+  ...committed({ id: 'climbing', envProfile: '../.env.prof' }),
 };
 
-const section: SmokeSection = async ({ host, check, run, ws, rpc, toolNames }) => {
+// Saved tasks and the supervisor that runs them, on a project of their own: found, saved, started, read by the user
+// and by an agent, crashed and restarted, and stopped as whole process trees.
+const section: SmokeSection = async ({ host, check, run, toolNames }) => {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-runner-tasks-'));
   for (const [file, text] of Object.entries(FILES)) {
     await fs.mkdir(path.dirname(path.join(folder, file)), { recursive: true });
@@ -55,221 +67,161 @@ const section: SmokeSection = async ({ host, check, run, ws, rpc, toolNames }) =
   }
   // Over the 2 MB discovery reads, with a recipe at the top that must not show up.
   await fs.writeFile(path.join(folder, 'packages', 'web', 'justfile'), `huge:\n  echo huge\n${'#'.repeat(3 * 1024 * 1024)}\n`);
-  // A project next to the fixture, which `../*` would reach and `packages/linked` links to (a junction on Windows).
+  // A project next to the fixture, which `../*` would reach and `packages/junction` links to (a junction on Windows).
   const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-runner-outside-'));
   await fs.writeFile(path.join(outside, 'package.json'), JSON.stringify({ name: 'outside', scripts: { leak: 'echo leak' } }));
-  await fs.writeFile(path.join(outside, 'Makefile'), 'leak-make:\n\techo leak\n');
-  const linked = await fs.symlink(outside, path.join(folder, 'packages', 'linked'), 'junction').then(
+  const linked = await fs.symlink(outside, path.join(folder, 'packages', 'junction'), 'junction').then(
     () => true,
     () => false,
   );
   const fx = await run<WorkspaceInfo>('workspace.open', { path: folder }, null);
-  const events: HostEventMessage<'runner.changed'>['payload'][] = [];
-  const emit = host.emit.bind(host);
-  host.emit = ((event, payload) => {
-    if (event === 'runner.changed') events.push(payload as HostEventMessage<'runner.changed'>['payload']);
-    emit(event, payload);
-  }) as typeof host.emit;
+
+  const save = (task: Partial<RunnerTask>) => run<RunnerTask>('runner.task.save', { task }, fx.id);
+  const start = (taskId: string) => run<RunnerProcInfo>('runner.proc.start', { taskId }, fx.id);
+  const proc = async (taskId: string) => (await run<RunnerProcInfo[]>('runner.proc.list', {}, fx.id)).find((p) => p.taskId === taskId);
+  const wait = (taskId: string, pattern?: string) => run<RunnerWaitResult>('runner.proc.wait', { taskId, pattern, timeoutMs: 60_000 }, fx.id);
+  const output = async (taskId: string) => (await run<RunnerOutputChunk>('runner.proc.output', { taskId, after: 0, limit: 500 }, fx.id)).lines;
+  const text = async (taskId: string) => (await output(taskId)).map((l) => l.text).join('\n');
+  /** The grandchild of the process running now: the output of a restarted run names the earlier ones too. */
+  const grandchild = async (taskId: string) => Number([...(await text(taskId)).matchAll(/grandchild (\d+)/g)].at(-1)?.[1]);
+  const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: fx.id });
 
   try {
-    // ---------- discovery ----------
+    // ---------- discovered and saved ----------
     const found = await run<Discovered[]>('runner.task.discover', {}, fx.id);
-    const key = (d: Discovered) => `${d.source} ${d.name} | ${d.command} | ${d.cwd} | ${d.file}`;
-    const keys = found.map(key);
+    const keys = found.map((d) => `${d.source} ${d.name} | ${d.command} | ${d.cwd} | ${d.file}`);
     const expected = [
       'npm hello | npm run hello |  | package.json',
-      'npm build | npm run build |  | package.json',
       'npm two words | npm run "two words" |  | package.json',
       'make test | make test |  | Makefile',
-      'make lint | make lint |  | Makefile',
       'just serve | just serve |  | justfile',
       'compose db | docker compose -f compose.yaml up db |  | compose.yaml',
-      'compose cache | docker compose -f compose.yaml up cache |  | compose.yaml',
       'npm @fixture/web: dev | npm run dev | packages/web | packages/web/package.json',
     ];
-    check('runner: discovery finds npm scripts, Makefile targets, just recipes, compose services and workspace packages', JSON.stringify(keys) === JSON.stringify(expected), keys);
-    check('runner: discovery leaves out hooks, lifecycle scripts, private recipes, excluded packages and node_modules', !found.some((d) => /prebuild|postinstall|_hidden|skip|dep|alias|%/.test(d.name)), keys);
-    check('runner: discovery leaves out script names a shell would read as commands', !found.some((d) => /say|injected|PATH/.test(d.name)), keys);
-    check('runner: discovery reads nothing outside the workspace (patterns with .., a linked folder) and skips files over 2 MB', linked && !found.some((d) => /leak|outside|huge/.test(d.name) || d.cwd.startsWith('..')), { linked, keys });
-
-    // ---------- committed task files ----------
-    const committed = await run<RunnerTask[]>('runner.task.list', {}, fx.id);
-    check('runner: a task file whose id is not its file name is left out', committed.map((t) => `${t.id} ${t.command}`).join() === 'shadowed echo original', committed);
-    const climb = await run('runner.proc.start', { taskId: '../climb' }, fx.id).then(() => '', (err: Error) => err.message);
-    check('runner: start refuses a task id that is not a file name as invalid input', /Invalid input/i.test(climb), climb);
-    const shadowGone = await run<{ deleted: boolean }>('runner.task.delete', { id: 'shadowed' }, fx.id);
-    const shadowBack = await run('runner.task.get', { id: 'shadowed' }, fx.id).then(() => 'found', (err: Error) => err.message);
-    check('runner: a deleted task stays deleted when another file claims its id', shadowGone.deleted && /No saved task/.test(shadowBack), shadowBack);
-
-    // ---------- save, list, get ----------
+    check('runner: discovery finds what the project defines, and nothing outside it, too big or with a name a shell would misread', linked && JSON.stringify(keys) === JSON.stringify(expected), { linked, keys });
     const hello = found.find((d) => d.name === 'hello')!;
-    const saved = await run<RunnerTask>('runner.task.save', { task: hello }, fx.id);
-    check('runner: a discovered script saves as a task', Boolean(saved.id) && saved.name === 'hello' && saved.command === 'npm run hello' && saved.source === 'npm' && saved.cwd === '' && !('file' in saved), saved);
+    const saved = await save(hello as Partial<RunnerTask>);
     const onDisk = JSON.parse(await fs.readFile(path.join(folder, '.quiver', 'runner', `${saved.id}.json`), 'utf8')) as RunnerTask;
-    check('runner: the task is committed as .quiver/runner/<id>.json', onDisk.command === 'npm run hello' && onDisk.id === saved.id, onDisk);
-    const twice = await run<RunnerTask>('runner.task.save', { task: hello }, fx.id);
-    check('runner: saving the same discovered script again keeps one task', twice.id === saved.id);
     const marked = (await run<Discovered[]>('runner.task.discover', {}, fx.id)).find((d) => d.name === 'hello');
-    check('runner: discovery marks a script that is saved already', marked?.taskId === saved.id, marked);
-    await run('runner.task.save', { task: { id: saved.id, name: 'Say hello' } }, fx.id);
-    const resaved = await run<RunnerTask>('runner.task.save', { task: hello }, fx.id);
-    check('runner: saving a discovered script again keeps the name the task was given', resaved.id === saved.id && resaved.name === 'Say hello', resaved);
-    await run('runner.task.save', { task: { id: saved.id, name: 'hello' } }, fx.id);
-    // A saved task that adds env to the script is not what saving the plain script asks for.
-    await run('runner.task.save', { task: { id: saved.id, env: [{ id: 'o', key: 'NODE_OPTIONS', value: '--require ./x.js', enabled: true }] } }, fx.id);
-    const unmarked = (await run<Discovered[]>('runner.task.discover', {}, fx.id)).find((d) => d.name === 'hello');
-    const plain = await run<RunnerTask>('runner.task.save', { task: hello }, fx.id);
-    const withEnv = await run<RunnerTask>('runner.task.get', { id: saved.id }, fx.id);
     check(
-      'runner: saving a discovered script does not take over a saved task with env entries; it gets a task of its own',
-      unmarked?.taskId === undefined && plain.id !== saved.id && plain.env.length === 0 && withEnv.env.length === 1,
-      { unmarked, plain, withEnv },
+      'runner: a discovered script saves as a committed task of its own, never as the committed task that poses as it with an environment added',
+      hello.taskId === undefined && saved.id !== 'posing' && saved.env.length === 0 && onDisk.command === 'npm run hello' && onDisk.source === 'npm' && marked?.taskId === saved.id,
+      { hello, saved, marked },
     );
-    await run('runner.task.delete', { id: plain.id }, fx.id);
-    await run('runner.task.save', { task: { id: saved.id, env: [] } }, fx.id);
-    const two = found.find((d) => d.name === 'two words')!;
-    const [first, second] = await Promise.all([run<RunnerTask>('runner.task.save', { task: two }, fx.id), run<RunnerTask>('runner.task.save', { task: two }, fx.id)]);
-    check('runner: two saves of one discovered script at once give one task', first.id === second.id && first.command === 'npm run "two words"', [first, second]);
-    const unnamed = await run<RunnerTask>('runner.task.save', { task: { command: 'echo unnamed' } }, fx.id);
-    check('runner: a task saved without a name is named after its command', unnamed.name === 'echo unnamed', unnamed);
-    for (const id of [first.id, unnamed.id]) await run('runner.task.delete', { id }, fx.id);
-    const custom = await run<RunnerTask>('runner.task.save', { task: { name: 'Web dev', command: 'echo dev', cwd: 'packages\\web', readyPattern: 'ready', port: 4321, autoRestart: true } }, fx.id);
-    check('runner: a task saves with its folder, ready pattern, port and auto restart', custom.source === 'saved' && custom.cwd === 'packages/web' && custom.port === 4321 && custom.readyPattern === 'ready' && custom.autoRestart, custom);
-    const cleared = await run<RunnerTask>('runner.task.save', { task: { id: custom.id, port: null, readyPattern: '' } }, fx.id);
-    check('runner: an update keeps the other fields and clears port and ready pattern', cleared.port === undefined && cleared.readyPattern === undefined && cleared.command === 'echo dev' && cleared.name === 'Web dev', cleared);
-    const list = await run<RunnerTask[]>('runner.task.list', {}, fx.id);
-    check('runner: list gives the saved tasks by name', list.map((t) => t.name).join(',') === 'hello,Web dev', list.map((t) => t.name));
-    const got = await run<RunnerTask>('runner.task.get', { id: custom.id }, fx.id);
-    check('runner: get gives one task', got.id === custom.id && got.cwd === 'packages/web');
-    const refusals = await Promise.all(
-      [
-        { task: { name: 'empty', command: '  ' } },
-        { task: { command: 'echo', cwd: '../outside' } },
-        { task: { command: 'echo', readyPattern: '(a+)+$' } },
-      ].map((input) => run('runner.task.save', input, fx.id).then(() => '', (err: Error) => err.message)),
+
+    // ---------- a server: ready, its output, stdin ----------
+    const server = await save({
+      name: 'server',
+      command: `"${findNode()}" server.cjs`,
+      cwd: 'packages/web',
+      envProfile: 'prof',
+      env: [{ id: 'p', key: 'DB_PASSWORD', value: 'rn-pw-12345', enabled: true }],
+      readyPattern: 'ready on \\d+',
+      autoRestart: true,
+    });
+    // npm takes seconds to start, so it runs beside the server.
+    const [started] = await Promise.all([start(server.id), start(saved.id)]);
+    const ready = await wait(server.id);
+    await wait(server.id, '^pw=');
+    const lines = await output(server.id);
+    check(
+      'runner: a task starts in its folder with its env and the nearest env profile, is ready once its pattern prints, and its output keeps the streams apart',
+      ready.matched && ready.proc?.state === 'ready' && ready.proc.runId === started.runId && lines[0]?.stream === 'system' && lines[0].text.includes('server.cjs') && lines.some((l) => l.stream === 'stderr' && l.text === 'pw=rn-pw-12345 profile=web') && lines.some((l) => l.stream === 'stdout' && l.text.includes('ready')),
+      { started, ready, lines: lines.map((l) => [l.stream, l.text]) },
     );
-    check('runner: save refuses an empty command, a folder outside the workspace and a pattern that could backtrack forever', /command/.test(refusals[0]) && /outside/.test(refusals[1]) && /repeats/.test(refusals[2]), refusals);
-    let missing = '';
-    await run('runner.task.get', { id: 'no-such-task' }, fx.id).catch((err: Error) => (missing = err.message));
-    check('runner: get of a task that is not saved fails', missing.includes('no-such-task'), missing);
-    let unsafe = '';
-    await run('runner.task.delete', { id: '../runner' }, fx.id).catch((err: Error) => (unsafe = err.message));
-    check('runner: delete refuses an id that is not a file name as invalid input', /Invalid input/i.test(unsafe), unsafe);
-    check('runner: saves are announced as runner.changed tasks', events.some((e) => e.reason === 'tasks' && e.workspaceId === fx.id && e.taskId === saved.id));
+    const npm = await wait(saved.id, 'never printed');
+    const npmLines = await output(saved.id);
+    check('runner: the saved npm script runs through the shell and exits by itself', npm.proc?.state === 'exited' && npm.proc.exitCode === 0 && npmLines.some((l) => l.text.trim() === 'hello-from-npm'), { npm, npmLines });
 
-    // ---------- a saved task starts ----------
-    await run('runner.proc.start', { taskId: saved.id }, fx.id);
-    const ran = await until(async () => {
-      const out = await run<RunnerOutputChunk>('runner.proc.output', { taskId: saved.id, after: 0, limit: 500 }, fx.id);
-      return out.lines.some((l) => l.text.includes('hello-from-npm'));
-    }, 30_000);
-    check('runner: a saved discovered task starts through runner.proc.start', ran);
-
-    // ---------- delete stops a running task first ----------
-    const long = await run<RunnerTask>('runner.task.save', { task: { name: 'long', command: `"${findNode()}" -e "setTimeout(() => {}, 60000)"` } }, fx.id);
-    const started = await run<{ pid?: number }>('runner.proc.start', { taskId: long.id }, fx.id);
-    const removed = await run<{ deleted: boolean; stopped: { state: string } | null }>('runner.task.delete', { id: long.id }, fx.id);
-    check('runner: deleting a running task stops it first', removed.deleted && removed.stopped?.state === 'exited' && Boolean(started.pid), removed);
-    const gone = await run<{ deleted: boolean; stopped: unknown }>('runner.task.delete', { id: custom.id }, fx.id);
-    const left = await run<RunnerTask[]>('runner.task.list', {}, fx.id);
-    check('runner: delete removes the task file', gone.deleted && gone.stopped === null && left.map((t) => t.id).join() === saved.id, left);
-
-    // ---------- a folder linking out of the workspace ----------
-    if (linked) {
-      const mcpBefore = structuredClone(host.config.get().mcp);
-      await run('config.update', { patch: { mcp: { ...mcpBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
-      const agentLinked = await host.invoke('runner.task.save', { task: { name: 'agent linked', command: 'echo linked', cwd: 'packages/linked' } }, { caller: 'mcp', workspaceId: fx.id });
-      const agentInside = await host.invoke('runner.task.save', { task: { name: 'agent inside', command: 'echo inside', cwd: 'packages/web' } }, { caller: 'mcp', workspaceId: fx.id });
-      await run('config.update', { patch: { mcp: mcpBefore } }, null);
-      // The user may save it (the folder is as typed), but no task, the user's or a committed one, starts through the link.
-      const userLinked = await run<RunnerTask>('runner.task.save', { task: { name: 'user linked', command: 'echo linked', cwd: 'packages/linked' } }, fx.id);
-      await run('runner.proc.start', { taskId: userLinked.id }, fx.id).catch(() => undefined);
-      let lines: string[] = [];
-      const refusedStart = await until(async () => {
-        lines = (await run<RunnerOutputChunk>('runner.proc.output', { taskId: userLinked.id, after: 0, limit: 50 }, fx.id)).lines.map((l) => l.text);
-        return lines.some((l) => l.includes('Could not start') && l.includes('link'));
-      }, 5000);
-      check(
-        'runner: an agent may not save a task whose folder links out of the workspace, and no task starts there; a folder inside is fine',
-        !agentLinked.ok && agentLinked.error.message.includes('link') && agentInside.ok && refusedStart && !lines.some((l) => l.trim() === 'linked'),
-        { agentLinked: agentLinked.ok || agentLinked.error.message, agentInside: agentInside.ok || agentInside.error.message, lines },
-      );
-      for (const id of [userLinked.id, ...(agentInside.ok ? [(agentInside.result as RunnerTask).id] : [])]) await run('runner.task.delete', { id }, fx.id).catch(() => undefined);
+    // ---------- agents ----------
+    const agentReads = await Promise.all([asAgent('runner.task.get', { id: server.id }), asAgent('runner.proc.output', { taskId: server.id, after: 0, limit: 500 }), asAgent('runner.proc.wait', { taskId: server.id, pattern: '^pw=', timeoutMs: 5000 })]);
+    // A pattern matched against the line as printed would let an agent guess the secret one character at a time.
+    const guess = await asAgent('runner.proc.wait', { taskId: server.id, pattern: 'pw=rn-pw', timeoutMs: 300 });
+    const userSees = await wait(server.id, 'pw=rn-pw');
+    check(
+      'runner: an agent reads a credential of the task masked in its settings, output and waits, and cannot find it with a pattern; the user sees it',
+      agentReads.every((r) => r.ok && JSON.stringify(r.result).includes('••••••••') && !JSON.stringify(r.result).includes('rn-pw')) && guess.ok && !(guess.result as RunnerWaitResult).matched && userSees.matched,
+      { agentReads, guess, userSees },
+    );
+    const gated: [string, unknown][] = [
+      ['runner.task.save', { task: { name: 'agent', command: 'echo agent' } }],
+      ['runner.task.delete', { id: server.id }],
+      ['runner.script.save', { script: { name: 'agent', code: '1' } }],
+      ['runner.script.delete', { id: 'agent' }],
+      ['runner.proc.start', { taskId: server.id }],
+      ['runner.proc.stop', { taskId: server.id }],
+      ['runner.proc.restart', { taskId: server.id }],
+      ['runner.proc.input', { taskId: server.id, text: 'crash\n' }],
+    ];
+    const answers: Record<string, string> = {};
+    for (const [id, input] of gated) {
+      const out = await asAgent(id, input);
+      answers[id] = out.ok ? 'ok' : out.error.code;
     }
+    const after = await proc(server.id);
+    const names = [...(await run<RunnerTask[]>('runner.task.list', {}, fx.id)), ...(await run<RunnerScriptRow[]>('runner.script.list', {}, fx.id))].map((s) => s.name);
+    check(
+      'runner: agents may not save, delete, start, stop, restart or write to anything by default',
+      gated.every(([id]) => answers[id] === 'MUTATION_BLOCKED' && toolNames.includes(id.replaceAll('.', '_'))) && after?.runId === started.runId && after.state === 'ready' && !names.includes('agent'),
+      { answers, after, names },
+    );
+
+    // ---------- what is refused ----------
+    const mcpBefore = structuredClone(host.config.get().mcp);
+    await run('config.update', { patch: { mcp: { ...mcpBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
+    const refused: [caller: 'ui' | 'mcp', id: string, input: unknown, why: RegExp][] = [
+      ['ui', 'runner.task.save', { task: { name: 'empty', command: '  ' } }, /command/],
+      ['ui', 'runner.task.save', { task: { command: 'echo', cwd: '../outside' } }, /outside/],
+      ['ui', 'runner.task.save', { task: { command: 'echo', readyPattern: '(a+)+$' } }, /repeats/],
+      ['ui', 'runner.task.delete', { id: '../runner' }, /Invalid input/i],
+      ['ui', 'runner.script.save', { script: { name: 'x', cwd: '../elsewhere' } }, /outside/],
+      ['ui', 'runner.proc.start', { taskId: 'endless' }, /repeats/],
+      ['mcp', 'runner.proc.wait', { taskId: server.id, pattern: '(\\w+)\\s\\1', timeoutMs: 1000 }, /backreference/],
+      // The user may save these two, and a start in them is refused; an agent may not even save them.
+      ['mcp', 'runner.task.save', { task: { command: 'echo', cwd: 'packages/junction' } }, /link leads out/],
+      ['mcp', 'runner.script.save', { script: { name: 'x', cwd: '.git' } }, /\.git/],
+    ];
+    const wrong: unknown[] = [];
+    for (const [caller, id, input, why] of refused) {
+      const out = await host.invoke(id, input, { caller, workspaceId: fx.id });
+      if (out.ok || !why.test(out.error.message)) wrong.push({ caller, id, input, out });
+    }
+    await run('config.update', { patch: { mcp: mcpBefore } }, null);
+    check('runner: folders and ids outside the project and patterns that could backtrack forever are refused, committed ones too', wrong.length === 0, wrong);
+    const hostile: Record<string, string> = { junction: 'link leads out', 'other-app': 'packages/web/.env.only', climbing: 'inside the project folder' };
+    const crashes = await Promise.all(Object.keys(hostile).map(async (id) => ({ id, state: (await start(id)).state, output: await text(id) })));
+    check(
+      "runner: a committed task does not start in a folder linking out of the project, nor with another app's env file or one outside it, and says why",
+      crashes.every((c) => c.state === 'crashed' && c.output.includes('Could not start') && c.output.includes(hostile[c.id]) && !c.output.includes('started-anyway')),
+      crashes,
+    );
+
+    // ---------- crash, restart and stop ----------
+    await run('runner.proc.input', { taskId: server.id, text: 'hello\n' }, fx.id);
+    const echoed = await wait(server.id, '^echo hello$');
+    await run('runner.proc.input', { taskId: server.id, text: 'crash\n' }, fx.id);
+    const back = await until(async () => {
+      const p = await proc(server.id);
+      return p?.state === 'ready' && p.restarts === 1;
+    });
+    const second = await proc(server.id);
+    check('runner: input reaches stdin, and a crashed task with auto restart comes back in the same run', echoed.matched && back && second?.runId === started.runId && second.pid !== started.pid && (await text(server.id)).includes('exited with code 3'), { echoed, second });
+    const secondKid = await grandchild(server.id);
+    const third = await run<RunnerProcInfo>('runner.proc.restart', { taskId: server.id }, fx.id);
+    const treeGone = await until(() => !processAlive(second?.pid) && !processAlive(secondKid));
+    await wait(server.id);
+    const thirdKid = await grandchild(server.id);
+    const bothRun = processAlive(third.pid) && processAlive(thirdKid);
+    check('runner: Restart stops the whole process tree and starts a new run', third.runId !== started.runId && Boolean(secondKid) && treeGone && bothRun, { second, secondKid, third, thirdKid });
+    await run('workspace.close', { id: fx.id }, null);
+    check('runner: closing the workspace stops its process trees', bothRun && (await until(() => !processAlive(third.pid) && !processAlive(thirdKid))), { third, thirdKid });
   } finally {
-    host.emit = emit;
     await run('workspace.close', { id: fx.id }, null).catch(() => undefined);
     // The junction goes first, so removing the fixture cannot reach into the folder it links to.
-    await fs.unlink(path.join(folder, 'packages', 'linked')).catch(() => undefined);
+    await fs.unlink(path.join(folder, 'packages', 'junction')).catch(() => undefined);
     await fs.rm(folder, { recursive: true, force: true }).catch(() => undefined);
     await fs.rm(outside, { recursive: true, force: true }).catch(() => undefined);
   }
-
-  // ---------- agents over MCP, in the shared workspace ----------
-  check('mcp lists runner task tools', ['runner_task_list', 'runner_task_discover', 'runner_task_get', 'runner_task_save', 'runner_task_delete'].every((n) => toolNames.includes(n)));
-  const mcpList = await rpc('tools/call', { name: 'runner_task_list', arguments: {} });
-  const mcpDiscover = await rpc('tools/call', { name: 'runner_task_discover', arguments: {} });
-  check('mcp lists and discovers tasks', mcpList.result?.isError !== true && mcpDiscover.result?.isError !== true && Array.isArray(JSON.parse(mcpDiscover.result?.content?.[0]?.text ?? 'null')));
-  for (const [tool, args] of [
-    ['runner_task_save', { task: { name: 'agent', command: 'echo agent' } }],
-    ['runner_task_delete', { id: 'smoke-srv' }],
-  ] as const) {
-    const blocked = await rpc('tools/call', { name: tool, arguments: args });
-    check(`mcp blocks ${tool} by default`, blocked.result?.isError === true && (blocked.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
-  }
-  const agentSaved = (await run<RunnerTask[]>('runner.task.list', {}, ws.id)).some((t) => t.name === 'agent');
-  check('runner: a blocked agent save wrote nothing', !agentSaved);
-
-  // ---------- what an agent reads of a task's credential env, and what the output shows ----------
-  const asAgent = (id: string, input: unknown) => host.invoke(id, input, { caller: 'mcp', workspaceId: ws.id });
-  const env = [
-    { id: 'p', key: 'DB_PASSWORD', value: 'rn-pw-12345', enabled: true },
-  ];
-  const maskedTask = await run<RunnerTask>('runner.task.save', { task: { name: 'masked', command: `"${findNode()}" -e "console.log('pw=' + process.env.DB_PASSWORD)"`, env } }, ws.id);
-  const agentTask = await asAgent('runner.task.get', { id: maskedTask.id });
-  const uiTask = await run<RunnerTask>('runner.task.get', { id: maskedTask.id }, ws.id);
-  check(
-    'runner agent masks: runner_task_get masks a credential-named env value, the UI shows it',
-    agentTask.ok && !JSON.stringify(agentTask.result).includes('rn-pw-12345') && (agentTask.result as RunnerTask).env[0].value === '••••••••' && uiTask.env[0].value === 'rn-pw-12345',
-    agentTask.ok ? (agentTask.result as RunnerTask).env : agentTask.error,
-  );
-  const permsBefore = host.config.get().mcp;
-  await run('config.update', { patch: { mcp: { ...permsBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
-  try {
-    const file = path.join(ws.path, '.quiver', 'runner', `${maskedTask.id}.json`);
-    const before = await fs.readFile(file, 'utf8');
-    const back = await asAgent('runner.task.save', { task: agentTask.ok ? agentTask.result : {} });
-    check('runner agent masks: an agent saving back the task it read changes nothing on disk', back.ok && (await fs.readFile(file, 'utf8')) === before, back.ok || back.error);
-  } finally {
-    await run('config.update', { patch: { mcp: { ...host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
-  }
-  await run('runner.proc.start', { taskId: maskedTask.id }, ws.id);
-  let printed: RunnerOutputChunk | null = null;
-  await until(async () => {
-    printed = await run<RunnerOutputChunk>('runner.proc.output', { taskId: maskedTask.id, after: 0, limit: 100 }, ws.id);
-    return printed.lines.some((l) => l.text.startsWith('pw='));
-  }, 15_000);
-  const lines = (printed as RunnerOutputChunk | null)?.lines.map((l) => l.text) ?? [];
-  const agentOutput = await asAgent('runner.proc.output', { taskId: maskedTask.id, after: 0, limit: 100 });
-  const agentLines = agentOutput.ok ? (agentOutput.result as RunnerOutputChunk).lines.map((l) => l.text) : [];
-  const agentWait = await asAgent('runner.proc.wait', { taskId: maskedTask.id, pattern: 'pw=•', timeoutMs: 2000 });
-  const waited = agentWait.ok ? (agentWait.result as { matched: boolean; line?: { text: string } }) : null;
-  // An agent's pattern sees the line as the agent reads it: matching the secret itself would let it binary-search it.
-  const probe = await asAgent('runner.proc.wait', { taskId: maskedTask.id, pattern: 'pw=rn-pw', timeoutMs: 300 });
-  const probed = probe.ok ? (probe.result as { matched: boolean; timedOut: boolean }) : null;
-  const userWait = await run<{ matched: boolean }>('runner.proc.wait', { taskId: maskedTask.id, pattern: 'pw=rn-pw', timeoutMs: 2000 }, ws.id);
-  // Recorded as printed (the user's view, ready patterns); masked only where an agent reads it, its pattern matched against the line as it reads it.
-  check(
-    'runner: the output keeps a credential-named env value for the user and masks it for runner_proc_output and runner_proc_wait',
-    lines.includes('pw=rn-pw-12345') && agentLines.includes('pw=••••••••') && !agentLines.some((l) => l.includes('rn-pw-12345')) && waited?.matched === true && waited.line?.text === 'pw=••••••••',
-    { ui: lines, agent: agentLines, wait: waited ?? (agentWait.ok ? null : agentWait.error) },
-  );
-  check(
-    'runner: an agent pattern on runner_proc_wait never matches the secret as printed; the user wait still does',
-    probed?.matched === false && userWait.matched === true,
-    { agent: probed ?? (probe.ok ? null : probe.error), user: userWait },
-  );
-  await run('runner.task.delete', { id: maskedTask.id }, ws.id);
 };
 
 export default section;

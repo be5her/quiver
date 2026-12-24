@@ -5,8 +5,8 @@ import { createFakeLogs, type FakeLogEntry, type FakeLogs } from './fake-logs';
 
 export interface FakeGrafana {
   url: string;
-  /** What the modules did: LogsQL sent, Redis CLI lines and fixed commands, sign-ins completed, token renewals and logouts. */
-  seen: { exprs: { expr: string; queryType: string; maxLines?: number }[]; redis: string[]; logins: number; rotations: number; logouts: number };
+  /** What the modules did: Redis CLI lines and fixed commands, sign-ins completed, token renewals and logouts. */
+  seen: { redis: string[]; logins: number; rotations: number; logouts: number };
   /** Make every live token due for renewal, as Grafana does every few minutes. */
   expireTokens(): void;
   /** Add an entry while running, such as one stamped ahead of this machine's clock by a server whose clock runs ahead. */
@@ -28,7 +28,7 @@ const LOGS_TYPE = 'victoriametrics-logs-datasource';
  */
 export async function startFakeGrafana(redisPort: number): Promise<FakeGrafana> {
   const tokens = new Map<string, { renewBy: number }>();
-  const seen: FakeGrafana['seen'] = { exprs: [], redis: [], logins: 0, rotations: 0, logouts: 0 };
+  const seen: FakeGrafana['seen'] = { redis: [], logins: 0, rotations: 0, logouts: 0 };
   const redis = fakeRedisDatasources(redisPort, seen);
   const logs = createFakeLogs();
 
@@ -63,7 +63,6 @@ export async function startFakeGrafana(redisPort: number): Promise<FakeGrafana> 
 
   const dsQuery = (body: { from: string; to: string; queries: { expr: string; queryType: string; maxLines?: number; step?: string; datasource: { uid: string } }[] }) => {
     const q = body.queries[0]!;
-    seen.exprs.push({ expr: q.expr, queryType: q.queryType, maxLines: q.maxLines });
     if (q.datasource.uid !== 'vl-smoke') return { status: 400, body: { results: { A: { error: `data source ${q.datasource.uid} not found`, frames: [] } } } };
     if (q.expr.includes('(((')) {
       return { status: 400, body: { results: { A: { error: `error from datasource: cannot parse \`query\` arg: missing ')'; context: [${q.expr}]; query=${q.expr}\n`, status: 500, frames: [] } } } };

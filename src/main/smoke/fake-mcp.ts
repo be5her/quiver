@@ -75,12 +75,10 @@ export interface FakeMcpHttp {
   authSeen: string[];
   /** X-Smoke header values seen on the Streamable HTTP endpoint. */
   headersSeen: string[];
-  /** Open Streamable HTTP sessions. */
-  sessions(): number;
   close(): Promise<void>;
 }
 
-/** One McpServer per session: tools with annotations and an output schema, a resource, a template, a prompt, logging. */
+/** One McpServer per session: tools with annotations and an output schema, a resource template, a prompt, logging. */
 function buildFakeServer(): McpServer {
   const server = new McpServer({ name: 'smoke-http', version: '1.2.3' }, { instructions: 'Use echo to test the connection.', capabilities: { logging: {} } });
   let dynamic = false;
@@ -90,7 +88,6 @@ function buildFakeServer(): McpServer {
     async ({ text }) => ({ content: [{ type: 'text', text: `echo:${text}` }], structuredContent: { echoed: text } }),
   );
   server.registerTool('add', { description: 'Adds two numbers', inputSchema: { a: z.number(), b: z.number() } }, async ({ a, b }) => ({ content: [{ type: 'text', text: String(a + b) }] }));
-  server.registerTool('fail', { description: 'Always reports a tool error', inputSchema: {} }, async () => ({ content: [{ type: 'text', text: 'nope' }], isError: true }));
   server.registerTool('notify', { description: 'Sends a log message and registers one more tool', inputSchema: {}, annotations: { readOnlyHint: true } }, async () => {
     await server.sendLoggingMessage({ level: 'info', logger: 'smoke', data: 'hello from the server' });
     if (!dynamic) {
@@ -99,9 +96,6 @@ function buildFakeServer(): McpServer {
     }
     return { content: [{ type: 'text', text: 'notified' }] };
   });
-  server.registerResource('greeting', 'smoke://greeting', { title: 'Greeting', description: 'A static text resource', mimeType: 'text/plain' }, async (uri) => ({
-    contents: [{ uri: uri.href, mimeType: 'text/plain', text: 'hello, inspector' }],
-  }));
   server.registerResource('user', new ResourceTemplate('smoke://users/{id}', { list: undefined }), { title: 'User', description: 'A user by id', mimeType: 'application/json' }, async (uri, variables) => ({
     contents: [{ uri: uri.href, mimeType: 'application/json', text: JSON.stringify({ id: String(variables.id), name: `user ${String(variables.id)}` }) }],
   }));
@@ -191,7 +185,6 @@ export async function startFakeMcpHttp(): Promise<FakeMcpHttp> {
     sseUrl: `http://127.0.0.1:${port}/sse`,
     authSeen,
     headersSeen,
-    sessions: () => sessions.size,
     close: async () => {
       for (const t of [...sessions.values(), ...sseSessions.values()]) await t.close().catch(() => undefined);
       httpServer.closeAllConnections();

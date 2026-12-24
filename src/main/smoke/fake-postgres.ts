@@ -5,7 +5,7 @@ import { TLSSocket } from 'node:tls';
  * Just enough of PostgreSQL's wire protocol for the database picker, the schemas in the tree and a table's details: a
  * password check, then `SELECT version()`, the list from pg_database and the schemas from pg_namespace (`schemas`,
  * public alone by default) as plain queries, and the catalog queries behind db.schema.table as prepared ones, about one
- * table, whichever is asked for. `missing` databases answer 3D000 (does not exist), `denied` ones 42501. Columns carry
+ * table, whichever is asked for. `missing` databases answer 3D000 (does not exist). Columns carry
  * the type a real server gives them: `array_agg` of a `name` column is `name[]` unless cast, which pg leaves as the
  * text `{a,b}`. A table's rows (db.table.rows: `SELECT * FROM …`, its estimate and, with a filter, its COUNT) come back
  * only as prepared statements, the way a real server refuses more than one statement in one. `seen.queries` has every query with the
@@ -13,7 +13,7 @@ import { TLSSocket } from 'node:tls';
  * and certificate) an SSLRequest is answered `S` and the rest runs over TLS; `seen.tls` counts those handshakes begun.
  * Without it the SSLRequest is answered `N`.
  */
-export async function startFakePostgres(options: { password: string; databases: string[]; schemas?: string[]; missing?: string[]; denied?: string[]; tls?: { key: Buffer; cert: Buffer } }) {
+export async function startFakePostgres(options: { password: string; databases: string[]; schemas?: string[]; missing?: string[]; tls?: { key: Buffer; cert: Buffer } }) {
   const seen: { connects: { database: string; user: string }[]; passwords: string[]; queries: { mode: 'simple' | 'extended'; sql: string }[]; tls: number } = { connects: [], passwords: [], queries: [], tls: 0 };
   const sockets = new Set<Socket>();
 
@@ -138,7 +138,6 @@ export async function startFakePostgres(options: { password: string; databases: 
 
     const authenticated = () => {
       if (options.missing?.includes(database)) return void io.end(failure('3D000', `database "${database}" does not exist`));
-      if (options.denied?.includes(database)) return void io.end(failure('42501', `permission denied for database "${database}"`));
       io.write(Buffer.concat([message('R', int32(0)), ready]));
     };
 
