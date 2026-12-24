@@ -195,6 +195,9 @@ if (shots) {
 // QUIVER_SMOKE_NODE runs the fakes, the fixtures and the command line: this Node rather than Electron as Node.
 const env = { ...process.env, QUIVER_SMOKE: '1', QUIVER_SMOKE_NODE: process.execPath };
 delete env.QUIVER_SMOKE_SKIP;
+// gh and git would use the caller's own GitHub token; the checks sign in to a fake gh.
+delete env.GH_TOKEN;
+delete env.GITHUB_TOKEN;
 if (shots) env.QUIVER_SMOKE_SHOTS = shots;
 else delete env.QUIVER_SMOKE_SHOTS;
 const reports = mkdtempSync(path.join(os.tmpdir(), 'quiver-smoke-reports-'));
