@@ -9,7 +9,7 @@ import { createServer, type IncomingMessage } from 'node:http';
 export interface FakeOAuth {
   url: string;
   state: { expiresIn: number };
-  seen: { authorize: number; clientCredentials: number; codes: number; refreshes: number; pkceOk: boolean | null; lastClientAuth: 'basic' | 'body' | null };
+  seen: { authorize: number; clientCredentials: number; refreshes: number; pkceOk: boolean | null };
   close(): Promise<void>;
 }
 
@@ -25,7 +25,7 @@ function readBody(req: IncomingMessage): Promise<string> {
 
 export async function startFakeOAuth(): Promise<FakeOAuth> {
   const state = { expiresIn: 3600 };
-  const seen: FakeOAuth['seen'] = { authorize: 0, clientCredentials: 0, codes: 0, refreshes: 0, pkceOk: null, lastClientAuth: null };
+  const seen: FakeOAuth['seen'] = { authorize: 0, clientCredentials: 0, refreshes: 0, pkceOk: null };
   const codes = new Map<string, { clientId: string; redirectUri: string; challenge: string | null }>();
   const refreshTokens = new Set<string>();
   let counter = 0;
@@ -56,14 +56,12 @@ export async function startFakeOAuth(): Promise<FakeOAuth> {
       const form = new URLSearchParams(await readBody(req));
       let clientId = form.get('client_id') ?? '';
       let secret = form.get('client_secret') ?? '';
-      seen.lastClientAuth = 'body';
       const basic = /^Basic (.+)$/.exec(req.headers.authorization ?? '');
       if (basic) {
         const [id, pw] = Buffer.from(basic[1], 'base64').toString('utf8').split(':');
         const decode = (v: string) => decodeURIComponent(v.replace(/\+/g, ' '));
         clientId = decode(id ?? '');
         secret = decode(pw ?? '');
-        seen.lastClientAuth = 'basic';
       }
       if (!(clientId in CLIENTS) || CLIENTS[clientId] !== secret) return json(401, { error: 'invalid_client', error_description: 'unknown client or wrong secret' });
       const grant = form.get('grant_type');
@@ -81,7 +79,6 @@ export async function startFakeOAuth(): Promise<FakeOAuth> {
           seen.pkceOk = createHash('sha256').update(verifier).digest('base64url') === issued.challenge;
           if (!seen.pkceOk) return json(400, { error: 'invalid_grant', error_description: 'PKCE verifier does not match' });
         }
-        seen.codes++;
         const refresh = `rt-${++counter}`;
         refreshTokens.add(refresh);
         return json(200, { access_token: `ac-${counter}`, token_type: 'Bearer', expires_in: state.expiresIn, refresh_token: refresh });

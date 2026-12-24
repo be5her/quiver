@@ -53,41 +53,25 @@ Copying a connection to another workspace (`logs.connection.copy`) is not availa
 
 ## Verified by
 
-The smoke runs a fake Grafana. Its login page sends the window on through a stand-in identity provider and back with a session cookie, without anyone clicking. It requires token renewals, answers `/api/user` and the data sources, and answers `/api/ds/query` with VictoriaLogs-shaped frames. It also has Redis data sources for the db part (`fake-grafana-redis.ts`), which the Logs data source list leaves out. Those frames support exact filters, free text, `field_names`, `stats by` counts and `hits` buckets, and come back oldest first. The smoke can add an entry while it runs, such as one stamped two minutes ahead of the clock, as a server whose clock runs ahead would stamp it.
+The smoke runs a fake Grafana. Its login page sends the window on through a stand-in identity provider and back with a session cookie, without anyone clicking. It requires token renewals, answers `/api/user` and the data sources, and answers `/api/ds/query` with VictoriaLogs-shaped frames. It also has Redis data sources for the db part (`fake-grafana-redis.ts`), which the Logs data source list leaves out. Those frames support exact filters, free text, `field_names`, `stats by` counts and `hits` buckets, and come back oldest first. The smoke can add an entry while it runs.
 
-For direct connections the logs part starts a fake VictoriaLogs (`fake-victorialogs.ts`) that serves the same entries from the same store and filter logic as the fake Grafana (`fake-logs.ts`): the four `/select/logsql` endpoints, `/health` and a `/metrics` version line. It checks a bearer token (or basic auth) and refuses with 401 otherwise, and keeps tenants apart by the `AccountID` and `ProjectID` headers. A separate local server answering 307 to another origin checks that Test fails naming it, with no second request.
+For direct connections the logs part starts a fake VictoriaLogs (`fake-victorialogs.ts`) that serves the same entries from the same store and filter logic as the fake Grafana (`fake-logs.ts`): the four `/select/logsql` endpoints, `/health` and a `/metrics` version line. It checks a bearer token (or basic auth) and refuses with 401 otherwise, and keeps tenants apart by the `AccountID` and `ProjectID` headers. A separate local server answers 307 to another origin.
 
 The host-level checks cover:
-- an agent moving a Grafana connection to another address gated (the same address not), and a sign-in at a plain http address on the network refused
-- sign-in and a second sign-in that opens no window
-- a token not encrypted on this machine reported as not stored, and a query refusing it with a message to enter it again, nothing sent
-- the token renewal on a query
-- folding filters into the query, newest-first order and the limit
-- field names and values, hits and LogsQL errors
-- the history
-- what agents may call
-- sign-out (on Grafana and locally) and signing in again
-- a direct connection saved with a token: the committed file without it, the local file with it encrypted, `hasSecret`, a negative tenant and a non-http address refused
-- the token's binding: a UI save binds it and queries work; a change of address in the committed file on disk (as a pull makes it) refuses queries, an agent's hits, Test and the session check with `secret-unbound`, and no request reaches the fake; a refused query marks the connection signed out with the reason and stays out of the history; a UI save of the new address without the token, an agent's save with it (mutations allowed) and a UI save whose `secretFor` is the old address (`CONFLICT`) still refuse; typing it again works; a token written straight into the local secrets file is refused with the "before Quiver recorded" message; deleting drops the binding
-- Test with the token and tenant headers and the version, and a wrong token failing with `LOGS_AUTH_FAILED` in Test, in a query and in the connection's state
-- direct queries with filters folded, newest first and the limit, hits, field names and values, a LogsQL error, the tenant deciding what is seen
-- sign-in, sign-out and data sources refused for a direct connection, its check as the session, its history
-- an agent saving a direct connection with a secret (never returned, masked in the approval view) and testing it; deleting forgets the secret
-- an agent refused moving a connection with a stored token to another address, the token never in an agent's list, a token with a line break refused without being quoted
-- an unreachable server failing with `LOGS_UNREACHABLE`, and a connection file without `kind` read as Grafana
+- a Grafana connection: the address normalised, `SIGN_IN_REQUIRED` before signing in, the sign-in and who is signed in, only VictoriaLogs data sources listed, and the sign-out on Grafana and locally
+- an address that is not http(s) refused, and a sign-in at a plain http address on the network
+- a query through Grafana that renews a token that is due, with text, filters and the limit folded in, and hits and field values
+- a direct connection: the token in no answer, not in the committed file and only encrypted in the per-machine one; Test with the version; a query with the token and tenant headers, newest first; hits, field names and values
+- a LogsQL error, a wrong token (`LOGS_AUTH_FAILED`), an unreachable server (`LOGS_UNREACHABLE`), a token with a line break refused without being quoted, and the history with each query's count or error
+- the token's binding: after a change of address in the committed file on disk (as a pull makes it) queries, an agent's hits and Test are refused (`secret-unbound`) and no request reaches the fake, also after the user saved the new address, an agent saved the token or a form that showed the old address did (`CONFLICT`); typing it again works
+- a redirect to another origin not followed with the token, a token without a recorded address or not encrypted on this machine not used, and deleting a connection removing its token and binding
+- agents: a query allowed; moving either kind of connection to another address, deleting one, signing out and clearing the history gated; no sign-in or copy tool
 
 In the UI, the checks cover:
-- the sidebar's signed-in row
-- the query that runs when the tab opens
-- level chips and the histogram total
-- a level chip narrowing the entries
-- the entry detail and leaving out one of its values
-- follow mode picking up the entry stamped ahead of the clock and staying on past it
-- the filter picker's fields, values and counts
-- the settings view
-- the direct connection in the sidebar, its tab running the query with no Sign in button, its setup (address, tenant, a stored token not shown) and Test
-- the kind switch turning a new connection into a direct one, and deleting it from its setup
+- a connection opened from the sidebar: its entries newest first, the level chips and the histogram total
+- a level chip and leaving out a value of an entry narrowing the query, and follow mode bringing in a new entry that matches
+- the direct connection's entries, and its setup with Test and a stored token that is not shown
 
-The smoke checks are in [`src/main/smoke/parts/logs.ts`](../../../../src/main/smoke/parts/logs.ts); `npm run smoke -- logs` runs them alone, with `--shots` for the UI checks.
+The smoke checks are in [`src/main/smoke/parts/logs.ts`](../../../../src/main/smoke/parts/logs.ts); `npm run smoke -- logs` runs them alone, with `--shots` for the UI checks. Composing LogsQL, the range a followed view asks for, tenant headers, error texts and files from before connections had a `kind` are unit-tested in `packages/core/src/models/logs.test.ts`.
 
-Copying to another workspace is checked with what the three connection modules share (`src/main/smoke/copy-connection.ts`): the copy lands under a new id without the secret, the source file is untouched, the secret goes along only when asked with the preview's fingerprint and works there, it is in no project file, answer or agent read, a taken name gets a number, an agent is refused also with every change allowed, and the dialog in both themes, with the menu item off while no other workspace is open. For Logs also: a Grafana connection's copy using the same sign-in.
+Copying to another workspace is unit-tested for this module in [`copy-connection.test.ts`](../copy-connection.test.ts) (the preview, and the fingerprint asked for before the secret goes along); the smoke runs a whole copy, dialog included, in the db part.

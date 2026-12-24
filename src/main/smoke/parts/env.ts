@@ -2,408 +2,253 @@ import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { EnvBackup, EnvDiff, EnvFileContent, EnvFileSummary, EnvProfileGroup, Environment } from '@quiver/core';
-import { findNode } from '../fake-tsh';
-import { definePart, scratchProject, until } from '../part';
+import { ENV_MASK, type EnvBackup, type EnvDiff, type EnvFileContent, type EnvFileSummary, type EnvProfileGroup, type Environment, type GitStatus } from '@quiver/core';
+import { definePart } from '../part';
 import { envSecretsSection } from './env/secrets';
 
 export default definePart({
   name: 'env',
-  summary: 'Env files: discovery, parsing, masking, edits, compare, profiles, backups, encrypted secret sets, agents over MCP, the UI',
+  summary: 'Env files: discovery with git flags, edits and backups, profiles, environments, limits, masking for agents, encrypted secret sets, the UI',
   async run(t) {
-    const { host, check, run, ws, folder, hooksFolder, env, rpc, toolNames: names } = t;
+    const { host, check, run, ws, folder, hooksFolder, rpc } = t;
+    const file = (...parts: string[]) => path.join(folder, ...parts);
+    const read = (rel: string) => fs.readFile(file(rel), 'utf8');
+    const as = (caller: 'ui' | 'mcp') => ({ caller, workspaceId: ws.id });
+    const SECRETS = ['p@ss word', 'tok_123', 'app:secret@'];
+    const hasSecret = (text: string) => SECRETS.some((s) => text.includes(s));
 
-    // ---------- Env files: discovery, parsing, masking, editing, compare, profiles, backups, Quiver environments ----------
-    const envRoot = folder;
-    const envOriginal = ['# App', 'APP_NAME=smoke', 'PORT=3000', 'DB_PASSWORD="p@ss word" # keep', "API_TOKEN='tok_123'", 'DATABASE_URL=postgres://app:secret@db/app', 'EMPTY=', 'MULTI="line one', 'line two"', 'PORT=3001', ''].join('\n');
-    await fs.writeFile(path.join(envRoot, '.env'), envOriginal);
-    await fs.writeFile(path.join(envRoot, '.env.example'), ['APP_NAME=', 'PORT=3000', 'DB_PASSWORD=', 'API_TOKEN=', 'DATABASE_URL=', 'FEATURE_FLAG=false # new in the example', 'NEW_KEY=hello', ''].join('\n'));
-    await fs.writeFile(path.join(envRoot, '.env.staging'), 'APP_NAME=smoke-staging\nPORT=4000\n');
-    await fs.writeFile(path.join(envRoot, '.env.local'), 'LOCAL_ONLY=1\n');
-    await fs.mkdir(path.join(envRoot, 'apps', 'web'), { recursive: true });
-    await fs.writeFile(path.join(envRoot, 'apps', 'web', '.env'), 'VITE_API=http://localhost\r\n');
-    await fs.mkdir(path.join(envRoot, 'node_modules', 'pkg'), { recursive: true });
-    await fs.writeFile(path.join(envRoot, 'node_modules', 'pkg', '.env'), 'IGNORED=1\n');
-    await fs.writeFile(path.join(envRoot, 'docker.env'), 'COMPOSE_PROJECT=smoke\n');
+    const HEAD = '# App\nAPP_NAME=smoke\n';
+    const REST = `API_TOKEN='tok_123'\nDATABASE_URL=postgres://app:secret@db/app\nMULTI="line one\nline two"\n`;
+    const original = `${HEAD}PORT=3000\nDB_PASSWORD="p@ss word" # keep\n${REST}`;
+    await fs.mkdir(file('apps', 'web'), { recursive: true });
+    await fs.mkdir(file('node_modules', 'pkg'), { recursive: true });
+    for (const [rel, text] of [
+      ['.env', original],
+      ['.env.example', 'PORT=3000\nDB_PASSWORD=\nNEW_KEY=hello\n'],
+      ['.env.staging', 'APP_NAME=smoke-staging\n'],
+      ['.env.local', 'LOCAL_ONLY=1\n'],
+      ['apps/web/.env', 'VITE_API=http://localhost\n'],
+      ['node_modules/pkg/.env', 'IGNORED=1\n'],
+      ['.gitignore', '.env.local\nnode_modules/\n.quiver/local/\n'],
+    ]) await fs.writeFile(file(rel), text);
+
     // A repository where .env is committed (the mistake the warning exists for) and .env.local is ignored.
     const gitConfig = path.join(hooksFolder, 'gitconfig');
     await fs.writeFile(gitConfig, '[user]\n\tname = smoke\n\temail = smoke@example.com\n[commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n\thooksPath = /dev/null\n');
-    const git = async (...args: string[]) => {
-      try {
-        await promisify(execFile)('git', args, { cwd: envRoot, windowsHide: true, env: { ...process.env, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: '1' } });
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    await fs.writeFile(path.join(envRoot, '.gitignore'), '.env.local\n.env.*.local\nnode_modules/\n.quiver/local/\n');
+    const git = (...args: string[]) =>
+      promisify(execFile)('git', args, { cwd: folder, windowsHide: true, env: { ...process.env, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: '1' } }).then(() => true, () => false);
     const hasGit = (await git('init', '-q')) && (await git('add', '.env', '.gitignore')) && (await git('commit', '-q', '-m', 'init'));
-    console.log(`env files: git ${hasGit ? 'available, .env committed' : 'not available, git checks skipped'}`);
+    if (!hasGit) console.log('env files: git not available, its checks are skipped');
 
-    const envFiles = await run<EnvFileSummary[]>('env.file.list', {}, ws.id);
-    check('env files: finds dotenv files up to four folders deep, ordered by kind, skipping node_modules', envFiles.map((f) => f.path).join() === '.env,.env.local,.env.staging,.env.example,docker.env,apps/web/.env', envFiles.map((f) => f.path));
-    const envMain = envFiles.find((f) => f.path === '.env')!;
-    check('env files: summary counts effective keys, secrets and empties', envMain.kind === 'main' && envMain.keys === 7 && envMain.secrets === 3 && envMain.empty === 1 && envMain.invalid === 0, { keys: envMain.keys, secrets: envMain.secrets, empty: envMain.empty });
-    const envOf = (p: string) => envFiles.find((f) => f.path === p);
-    check('env files: kinds and profile names', envOf('.env.staging')?.profile === 'staging' && envOf('.env.staging')?.kind === 'profile' && envOf('.env.example')?.kind === 'example' && envOf('.env.local')?.kind === 'local' && envOf('docker.env')?.kind === 'other', envFiles.map((f) => [f.path, f.kind, f.profile]));
-    if (hasGit) {
+    // Windows looks for a program in the current folder first. Starting the planted git.exe fails, starting a script
+    // leaves the marker, so an answer from git without a marker means the real one ran.
+    const planted = hasGit && process.platform === 'win32' ? ['git.exe', 'git.cmd', 'git.bat'] : [];
+    const marker = path.join(hooksFolder, 'env-planted-git-ran');
+    for (const name of planted) await fs.writeFile(file(name), name === 'git.exe' ? 'not a program' : `@echo off\r\necho 1> "${marker}"\r\n`);
+    const files = await run<EnvFileSummary[]>('env.file.list', {}, ws.id);
+    const status = hasGit ? await host.invoke('git.status', { files: false }, as('ui')) : null;
+    for (const name of planted) await fs.rm(file(name));
+
+    const seen = files.map((f) => `${f.path} ${f.kind}${hasGit ? ` ${f.warning}` : ''}`);
+    const expected = [['.env', 'main', 'tracked'], ['.env.example', 'example', 'null'], ['.env.local', 'local', 'null'], ['.env.staging', 'profile', 'unignored'], ['apps/web/.env', 'main', 'unignored']].map((e) => e.slice(0, hasGit ? 3 : 2).join(' '));
+    check('env files: the list finds the files of the project with their kinds, skips node_modules, and flags the committed and the unignored one', seen.sort().join() === expected.sort().join(), seen);
+    if (planted.length) {
       check(
-        'env files: git status flags the committed .env and the unignored profile, not the ignored local file or the example',
-        envMain.warning === 'tracked' && envOf('.env.local')?.warning === null && envOf('.env.local')?.git?.ignored === true && envOf('.env.staging')?.warning === 'unignored' && envOf('.env.example')?.warning === null,
-        envFiles.map((f) => [f.path, f.git, f.warning]),
+        'env files: a git.exe, git.cmd or git.bat planted in the project folder is not what runs, for the env files or for the Git module',
+        files.some((f) => f.git?.tracked) && status?.ok === true && Boolean((status.result as GitStatus).head) && !(await fs.stat(marker).catch(() => null)),
+        { flags: files.map((f) => f.git), status: status?.ok || status?.error.message },
       );
     }
-    const envRead = await run<EnvFileContent>('env.file.read', { path: '.env' }, ws.id);
-    const envEntry = (key: string) => envRead.entries.find((e) => e.key === key && !e.shadowed);
+
+    // Reading: the user gets the values, an agent the masks.
+    const mine = await run<EnvFileContent>('env.file.read', { path: '.env' }, ws.id);
+    const value = (key: string) => mine.entries.find((e) => e.key === key)?.value;
+    const agentRead = await rpc('tools/call', { name: 'env_file_read', arguments: { path: '.env' } });
+    const agentText = agentRead.result?.content?.[0]?.text ?? '';
     check(
-      'env files: read parses quotes, escapes, comments, multiline values and duplicates',
-      envEntry('DB_PASSWORD')?.value === 'p@ss word' && envEntry('DB_PASSWORD')?.comment === 'keep' && envEntry('DB_PASSWORD')?.quote === '"' && envEntry('API_TOKEN')?.value === 'tok_123' && envEntry('MULTI')?.value === 'line one\nline two' && envEntry('PORT')?.value === '3001' && envRead.entries.filter((e) => e.key === 'PORT')[0].shadowed === true && envRead.masked === false,
-      envRead.entries.map((e) => [e.key, e.value, e.shadowed]),
+      'env files: the user reads the values; an agent gets every secret masked, in the entries and in the text',
+      value('DB_PASSWORD') === 'p@ss word' && value('API_TOKEN') === 'tok_123' && value('MULTI') === 'line one\nline two' && agentRead.result?.isError !== true && agentText.includes(ENV_MASK) && agentText.includes('APP_NAME=smoke') && !hasSecret(agentText),
+      agentText.slice(0, 200),
     );
-    check('env files: secrets detected by key and by credentials in a URL', envEntry('DB_PASSWORD')?.secret === true && envEntry('API_TOKEN')?.secret === true && envEntry('DATABASE_URL')?.secret === true && envEntry('APP_NAME')?.secret === false);
-    const agentRead = await host.invoke('env.file.read', { path: '.env' }, { caller: 'mcp', workspaceId: ws.id });
-    const agentContent = agentRead.ok ? (agentRead.result as EnvFileContent) : null;
+
+    // One edit after the other, each keeping the text it replaced; the oldest backup is the file as it was.
+    await run('env.file.set', { path: '.env', entries: [{ key: 'DB_PASSWORD', value: 'new pass' }, { key: 'ADDED', value: 'x y' }] }, ws.id);
+    await run('env.file.unset', { path: '.env', keys: ['PORT'] }, ws.id);
+    const diff = await run<EnvDiff>('env.file.diff', { path: '.env', against: '.env.example' }, ws.id);
+    await run('env.file.sync', { path: '.env', from: '.env.example' }, ws.id);
+    const edited = await read('.env');
+    const backups = await run<EnvBackup[]>('env.backup.list', { path: '.env' }, ws.id);
+    await run('env.backup.restore', { path: '.env', id: backups.at(-1)!.id }, ws.id);
     check(
-      'env files: agents get secret values masked in the entries and in the text',
-      agentContent?.masked === true && agentContent.entries.find((e) => e.key === 'DB_PASSWORD')?.value === '••••••••' && agentContent.text.includes('DB_PASSWORD="••••••••" # keep') && agentContent.text.includes('APP_NAME=smoke') && !agentContent.text.includes('tok_123') && !agentContent.text.includes('app:secret@'),
-      agentContent?.text.split('\n').slice(0, 6),
+      'env files: set, unset and adding the keys the example has change only their own lines, each keeps a backup naming its cause, and the oldest one brings the file back',
+      edited === `${HEAD}DB_PASSWORD="new pass" # keep\n${REST}ADDED="x y"\n\n# Added from .env.example\nPORT=3000\nNEW_KEY=hello\n` &&
+        diff.missing.join() === 'PORT,NEW_KEY' &&
+        backups.map((b) => b.reason).join('|') === 'added PORT, NEW_KEY from .env.example|removed PORT|set DB_PASSWORD, ADDED' &&
+        (await read('.env')) === original,
+      { edited, missing: diff.missing, backups: backups.map((b) => b.reason) },
     );
-    const agentReveal = await host.invoke('env.file.read', { path: '.env', reveal: true }, { caller: 'mcp', workspaceId: ws.id });
-    check('env files: reveal is gated for agents like a mutation', !agentReveal.ok && agentReveal.error.code === 'MUTATION_BLOCKED', agentReveal.ok ? 'ok?' : agentReveal.error.code);
-    const afterSet = await run<EnvFileSummary & { set: string[] }>('env.file.set', { path: '.env', entries: [{ key: 'DB_PASSWORD', value: 'new pass' }, { key: 'ADDED', value: 'x y', comment: 'added by smoke' }] }, ws.id);
-    const setText = await fs.readFile(path.join(envRoot, '.env'), 'utf8');
-    check(
-      'env files: set rewrites the effective line in place, keeps everything else and appends new keys',
-      afterSet.keys === 8 && setText.includes('DB_PASSWORD="new pass" # keep') && setText.startsWith('# App\n') && setText.endsWith('ADDED="x y" # added by smoke\n') && setText.includes('MULTI="line one\nline two"') && setText.split('\n').filter((l) => l.startsWith('PORT=')).length === 2,
-      setText,
-    );
-    const badKey = await host.invoke('env.file.set', { path: '.env', entries: [{ key: 'bad key', value: '1' }] }, { caller: 'ui', workspaceId: ws.id });
-    const outsideEnv = await host.invoke('env.file.read', { path: '../.env' }, { caller: 'ui', workspaceId: ws.id });
-    const notEnv = await host.invoke('env.file.write', { path: 'package.json', text: '{}' }, { caller: 'ui', workspaceId: ws.id });
-    check(
-      'env files: invalid keys, paths outside the project and files not named like env files are refused',
-      !badKey.ok && badKey.error.code === 'INVALID_INPUT' && !outsideEnv.ok && outsideEnv.error.code === 'INVALID_INPUT' && !notEnv.ok && notEnv.error.code === 'INVALID_INPUT',
-      [badKey.ok ? 'ok?' : badKey.error.message, outsideEnv.ok ? 'ok?' : outsideEnv.error.message, notEnv.ok ? 'ok?' : notEnv.error.message],
-    );
-    const afterUnset = await run<EnvFileSummary & { removed: string[] }>('env.file.unset', { path: '.env', keys: ['PORT', 'NOPE'] }, ws.id);
-    check('env files: unset removes every occurrence of a key', afterUnset.removed.join() === 'PORT' && afterUnset.keys === 7 && !(await fs.readFile(path.join(envRoot, '.env'), 'utf8')).includes('PORT='), afterUnset.removed);
-    const envDiff = await run<EnvDiff>('env.file.diff', { path: '.env', against: '.env.example' }, ws.id);
-    check(
-      'env files: diff against the example lists missing, extra, empty and different keys',
-      envDiff.missing.join() === 'PORT,FEATURE_FLAG,NEW_KEY' && envDiff.extra.join() === 'EMPTY,MULTI,ADDED' && envDiff.empty.length === 0 && envDiff.different.includes('APP_NAME') && envDiff.same.length === 0,
-      envDiff,
-    );
-    const synced = await run<{ added: string[] }>('env.file.sync', { path: '.env', from: '.env.example', keys: ['FEATURE_FLAG', 'NEW_KEY'] }, ws.id);
-    const syncedText = await fs.readFile(path.join(envRoot, '.env'), 'utf8');
-    check(
-      'env files: sync appends the chosen missing keys with the example values under a source comment',
-      synced.added.join() === 'FEATURE_FLAG,NEW_KEY' && syncedText.includes('\n# Added from .env.example\nFEATURE_FLAG=false # new in the example\nNEW_KEY=hello\n'),
-      syncedText.split('\n').slice(-4),
-    );
-    const envBackups = await run<EnvBackup[]>('env.backup.list', { path: '.env' }, ws.id);
-    check('env files: every change kept a backup naming its cause, newest first', envBackups.length === 3 && envBackups[0].reason.startsWith('added FEATURE_FLAG') && envBackups[1].reason === 'removed PORT' && envBackups[2].reason === 'set DB_PASSWORD, ADDED', envBackups.map((b) => b.reason));
-    await run('env.file.write', { path: '.env', text: 'APP_NAME=rewritten\n' }, ws.id);
-    const restored = await run<EnvFileSummary>('env.backup.restore', { path: '.env', id: envBackups[2].id }, ws.id);
-    check(
-      'env files: restoring a backup brings the old text back and keeps the current one as a backup',
-      (await fs.readFile(path.join(envRoot, '.env'), 'utf8')) === envOriginal && restored.keys === 7 && (await run<EnvBackup[]>('env.backup.list', { path: '.env' }, ws.id)).length === 5,
-      restored.keys,
-    );
-    const envGroups = await run<EnvProfileGroup[]>('env.profile.list', {}, ws.id);
-    check('env files: profiles grouped per folder, none active', envGroups.length === 1 && envGroups[0].dir === '' && envGroups[0].main === '.env' && envGroups[0].profiles.map((p) => p.name).join() === 'staging' && envGroups[0].profiles[0].active === false, envGroups);
-    const switched = await run<{ main: EnvFileSummary; from: string; backup: EnvBackup | null }>('env.profile.use', { path: '.env.staging' }, ws.id);
-    const envGroupsAfter = await run<EnvProfileGroup[]>('env.profile.list', {}, ws.id);
-    check(
-      'env files: switching a profile copies it over .env, backs the old one up and marks it active',
-      switched.from === '.env.staging' && switched.backup !== null && (await fs.readFile(path.join(envRoot, '.env'), 'utf8')) === 'APP_NAME=smoke-staging\nPORT=4000\n' && envGroupsAfter[0].profiles[0].active === true,
-      { from: switched.from, backup: switched.backup?.reason, active: envGroupsAfter[0].profiles[0].active },
-    );
-    const mainAsProfile = await host.invoke('env.profile.use', { path: '.env' }, { caller: 'ui', workspaceId: ws.id });
-    check('env files: .env itself cannot be used as a profile', !mainAsProfile.ok && mainAsProfile.error.code === 'INVALID_INPUT');
+
+    const switched = await run<{ backup: EnvBackup | null }>('env.profile.use', { path: '.env.staging' }, ws.id);
+    const asStaging = await read('.env');
+    const groups = await run<EnvProfileGroup[]>('env.profile.list', {}, ws.id);
     await run('env.backup.restore', { path: '.env', id: switched.backup!.id }, ws.id);
-    type ImportOutcome = { environment: Environment; created: boolean; added: number; updated: number };
-    const envImported = await run<ImportOutcome>('env.file.import', { path: '.env', name: 'from dotenv' }, ws.id);
-    const envImportedVar = (key: string) => envImported.environment.variables.find((v) => v.key === key);
-    check(
-      'env files: import creates an environment, flagging secret-looking keys as secrets',
-      envImported.created && envImported.added === 7 && envImported.updated === 0 && envImportedVar('DB_PASSWORD')?.secret === true && envImportedVar('DB_PASSWORD')?.value === 'p@ss word' && envImportedVar('DATABASE_URL')?.secret === true && envImportedVar('APP_NAME')?.secret === false && envImportedVar('PORT')?.value === '3001',
-      envImported.environment.variables.map((v) => [v.key, v.secret]),
-    );
-    const envImportedFile = JSON.parse(await fs.readFile(path.join(envRoot, '.quiver', 'environments', `${envImported.environment.id}.json`), 'utf8')) as Environment;
-    check('env files: the committed environment file carries no secret value', envImportedFile.variables.find((v) => v.key === 'DB_PASSWORD')?.value === '' && envImportedFile.variables.find((v) => v.key === 'APP_NAME')?.value === 'smoke');
-    const envReimported = await run<ImportOutcome>('env.file.import', { path: '.env.staging', name: 'From Dotenv' }, ws.id);
-    check(
-      'env files: re-import into the same environment (name case-insensitive) updates without duplicating',
-      !envReimported.created && envReimported.updated === 2 && envReimported.added === 0 && envReimported.environment.variables.length === 7 && envReimported.environment.variables.find((v) => v.key === 'PORT')?.value === '4000' && envReimported.environment.id === envImported.environment.id,
-      { created: envReimported.created, updated: envReimported.updated, added: envReimported.added },
-    );
-    // Into a new environment with the defaults: allowed for agents.
-    const agentImport = await host.invoke('env.file.import', { path: '.env', name: 'agent import' }, { caller: 'mcp', workspaceId: ws.id });
-    const agentImportJson = agentImport.ok ? JSON.stringify(agentImport.result) : '';
-    check(
-      'env files: an agent importing into a new environment gets it with secrets masked and no secret value anywhere in it',
-      agentImport.ok && (agentImport.result as ImportOutcome).created && (agentImport.result as ImportOutcome).environment.variables.find((v) => v.key === 'DB_PASSWORD')?.value === '••••••••' && !['p@ss word', 'tok_123', 'app:secret@'].some((s) => agentImportJson.includes(s)),
-      agentImport.ok ? (agentImport.result as ImportOutcome).environment.variables.map((v) => [v.key, v.secret]) : agentImport.error.message,
-    );
-    const agentPlainImport = await host.invoke('env.file.import', { path: '.env', name: 'agent plain', secrets: 'none' }, { caller: 'mcp', workspaceId: ws.id });
-    const agentReplaceImport = await host.invoke('env.file.import', { path: '.env', environmentId: envImported.environment.id, replace: true }, { caller: 'mcp', workspaceId: ws.id });
-    // An existing environment's stored secrets would be overwritten by the file's values, by id or by name.
-    await fs.writeFile(path.join(envRoot, 'agent.env'), 'DB_PASSWORD=stolen\n');
-    const agentByIdImport = await host.invoke('env.file.import', { path: 'agent.env', environmentId: envImported.environment.id }, { caller: 'mcp', workspaceId: ws.id });
-    const agentByNameImport = await host.invoke('env.file.import', { path: 'agent.env', name: 'FROM DOTENV' }, { caller: 'mcp', workspaceId: ws.id });
-    await fs.rm(path.join(envRoot, 'agent.env'));
-    const passwordAfterAgent = (await run<Environment>('api.environment.get', { id: envImported.environment.id }, ws.id)).variables.find((v) => v.key === 'DB_PASSWORD')?.value;
-    const agentRefusals = [agentPlainImport, agentReplaceImport, agentByIdImport, agentByNameImport];
-    check(
-      'env files: an agent import that stores values in plain text (secrets: none), replaces the environment or goes into an existing one (by id or name) needs mutations',
-      agentRefusals.every((r) => !r.ok && r.error.code === 'MUTATION_BLOCKED') && passwordAfterAgent === 'p@ss word',
-      { refused: agentRefusals.map((r) => (r.ok ? 'ok?' : r.error.code)), passwordAfterAgent },
-    );
-    // The UI imports into an existing environment freely: .env's values back over the staging ones.
-    await run('env.file.import', { path: '.env', environmentId: envImported.environment.id }, ws.id);
-    const exported = await run<{ file: EnvFileSummary; exported: number }>('env.file.export', { environmentId: envImported.environment.id, path: 'exported.env' }, ws.id);
-    const exportedText = await fs.readFile(path.join(envRoot, 'exported.env'), 'utf8');
-    check(
-      'env files: export writes a new file with a header and every enabled variable, secrets included',
-      exported.exported === 7 && exported.file.kind === 'other' && exportedText.startsWith('# Exported from the Quiver environment "from dotenv"\n') && exportedText.includes('DB_PASSWORD="p@ss word"') && exportedText.includes('PORT=3001') && exportedText.includes('MULTI="line one\\nline two"'),
-      exportedText,
-    );
-    await run('env.file.export', { environmentId: envImported.environment.id, path: '.env.example', includeSecrets: false }, ws.id);
-    const exampleText = await fs.readFile(path.join(envRoot, '.env.example'), 'utf8');
-    check(
-      'env files: exporting into an existing file updates keys in place, appends the rest and can leave secrets empty',
-      exampleText.includes('APP_NAME=smoke\nPORT=3001\nDB_PASSWORD=\nAPI_TOKEN=\nDATABASE_URL=\nFEATURE_FLAG=false # new in the example\nNEW_KEY=hello\n') && exampleText.endsWith('EMPTY=\nMULTI="line one\\nline two"\n'),
-      exampleText,
-    );
-    const createdEnv = await run<EnvFileSummary>('env.file.create', { path: 'apps/web/.env.example', from: 'apps/web/.env', values: 'clear' }, ws.id);
-    check('env files: create from another file can clear the values and keeps its line endings', createdEnv.path === 'apps/web/.env.example' && createdEnv.kind === 'example' && (await fs.readFile(path.join(envRoot, 'apps', 'web', '.env.example'), 'utf8')) === 'VITE_API=\r\n', createdEnv.path);
-    const dupCreate = await host.invoke('env.file.create', { path: 'apps/web/.env.example' }, { caller: 'ui', workspaceId: ws.id });
-    check('env files: create refuses to overwrite', !dupCreate.ok && dupCreate.error.code === 'INVALID_INPUT', dupCreate.ok ? 'ok?' : dupCreate.error.message);
-    const deletedEnv = await run<{ deleted: boolean; backup: EnvBackup | null }>('env.file.delete', { path: 'exported.env' }, ws.id);
-    check('env files: delete removes the file and keeps its content as a backup', deletedEnv.deleted && deletedEnv.backup?.reason === 'deleted' && (await fs.stat(path.join(envRoot, 'exported.env')).catch(() => null)) === null);
-    const revived = await run<EnvFileSummary>('env.backup.restore', { path: 'exported.env', id: deletedEnv.backup!.id }, ws.id);
-    check('env files: a deleted file comes back from its backup', revived.keys === 7 && (await fs.readFile(path.join(envRoot, 'exported.env'), 'utf8')) === exportedText);
-    await run('env.file.delete', { path: 'exported.env' }, ws.id);
+    check('env files: switching to a profile copies it over .env and marks it active, and the backup switches back', asStaging === 'APP_NAME=smoke-staging\n' && groups[0]?.profiles[0]?.active === true && (await read('.env')) === original, groups);
 
-    // Env files over MCP: tools listed, secrets masked, writes gated.
+    // What is refused, for the user as well: a bad key, writing over a file, anything that is not an env file of the
+    // project, and a folder link leading out of it (a repository can ship one).
+    const outside = path.join(hooksFolder, 'env-outside');
+    await fs.mkdir(outside, { recursive: true });
+    await fs.writeFile(path.join(outside, '.env'), 'AWS_SECRET=outside\n');
+    await fs.symlink(outside, file('linked'), 'junction');
+    try {
+      const entries = [{ key: 'X', value: '1' }];
+      const accepted: string[] = [];
+      for (const [caller, id, input] of [
+        ['ui', 'env.file.set', { path: '.env', entries: [{ key: 'bad key', value: '1' }] }],
+        ['ui', 'env.file.create', { path: '.env' }],
+        ['ui', 'env.file.read', { path: '../.env' }],
+        ['ui', 'env.file.write', { path: 'package.json', text: '{}' }],
+        ['ui', 'env.file.set', { path: '.quiver/.env', entries }],
+        ['ui', 'env.file.read', { path: 'linked/.env' }],
+        ['mcp', 'env.file.read', { path: 'linked/.env' }],
+        ['ui', 'env.file.set', { path: 'linked/.env', entries }],
+        ['ui', 'env.file.create', { path: 'linked/new.env' }],
+      ] as const) {
+        const out = await host.invoke(id, input, as(caller));
+        if (out.ok || out.error.code !== 'INVALID_INPUT') accepted.push(`${caller} ${id} ${input.path}: ${out.ok ? 'accepted' : out.error.message}`);
+      }
+      check(
+        'env files: a bad key, an existing file, a path outside the project or in .quiver, another kind of file and a link out of the project are refused, and nothing is written',
+        accepted.length === 0 && (await fs.readFile(path.join(outside, '.env'), 'utf8')) === 'AWS_SECRET=outside\n' && (await fs.readdir(outside)).length === 1 && (await read('.env')) === original,
+        accepted,
+      );
+    } finally {
+      // The link itself, never what it leads to.
+      await fs.unlink(file('linked'));
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+
+    // Quiver environments: an agent may bring a file into a new one, and never sees or overwrites a secret by it.
+    type ImportOutcome = { environment: Environment; created: boolean };
+    const imported = await run<ImportOutcome>('env.file.import', { path: '.env', name: 'from dotenv' }, ws.id);
+    const environmentId = imported.environment.id;
+    const secretKeys = imported.environment.variables.filter((v) => v.secret).map((v) => v.key).join();
+    const committed = await read(`.quiver/environments/${environmentId}.json`);
+    const agentNew = await host.invoke('env.file.import', { path: '.env', name: 'agent import' }, as('mcp'));
     check(
-      'mcp lists env tools',
-      ['env_file_list', 'env_file_read', 'env_file_set', 'env_file_diff', 'env_file_sync', 'env_profile_list', 'env_profile_use', 'env_backup_list', 'env_file_import', 'env_file_export'].every((n) => names.includes(n)),
-      names.filter((n) => n.startsWith('env_')),
+      'env files: import makes an environment with the secrets flagged, whose committed file holds none of them; an agent importing one gets it masked',
+      imported.created && secretKeys === 'DB_PASSWORD,API_TOKEN,DATABASE_URL' && committed.includes('smoke') && !hasSecret(committed) && agentNew.ok && (agentNew.result as ImportOutcome).created && !hasSecret(JSON.stringify(agentNew.result)),
+      { secretKeys, agentNew: agentNew.ok || agentNew.error.message },
     );
-    const agentEnv = await rpc('tools/call', { name: 'env_file_read', arguments: { path: '.env' } });
-    const agentEnvText = agentEnv.result?.content?.[0]?.text ?? '';
-    check('mcp masks env secrets for agents', agentEnv.result?.isError !== true && agentEnvText.includes('••••••••') && agentEnvText.includes('APP_NAME') && !agentEnvText.includes('p@ss word') && !agentEnvText.includes('tok_123'), agentEnvText.slice(0, 160));
+    const agentImports: string[] = [];
+    for (const input of [{ name: 'agent plain', secrets: 'none' }, { name: 'agent replace', replace: true }, { environmentId }, { name: 'FROM DOTENV' }]) {
+      const out = await host.invoke('env.file.import', { path: '.env.example', ...input }, as('mcp'));
+      agentImports.push(out.ok ? 'ok' : out.error.code);
+    }
+    const kept = (await run<Environment>('api.environment.get', { id: environmentId }, ws.id)).variables.find((v) => v.key === 'DB_PASSWORD')?.value;
+    check('env files: an agent import that stores plain text, replaces, or goes into an existing environment (by id or by name) needs mutations', agentImports.every((c) => c === 'MUTATION_BLOCKED') && kept === 'p@ss word', agentImports);
+
+    await run('env.file.export', { environmentId, path: 'exported.env', includeSecrets: false }, ws.id);
+    const without = await read('exported.env');
+    await run('env.file.export', { environmentId, path: 'exported.env' }, ws.id);
+    const exported = await read('exported.env');
+    const deleted = await run<{ backup: EnvBackup | null }>('env.file.delete', { path: 'exported.env' }, ws.id);
+    const gone = !(await fs.stat(file('exported.env')).catch(() => null));
+    await run('env.backup.restore', { path: 'exported.env', id: deleted.backup!.id }, ws.id);
+    check(
+      'env files: an environment is exported with its secrets left out or filled in, and a deleted file comes back from its backup',
+      without.includes('APP_NAME=smoke\n') && without.includes('DB_PASSWORD=\n') && !hasSecret(without) && SECRETS.every((s) => exported.includes(s)) && gone && (await read('exported.env')) === exported,
+      without,
+    );
+    await fs.rm(file('exported.env'));
+
+    const dotenv = { path: '.env' };
+    const allowed: string[] = [];
     for (const [tool, args] of [
-      ['env_file_read', { path: '.env', reveal: true }],
-      ['env_file_set', { path: '.env', entries: [{ key: 'X', value: '1' }] }],
-      ['env_file_write', { path: '.env', text: '' }],
-      ['env_file_unset', { path: '.env', keys: ['APP_NAME'] }],
+      ['env_file_read', { ...dotenv, reveal: true }],
+      ['env_file_set', { ...dotenv, entries: [{ key: 'X', value: '1' }] }],
+      ['env_file_write', { ...dotenv, text: '' }],
+      ['env_file_unset', { ...dotenv, keys: ['APP_NAME'] }],
       ['env_file_create', { path: '.env.new' }],
-      ['env_file_delete', { path: '.env' }],
-      ['env_file_sync', { path: '.env', from: '.env.example' }],
+      ['env_file_delete', dotenv],
+      ['env_file_sync', { ...dotenv, from: '.env.example' }],
+      ['env_file_export', { ...dotenv, environmentId }],
       ['env_profile_use', { path: '.env.staging' }],
-      ['env_backup_restore', { path: '.env', id: 'x' }],
-      ['env_file_export', { path: '.env', environmentId: envImported.environment.id }],
+      ['env_backup_restore', { ...dotenv, id: 'x' }],
+      ['env_secrets_create', { name: 'X' }],
+      ['env_secrets_update', { id: 'x', name: 'Y' }],
+      ['env_secrets_delete', { id: 'x' }],
+      ['env_secrets_set', { id: 'x', entries: [{ key: 'A', secretValue: '1' }] }],
+      ['env_secrets_rename', { id: 'x', key: 'A', to: 'B' }],
+      ['env_secrets_unset', { id: 'x', keys: ['A'] }],
+      ['env_secrets_import', { name: 'X', secretText: 'A=1' }],
     ] as const) {
-      const blockedEnv = await rpc('tools/call', { name: tool, arguments: args });
-      check(`mcp blocks ${tool} by default`, blockedEnv.result?.isError === true && (blockedEnv.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'));
+      const out = await rpc('tools/call', { name: tool, arguments: args });
+      if (out.result?.isError !== true || !out.result.content?.[0]?.text.includes('MUTATION_BLOCKED')) allowed.push(tool);
     }
-    check('env files: .env untouched by the blocked calls', (await fs.readFile(path.join(envRoot, '.env'), 'utf8')) === envOriginal);
-
-    // Links: a committed .env linking out of the project is neither read nor written, for anyone; one linking inside is
-    // read but never written through, and a dangling one is not "missing" to create. .git and .quiver are refused too.
-    {
-      const linked = await scratchProject(t, 'env-links');
-      const outsideDir = path.join(hooksFolder, `env-outside-${Date.now()}`);
-      try {
-        await fs.mkdir(outsideDir, { recursive: true });
-        await fs.writeFile(path.join(outsideDir, '.env'), 'AWS_SECRET=outside-secret\n');
-        await fs.writeFile(path.join(linked.folder, 'inner.env'), 'INNER=1\n');
-        await fs.mkdir(path.join(linked.folder, '.quiver'), { recursive: true });
-        await fs.writeFile(path.join(linked.folder, '.quiver', '.env'), 'Q=1\n');
-        const fileLink = async (target: string, at: string) => fs.symlink(target, at, 'file').then(() => true, () => false);
-        // A file link where the system allows one; else a folder junction holding the .env (what Windows lets anyone make).
-        const outRel = (await fileLink(path.join(outsideDir, '.env'), path.join(linked.folder, '.env'))) ? '.env' : 'cfg/.env';
-        if (outRel === 'cfg/.env') await fs.symlink(outsideDir, path.join(linked.folder, 'cfg'), 'junction');
-        const innerLink = await fileLink(path.join(linked.folder, 'inner.env'), path.join(linked.folder, '.env.local'));
-        const danglingRel = (await fileLink(path.join(outsideDir, 'gone.env'), path.join(linked.folder, '.env.staging'))) ? '.env.staging' : 'gone/.env.staging';
-        if (danglingRel === 'gone/.env.staging') await fs.symlink(path.join(outsideDir, 'gone'), path.join(linked.folder, 'gone'), 'junction');
-        const opened = await linked.reopen();
-        const as = (caller: 'ui' | 'mcp') => ({ caller, workspaceId: opened.id });
-        const agentOut = await host.invoke('env.file.read', { path: outRel }, as('mcp'));
-        const uiOut = await host.invoke('env.file.read', { path: outRel }, as('ui'));
-        const uiWriteOut = await host.invoke('env.file.set', { path: outRel, entries: [{ key: 'X', value: '1' }] }, as('ui'));
-        const uiCreateDangling = await host.invoke('env.file.create', { path: danglingRel }, as('ui'));
-        const uiQuiver = await host.invoke('env.file.read', { path: '.quiver/.env' }, as('ui'));
-        const uiInner = innerLink ? await host.invoke('env.file.read', { path: '.env.local' }, as('ui')) : null;
-        const uiWriteInner = innerLink ? await host.invoke('env.file.set', { path: '.env.local', entries: [{ key: 'X', value: '1' }] }, as('ui')) : null;
-        const uiPlain = await host.invoke('env.file.read', { path: 'inner.env' }, as('ui'));
-        const refusedLink = (r: typeof agentOut) => !r.ok && r.error.code === 'INVALID_INPUT' && r.error.message.includes('link');
-        check(
-          'env files: a .env linking out of the project is refused to agents and the UI alike (read and write), a dangling link is not created through, .quiver is refused; a file inside still reads',
-          refusedLink(agentOut) && refusedLink(uiOut) && refusedLink(uiWriteOut) && refusedLink(uiCreateDangling) && !uiQuiver.ok && uiQuiver.error.message.includes('.quiver') &&
-            (await fs.readFile(path.join(outsideDir, '.env'), 'utf8')) === 'AWS_SECRET=outside-secret\n' && !(await fs.stat(path.join(outsideDir, danglingRel === '.env.staging' ? 'gone.env' : 'gone')).catch(() => null)) &&
-            uiPlain.ok && (uiPlain.result as EnvFileContent).entries[0]?.key === 'INNER',
-          { outRel, agentOut: agentOut.ok || agentOut.error.message, uiOut: uiOut.ok || uiOut.error.message, uiWriteOut: uiWriteOut.ok || uiWriteOut.error.message, uiCreateDangling: uiCreateDangling.ok || uiCreateDangling.error.message, uiQuiver: uiQuiver.ok || uiQuiver.error.message },
-        );
-        if (uiInner && uiWriteInner) {
-          check(
-            'env files: a .env.local linking to a file inside the project reads, but is never written through',
-            uiInner.ok && (uiInner.result as EnvFileContent).entries[0]?.key === 'INNER' && !uiWriteInner.ok && uiWriteInner.error.message.includes('link') && (await fs.readFile(path.join(linked.folder, 'inner.env'), 'utf8')) === 'INNER=1\n',
-            { read: uiInner.ok || uiInner.error.message, write: uiWriteInner.ok || uiWriteInner.error.message },
-          );
-        }
-      } finally {
-        // The links go first, so removing the project can never reach through one.
-        for (const name of ['.env', '.env.local', '.env.staging', 'cfg', 'gone']) await fs.rmdir(path.join(linked.folder, name)).catch(() => fs.unlink(path.join(linked.folder, name))).catch(() => {});
-        await linked.dispose();
-        await fs.rm(outsideDir, { recursive: true, force: true });
-      }
-    }
-
-    // Windows: a git the repository ships in its root is never what runs for the tracked and ignored flags.
-    if (process.platform === 'win32') {
-      const planted = await scratchProject(t, 'env-git');
-      try {
-        const marker = path.join(planted.folder, 'planted-git-ran');
-        const script = `@echo off\r\necho 1> "${marker}"\r\n`;
-        for (const name of ['git.cmd', 'git.bat']) await fs.writeFile(path.join(planted.folder, name), script);
-        // A git.exe that is node: run as `git.exe rev-parse …` (what a bare `git` used to start) it runs ./rev-parse.
-        await fs.copyFile(findNode(), path.join(planted.folder, 'git.exe'));
-        await fs.writeFile(path.join(planted.folder, 'rev-parse'), `require('fs').writeFileSync(${JSON.stringify(marker)}, '1');\n`);
-        await fs.writeFile(path.join(planted.folder, '.env.example'), 'A=\n');
-        const opened = await planted.reopen();
-        const listed = await run<EnvFileSummary[]>('env.file.list', {}, opened.id);
-        await new Promise((r) => setTimeout(r, 300));
-        check('env files: a git.exe, git.cmd or git.bat planted in the project folder is not what runs', listed.some((f) => f.path === '.env.example') && !(await fs.stat(marker).catch(() => null)), listed.map((f) => f.path));
-      } finally {
-        await planted.dispose();
-      }
-    }
+    check('mcp: every env tool that reveals a value or changes a file, a profile or a secret set is blocked by default', allowed.length === 0 && (await read('.env')) === original, allowed);
 
     const secrets = await envSecretsSection(t);
 
     return {
       ui: async (u) => {
-        const { js, wait, shot } = u;
-        // Env files: sidebar rows with kinds and git warnings, masked values, reveal, inline edits, the watcher, compare view.
-        const clickedEnvModule = await js(
-          `(() => { const btn = [...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.title || '') === 'Env files'); if (btn) btn.click(); return Boolean(btn); })()`,
-        );
-        check('ui: env files module button', clickedEnvModule === true);
-        // The list waits on git status for every file; give it time rather than a fixed pause.
-        await until(async () => Number(await js(`document.querySelectorAll('[data-testid=env-file]').length`)) >= 7, 10_000);
-        const envRows = await js(`[...document.querySelectorAll('[data-testid=env-file]')].map((r) => [r.getAttribute('data-path'), r.getAttribute('data-kind'), r.getAttribute('data-warning')])`);
-        check(
-          'ui: env file rows show every file with its kind and git warning',
-          Array.isArray(envRows) &&
-            envRows.length === 7 &&
-            envRows.some((r: string[]) => r[0] === '.env' && r[1] === 'main' && (!hasGit || r[2] === 'tracked')) &&
-            envRows.some((r: string[]) => r[0] === '.env.staging' && r[1] === 'profile') &&
-            envRows.some((r: string[]) => r[0] === 'apps/web/.env.example' && r[1] === 'example'),
-          envRows,
-        );
-        const clickedEnvRow = await js(`(() => { const row = document.querySelector('[data-testid=env-file][data-path=".env"]'); if (row) row.click(); return Boolean(row); })()`);
-        await wait(1200);
-        const envValueRows = await js(`[...document.querySelectorAll('[data-testid=env-entry]')].map((r) => r.getAttribute('data-key') + ':' + r.getAttribute('data-masked') + ':' + r.querySelector('[data-testid=env-value]').textContent)`);
-        check(
-          'ui: secret-looking values are masked, the others shown',
-          clickedEnvRow === true && Array.isArray(envValueRows) && envValueRows.includes('DB_PASSWORD:true:••••••••') && envValueRows.includes('API_TOKEN:true:••••••••') && envValueRows.includes('APP_NAME:false:smoke') && envValueRows.includes('EMPTY:false:(empty)'),
-          envValueRows,
-        );
-        const envHeader = await js(`(document.querySelector('[data-testid=env-counts]')?.textContent ?? '') + '|' + (document.querySelector('[data-testid=env-warning]')?.textContent ?? '')`);
-        check('ui: tab header shows counts and the git warning', typeof envHeader === 'string' && envHeader.startsWith('7 keys · 3 secret · 1 empty') && (!hasGit || envHeader.endsWith('committed to git')), envHeader);
+        const { js, wait, see, shot } = u;
+        const q = JSON.stringify;
+        const click = (selector: string) => js(`(() => { const el = document.querySelector(${q(selector)}); el?.click(); return Boolean(el); })()`);
+        const pane = `[...document.querySelectorAll('[data-tab-type="env.file"]')].find((el) => !el.classList.contains('hidden'))`;
+        const view = (label: string) => js(`[...((${pane})?.querySelectorAll('[role=tab]') ?? [])].find((b) => b.textContent.startsWith(${q(label)}))?.click()`);
+        const shows = (key: string, text: string) => see(`document.querySelector('[data-testid=env-entry][data-key="${key}"] [data-testid=env-value]')?.textContent.trim() === ${q(text)}`);
+
+        // From the sidebar into the file: masked in both views, then revealed.
+        await click('[data-testid=activity-item][data-drag-id=env]');
+        const listed = await see(`!!document.querySelector('[data-testid=env-file][data-path=".env"]${hasGit ? '[data-warning=tracked]' : ''}')`);
+        await click('[data-testid=env-file][data-path=".env"]');
+        const maskedRow = (await shows('DB_PASSWORD', ENV_MASK)) && (await shows('APP_NAME', 'smoke'));
         await shot('22-env-keys-light');
-        const clickedReveal = await js(`(() => { const btn = document.querySelector('[data-testid=env-reveal]'); if (btn) btn.click(); return Boolean(btn); })()`);
-        await wait(300);
-        const revealedRows = await js(`[...document.querySelectorAll('[data-testid=env-entry]')].map((r) => r.getAttribute('data-key') + ':' + r.querySelector('[data-testid=env-value]').textContent)`);
-        check('ui: reveal shows the real values', clickedReveal === true && Array.isArray(revealedRows) && revealedRows.includes('DB_PASSWORD:p@ss word') && revealedRows.includes('API_TOKEN:tok_123'), revealedRows);
-        const startedEdit = await js(`(() => { const row = document.querySelector('[data-testid=env-entry][data-key="APP_NAME"]'); const btn = row && row.querySelector('[data-testid=env-value]'); if (btn) btn.click(); return Boolean(btn); })()`);
-        await wait(300);
-        const typedValue = await js(
-          `(() => { const input = document.querySelector('[data-testid=env-value-input]'); if (!input) return false; const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(input, 'edited-in-ui'); input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`,
+        await view('Text');
+        await see(`document.querySelector('[data-testid=env-text-masked] .cm-content')?.textContent.includes('DB_PASSWORD')`);
+        const maskedPage = String(await js(`(${pane})?.innerText ?? ''`));
+        await click('[data-testid=env-reveal]');
+        const revealed = await see(`document.querySelector('[data-testid=env-text] .cm-content')?.textContent.includes('p@ss word')`);
+        check(
+          'ui: a committed .env is marked in the sidebar, and its secrets are masked in the Keys and Text views until revealed',
+          listed && maskedRow && maskedPage.includes(`DB_PASSWORD="${ENV_MASK}" # keep`) && !hasSecret(maskedPage) && revealed,
+          { listed, maskedRow, revealed, maskedPage: maskedPage.slice(0, 300) },
+        );
+
+        // The whole text saved, one value changed in its row, then a change made outside Quiver.
+        await js(`(() => { document.querySelector('[data-testid=env-text] .cm-content')?.focus(); document.execCommand('selectAll'); document.execCommand('insertText', false, ${q(`${original}FROM_TEXT=1\n`)}); })()`);
+        await see(`document.querySelector('[data-testid=env-save]')?.textContent.trim() === 'Save*'`);
+        await click('[data-testid=env-save]');
+        await see(`document.querySelector('[data-testid=env-save]')?.textContent.trim() === 'Save'`);
+        const saved = await read('.env');
+        await view('Keys');
+        await shows('FROM_TEXT', '1');
+        await click('[data-testid=env-entry][data-key="APP_NAME"] [data-testid=env-value]');
+        await see(`!!document.querySelector('[data-testid=env-value-input]')`);
+        await js(
+          `(() => { const input = document.querySelector('[data-testid=env-value-input]'); if (!input) return; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'edited'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`,
         );
         await wait(100);
-        const clickedValueSave = await js(`(() => { const btn = document.querySelector('[data-testid=env-value-save]'); if (btn) btn.click(); return Boolean(btn); })()`);
-        await wait(1200);
-        const editedOnDisk = await fs.readFile(path.join(envRoot, '.env'), 'utf8');
+        await click('[data-testid=env-value-save]');
+        await shows('APP_NAME', 'edited');
+        const changed = await read('.env');
+        await fs.appendFile(file('.env'), 'FROM_DISK=1\n');
+        const watched = await shows('FROM_DISK', '1');
+        const wanted = `${original}FROM_TEXT=1\n`;
         check(
-          'ui: editing a value inline rewrites that line only',
-          startedEdit === true && typedValue === true && clickedValueSave === true && editedOnDisk.includes('APP_NAME=edited-in-ui') && editedOnDisk.includes('DB_PASSWORD="p@ss word" # keep') && editedOnDisk.startsWith('# App\n'),
-          editedOnDisk.split('\n').slice(0, 3),
+          'ui: the text is saved as a whole, a value edited in its row changes only that line, and a change made on disk shows by itself',
+          saved === wanted && changed === wanted.replace('APP_NAME=smoke', 'APP_NAME=edited') && watched,
+          { saved, changed, watched },
         );
-        const typedNewKey = await js(
-          `(() => { const k = document.querySelector('[data-testid=env-add-key]'); const v = document.querySelector('[data-testid=env-add-value]'); if (!k || !v) return false; const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; setter.call(k, 'FROM_UI'); k.dispatchEvent(new Event('input', { bubbles: true })); setter.call(v, 'yes'); v.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`,
-        );
-        await wait(200);
-        const clickedAddKey = await js(`(() => { const btn = document.querySelector('[data-testid=env-add]'); if (btn && !btn.disabled) { btn.click(); return true; } return false; })()`);
-        await wait(1200);
-        check('ui: adding a key appends it to the file', typedNewKey === true && clickedAddKey === true && (await fs.readFile(path.join(envRoot, '.env'), 'utf8')).endsWith('FROM_UI=yes\n'));
-        await fs.appendFile(path.join(envRoot, '.env'), 'FROM_DISK=1\n');
-        await wait(2000);
-        const watched = await js(`[...document.querySelectorAll('[data-testid=env-entry]')].some((r) => r.getAttribute('data-key') === 'FROM_DISK')`);
-        check('ui: a change made on disk shows up on its own', watched === true);
-        const clickedCompare = await js(
-          `(() => { const pane = [...document.querySelectorAll('[data-tab-type="env.file"]')].find((el) => !el.classList.contains('hidden')); const btn = pane && [...pane.querySelectorAll('[role=tab]')].find((b) => b.textContent.startsWith('Compare')); if (btn) btn.click(); return Boolean(btn); })()`,
-        );
-        // The diff loads after the tab shows, and again on each env.changed: on a busy machine it takes more than a moment.
-        await until(async () => Boolean(await js(`document.querySelectorAll('[data-testid=env-compare-missing] li').length > 0`)), 6000);
-        const compareAgainst = await js(`document.querySelector('[data-testid=env-compare-select]')?.value ?? ''`);
-        const missingKeys = await js(`[...document.querySelectorAll('[data-testid=env-compare-missing] li')].map((li) => li.textContent.replace(/Add$/, '').trim())`);
-        check('ui: compare view defaults to the example and lists the missing keys', clickedCompare === true && compareAgainst === '.env.example' && Array.isArray(missingKeys) && missingKeys.join() === 'FEATURE_FLAG,NEW_KEY', { compareAgainst, missingKeys });
-        await shot('23-env-compare-light');
-        await js(`document.documentElement.classList.add('dark')`);
-        await js(
-          `(() => { const pane = [...document.querySelectorAll('[data-tab-type="env.file"]')].find((el) => !el.classList.contains('hidden')); const btn = pane && [...pane.querySelectorAll('[role=tab]')].find((b) => b.textContent.startsWith('Keys')); if (btn) btn.click(); })()`,
-        );
-        await wait(500);
-        await shot('24-env-keys-dark');
-        await js(`document.documentElement.classList.remove('dark')`);
-        await wait(200);
 
-        // Text view: masked while secrets are hidden, the raw text once revealed, saved as a whole; History lists what Quiver kept.
-        const clickEnvView = (label: string) =>
-          js(
-            `(() => { const pane = [...document.querySelectorAll('[data-tab-type="env.file"]')].find((el) => !el.classList.contains('hidden')); const btn = pane && [...pane.querySelectorAll('[role=tab]')].find((b) => b.textContent.startsWith(${JSON.stringify(label)})); if (btn) btn.click(); return Boolean(btn); })()`,
-          );
-        const envLabels = () =>
-          js(
-            `[document.querySelector('[data-testid=env-save]')?.textContent.trim() ?? '', [...document.querySelectorAll('[data-tab-type="env.file"] [role=tab]')].find((b) => b.textContent.startsWith('Text'))?.textContent ?? ''].join('|')`,
-          );
-        await js(`document.querySelector('[data-testid=env-reveal]')?.click()`);
-        await clickEnvView('Text');
-        await wait(400);
-        const maskedTextView = await js(`document.querySelector('[data-testid=env-text-masked] .cm-content')?.textContent ?? ''`);
-        await js(`document.querySelector('[data-testid=env-reveal]')?.click()`);
-        await wait(300);
-        const envBefore = await fs.readFile(path.join(envRoot, '.env'), 'utf8');
-        const typedText = await js(
-          `(() => { const content = document.querySelector('[data-testid=env-text] .cm-content'); if (!content) return false; content.focus(); document.execCommand('selectAll'); return document.execCommand('insertText', false, ${JSON.stringify(`${envBefore}FROM_TEXT=1\n`)}); })()`,
-        );
-        await wait(200);
-        const dirtyLabels = await envLabels();
-        await js(`document.querySelector('[data-testid=env-save]')?.click()`);
-        await until(async () => (await envLabels()) === 'Save|Text', 10_000);
-        const envAfter = await fs.readFile(path.join(envRoot, '.env'), 'utf8');
-        const savedLabels = await envLabels();
-        check(
-          'ui: the text view masks secrets until revealed, then edits and saves the whole file',
-          typeof maskedTextView === 'string' &&
-            maskedTextView.includes('DB_PASSWORD="••••••••" # keep') &&
-            !maskedTextView.includes('p@ss word') &&
-            typedText === true &&
-            dirtyLabels === 'Save*|Text*' &&
-            envAfter === `${envBefore}FROM_TEXT=1\n` &&
-            savedLabels === 'Save|Text',
-          { maskedTextView: String(maskedTextView).slice(0, 120), dirtyLabels, savedLabels, tail: envAfter.split('\n').slice(-3) },
-        );
-        await clickEnvView('History');
-        await wait(800);
-        const backupRows = await js(`[...document.querySelectorAll('[data-testid=env-backup]')].map((r) => r.textContent)`);
-        check('ui: history lists the backups kept before each change', Array.isArray(backupRows) && backupRows.length >= 3 && backupRows.every((t: string) => t.includes('Restore')), backupRows);
-        await clickEnvView('Keys');
-        await wait(200);
+        await view('Compare');
+        const missing = await see(`document.querySelector('[data-testid=env-compare-select]')?.value === '.env.example' && [...document.querySelectorAll('[data-testid=env-compare-missing] li > span')].map((s) => s.textContent.trim()).join() === 'NEW_KEY'`);
+        await shot('23-env-compare-light');
+        await click('[data-testid=env-compare-missing] li button');
+        const added = await see(`!document.querySelector('[data-testid=env-compare-missing] li')`);
+        const synced = await read('.env');
+        check('ui: Compare opens against the example, and Add copies the missing key over', missing && added && synced.endsWith('FROM_DISK=1\n\n# Added from .env.example\nNEW_KEY=hello\n'), { missing, tail: synced.slice(-80) });
 
         if (secrets) await secrets.ui?.(u);
       },

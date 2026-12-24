@@ -1,16 +1,8 @@
 import { inject, untracked } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { GitBranch } from 'lucide';
-import { GitBlameTab } from './blame-tab';
-import { GitBranchesTab } from './branches-tab';
-import { GitConflictTab } from './conflict-tab';
-import { GitDiffTab } from './diff-tab';
 import { GitActions } from './git-actions';
-import { GitSidebar } from './git-sidebar';
 import { GitStatusItem } from './git-status-item';
-import { GitHistoryTab } from './history-tab';
-import { GitPrTab } from './pr-tab';
-import { GitPrsTab } from './prs-tab';
 import { GitWorktreeActions } from './worktree-actions';
 
 export const gitModuleUI = defineModuleUI({
@@ -19,16 +11,16 @@ export const gitModuleUI = defineModuleUI({
   icon: GitBranch,
   order: 35,
   availability: 'workspace',
-  sidebar: GitSidebar,
+  sidebar: () => import('./git-sidebar').then((m) => m.GitSidebar),
   statusItems: [GitStatusItem],
   tabs: {
-    'git.diff': GitDiffTab,
-    'git.history': GitHistoryTab,
-    'git.branches': GitBranchesTab,
-    'git.prs': GitPrsTab,
-    'git.pr': GitPrTab,
-    'git.blame': GitBlameTab,
-    'git.conflict': GitConflictTab,
+    'git.diff': () => import('./diff-tab').then((m) => m.GitDiffTab),
+    'git.history': () => import('./history-tab').then((m) => m.GitHistoryTab),
+    'git.branches': () => import('./branches-tab').then((m) => m.GitBranchesTab),
+    'git.prs': () => import('./prs-tab').then((m) => m.GitPrsTab),
+    'git.pr': () => import('./pr-tab').then((m) => m.GitPrTab),
+    'git.blame': () => import('./blame-tab').then((m) => m.GitBlameTab),
+    'git.conflict': () => import('./conflict-tab').then((m) => m.GitConflictTab),
   },
   actions: () => {
     const git = inject(GitActions);

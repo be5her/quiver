@@ -391,8 +391,16 @@ export interface ModuleMain {
   onStart?(host: HostApi): Promise<void> | void;
   /** Called once on shutdown, after workspaces closed. Kill child processes here. */
   onStop?(host: HostApi): Promise<void> | void;
-  /** Called once per workspace when it is opened. Use for listeners, pools, servers. */
+  /**
+   * Called once per workspace when it is opened. Use for listeners, pools, local servers. The modules' hooks run at the
+   * same time; opening a workspace and serving MCP wait for them, the window at startup does not.
+   */
   onWorkspaceOpen?(ws: WorkspaceApi, host: HostApi): Promise<void> | void;
+  /**
+   * Called after every module's onWorkspaceOpen, with nobody waiting: for what may take long, like connecting to a
+   * server. The workspace can close meanwhile, so check `host.workspaces.get(ws.id) === ws` before starting something.
+   */
+  onWorkspaceOpened?(ws: WorkspaceApi, host: HostApi): Promise<void> | void;
   onWorkspaceClose?(ws: WorkspaceApi, host: HostApi): Promise<void> | void;
 }
 

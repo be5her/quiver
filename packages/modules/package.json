@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "description": "Quiver feature modules. One folder per module with a main (Node) side and a ui (Angular) side.",
   "exports": {
     "./main": "./src/main.ts",

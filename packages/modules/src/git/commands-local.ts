@@ -9,6 +9,7 @@ import {
   GitPushInputSchema,
   GitRemoteInputSchema,
   QuiverError,
+  SharedReads,
   defineCommand,
   type CommandContext,
   type CommandDefinition,
@@ -32,6 +33,14 @@ export function workspace(ctx: CommandContext): WorkspaceApi {
   return ctx.workspace;
 }
 
+const sharedReads = new SharedReads();
+
+/** A read of the repository that several views ask for at once: one run answers all of them. An agent's call never shares the UI's. */
+export function sharedRead<T>(ctx: CommandContext, name: string, read: (folder: string) => Promise<T>): Promise<T> {
+  const ws = workspace(ctx);
+  return sharedReads.read(`${ctx.caller}\0${ws.id}\0${name}`, () => read(ws.path));
+}
+
 /** A call from the UI may open a credential window; one from an agent must not hang behind a dialog nobody sees coming. */
 export function interactive(ctx: CommandContext): boolean {
   return ctx.caller !== 'mcp';
@@ -49,7 +58,7 @@ const status = defineCommand({
     'The workspace repository: current branch (null when detached), HEAD, upstream with ahead/behind counts, the operation in progress (merge, rebase, cherry-pick, revert) and every changed file with its index and worktree codes (M modified, A added, D deleted, R renamed, U unmerged, ? untracked, . unchanged). Paths are relative to the repository root (an untracked folder is one entry, "new/"), and every other git command takes them that way. files: false leaves the files out (an empty list) and is faster in a big repository, for when only the branch is wanted. worktree.linked says the workspace is a linked worktree (git worktree add) of the repository whose main worktree is worktree.mainPath.',
   scope: 'workspace',
   input: z.object({ files: z.boolean().optional() }),
-  handler: async (i, ctx): Promise<GitStatus> => local.status(workspace(ctx).path, { files: i.files }),
+  handler: async (i, ctx): Promise<GitStatus> => sharedRead(ctx, i.files === false ? 'status without files' : 'status', (folder) => local.status(folder, { files: i.files })),
 });
 
 const branchList = defineCommand({
@@ -59,7 +68,7 @@ const branchList = defineCommand({
     'Local and remote-tracking branches, newest commit first, with the current one, upstream, ahead/behind, head commit, subject and date. merged: all its commits are in the default branch (origin/HEAD, else a local main or master), or in the current branch when there is none; never set on that branch or the current one. gone: its upstream was deleted on the remote. worktreePath: the other worktree it is checked out in, where it cannot be checked out here.',
   scope: 'workspace',
   input: z.object({}),
-  handler: async (_i, ctx): Promise<GitBranch[]> => local.branches(workspace(ctx).path),
+  handler: async (_i, ctx): Promise<GitBranch[]> => sharedRead(ctx, 'branches', local.branches),
 });
 
 const log = defineCommand({

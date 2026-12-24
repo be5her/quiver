@@ -155,6 +155,15 @@ export class RealtimeRuntime {
     const s = this.state(ws, definition);
     await this.ensureLog(s);
     if (s.status === 'disconnected') s.definition = definition;
+    return this.describe(s, definition);
+  }
+
+  /**
+   * The summary of a state at hand. What was still connecting when its workspace closed ends with this rather than
+   * `summary`, which would put a state for the closed workspace back, for the same folder to find when it opens again.
+   */
+  private async describe(s: ConnState, definition = s.definition): Promise<RealtimeConnectionSummary> {
+    await this.ensureLog(s);
     return {
       ...definition,
       status: s.status,
@@ -171,7 +180,7 @@ export class RealtimeRuntime {
   async connect(ws: WorkspaceApi, host: HostApi, definition: RealtimeConnection, target: ResolvedTarget, secrets: string[] = []): Promise<RealtimeConnectionSummary> {
     const s = this.state(ws, definition);
     s.host = host;
-    if (s.status === 'open' || s.status === 'connecting') return this.summary(ws, s.definition);
+    if (s.status === 'open' || s.status === 'connecting') return this.describe(s);
     this.addSecrets(ws, definition.id, secrets);
     this.clearReconnect(s);
     s.definition = definition;
@@ -182,9 +191,10 @@ export class RealtimeRuntime {
     // A fresh connect starts over; only automatic reconnects resume with Last-Event-ID.
     s.lastEventId = null;
     s.retryMs = null;
+    const gen = s.generation;
     await this.ensureLog(s);
-    await this.open(s);
-    return this.summary(ws, s.definition);
+    if (gen === s.generation) await this.open(s);
+    return this.describe(s);
   }
 
   async disconnect(ws: WorkspaceApi, connectionId: string): Promise<boolean> {
@@ -357,8 +367,11 @@ export class RealtimeRuntime {
   private async open(s: ConnState): Promise<void> {
     s.status = s.attempts > 0 ? 'reconnecting' : 'connecting';
     this.notify(s, 'status');
+    const gen = s.generation;
     s.network = s.host ? await resolveNetwork(s.host, s.workspace) : undefined;
     if (s.network && s.target) await s.network.prepare(toHttpUrl(s.target.url)).catch(() => undefined);
+    // Disconnected (or the workspace closed) meanwhile: nothing may open any more.
+    if (gen !== s.generation) return;
     return s.definition.kind === 'sse' ? this.openSse(s) : this.openSocket(s);
   }
 

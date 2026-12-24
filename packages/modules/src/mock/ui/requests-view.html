@@ -9,7 +9,7 @@
     @for (r of filtered(); track r.id) {
       <button
         type="button"
-        class="w-full text-left px-2 py-1 border-b border-edge/60 hover:bg-elevated flex flex-col gap-0.5 min-w-0"
+        class="skip-offscreen-41 w-full text-left px-2 py-1 border-b border-edge/60 hover:bg-elevated flex flex-col gap-0.5 min-w-0"
         [class.bg-elevated]="r.id === selectedId()"
         data-testid="mock-request"
         (click)="selectedId.set(r.id)"

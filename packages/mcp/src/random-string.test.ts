@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ClipboardApi, AgentPermissions } from '@quiver/core';
 import { Host } from '../../../src/main/host';
-import { buildMcpServer } from './index';
+import { buildMcpServer } from './tools';
 
 // tools.random.string as an agent calls it: with output clipboard the value reaches the user's clipboard and nothing else.
 

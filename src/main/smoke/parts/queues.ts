@@ -1,12 +1,12 @@
-import { definePart, runSections } from '../part';
+import { defineSections } from '../part';
 import memory from './queues/memory';
 import kafka from './queues/kafka';
 import sqs from './queues/sqs';
 import rabbit from './queues/rabbit';
 import ui from './queues/ui';
 
-export default definePart({
+export default defineSections({
   name: 'queues',
   summary: 'Queues: Kafka, SQS and RabbitMQ',
-  run: (t) => runSections(t, [memory, kafka, sqs, rabbit, ui]),
+  sections: { memory, kafka, sqs, rabbit, ui },
 });

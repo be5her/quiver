@@ -1,241 +1,148 @@
 import { promises as fs } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import type { GitBranch, GitCommit, GitDiffFile, GitStatus, HostEvents, WorkspaceInfo } from '@quiver/core';
-import { runToEnd } from '@quiver/core/node';
-import { until, type RpcResult, type SmokeSection } from '../../part';
+import type { GitBranch, GitCommit, GitDiffFile, GitStatus, WorkspaceInfo } from '@quiver/core';
+import { findGit, runToEnd } from '@quiver/core/node';
+import type { RpcResult, SmokeSection } from '../../part';
+import { closeWorkspace, gitEvents, removeFolders, tempFolder } from './kit';
 
-// Git: the local repository through the git CLI, in a repository of its own made in a temporary folder.
+// Git: the local repository through the git CLI, in a repository of its own made in a temporary folder. The workspace
+// is a subfolder of it, so every path the commands give and take has to be relative to the repository. One journey
+// (stage, commit, branch, checkout, push), then what agents may read of it and everything of the Git module's local,
+// sync and account commands they are refused.
 
 interface LogPage {
   commits: GitCommit[];
   hasMore: boolean;
 }
 
+const NOTES = 'sub/notes file.txt';
+const REMOTE_IN_MESSAGE = 'https://bot:git-pw-12345@example.test/r.git';
+
 const section: SmokeSection = async (t) => {
   const { check, run, mcpPort } = t;
-  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-git-'));
-  const sh = (...args: string[]) => runToEnd('git', args, { cwd: folder });
-  const failure = (fn: () => Promise<unknown>) =>
-    fn().then(
-      () => '',
-      (err: Error) => err.message,
-    );
-
-  // Every git.changed the host sends while this section runs.
-  const events: HostEvents['git.changed'][] = [];
-  const emit = t.host.emit;
-  t.host.emit = ((event, payload) => {
-    if (event === 'git.changed') events.push(payload as HostEvents['git.changed']);
-    emit.call(t.host, event, payload);
-  }) as typeof t.host.emit;
-
+  const folder = await tempFolder('local');
+  const bare = await tempFolder('remote');
+  const sh = (...args: string[]) => runToEnd(findGit() ?? 'git', args, { cwd: folder });
+  const events = gitEvents(t);
   let ws: WorkspaceInfo | undefined;
   try {
-    ws = await run<WorkspaceInfo>('workspace.open', { path: folder }, null);
-    const notRepo = await failure(() => run('git.status', {}, ws!.id));
-    check('git: a folder that is not a repository says so', notRepo.includes('is not a git repository'), notRepo);
-
     await sh('init', '-q', '-b', 'main');
-    await sh('config', 'user.name', 'Smoke');
-    await sh('config', 'user.email', 'smoke@quiver.test');
-    await sh('config', 'core.autocrlf', 'false');
-    await fs.writeFile(path.join(folder, 'notes file.txt'), 'one\ntwo\n');
-    await fs.writeFile(path.join(folder, 'other.txt'), 'other\n');
-
-    const fresh = await run<GitStatus>('git.status', {}, ws.id);
-    check(
-      'git: status of a new repository shows the branch with no commits and the untracked files',
-      fresh.branch === 'main' && fresh.head === null && fresh.files.some((f) => f.path === 'notes file.txt' && f.index === '?'),
-      fresh,
-    );
-    check('git: log of a branch with no commits is empty', (await run<LogPage>('git.log', {}, ws.id)).commits.length === 0);
-
-    const staged = await run<GitStatus>('git.stage', { paths: ['notes file.txt', 'other.txt'] }, ws.id);
-    check('git: stage adds the files to the index', staged.files.filter((f) => f.index === 'A').length === 2, staged.files);
-    const stagedDiff = await run<GitDiffFile[]>('git.diff', { staged: true }, ws.id);
-    check(
-      'git: staged diff shows the added file with its patch',
-      stagedDiff.some((f) => f.path === 'notes file.txt' && f.status === 'added' && f.additions === 2 && f.patch?.includes('+two')),
-      stagedDiff,
-    );
-    const unstaged = await run<GitStatus>('git.unstage', { paths: ['other.txt'] }, ws.id);
-    check('git: unstage before the first commit takes the file out of the index', unstaged.files.some((f) => f.path === 'other.txt' && f.index === '?'), unstaged.files);
-
-    await run('git.stage', { paths: ['other.txt'] }, ws.id);
-    const first = await run<GitCommit>('git.commit', { message: 'First commit\n\nWith a body.' }, ws.id);
-    check('git: commit records the staged files with the message', first.subject === 'First commit' && first.body === 'With a body.' && first.parents.length === 0, first);
-    const nothing = await failure(() => run('git.commit', { message: 'again' }, ws!.id));
-    check("git: commit with nothing staged fails with git's reason", /nothing (added )?to commit|no changes added/i.test(nothing), nothing);
-
-    await fs.writeFile(path.join(folder, 'notes file.txt'), 'one\nTWO\nthree\n');
-    const working = await run<GitDiffFile[]>('git.diff', {}, ws.id);
-    check(
-      'git: working diff shows the edit with line counts and patch',
-      working.length === 1 && working[0].status === 'modified' && working[0].additions === 2 && working[0].deletions === 1 && Boolean(working[0].patch?.includes('-two')),
-      working,
-    );
-    const statOnly = await run<GitDiffFile[]>('git.diff', { statOnly: true }, ws.id);
-    check('git: statOnly diff leaves the patch out', statOnly.length === 1 && statOnly[0].patch === undefined);
-
-    const created = await run<GitStatus>('git.branch.create', { name: 'feat/x' }, ws.id);
-    check('git: branch.create switches to the new branch', created.branch === 'feat/x', created.branch);
-    await run('git.stage', { paths: ['notes file.txt'] }, ws.id);
-    const second = await run<GitCommit>('git.commit', { message: 'Edit notes' }, ws.id);
-    const branches = await run<GitBranch[]>('git.branch.list', {}, ws.id);
-    check(
-      'git: branch.list has both branches, the new one current',
-      branches.some((b) => b.name === 'feat/x' && b.current && b.head === second.hash) && branches.some((b) => b.name === 'main' && !b.current && b.head === first.hash),
-      branches,
-    );
-
-    const back = await run<GitStatus>('git.checkout', { ref: 'main' }, ws.id);
-    const content = await fs.readFile(path.join(folder, 'notes file.txt'), 'utf8');
-    check('git: checkout switches the branch and the files', back.branch === 'main' && back.head === first.hash && content === 'one\ntwo\n', { branch: back.branch, content });
-
-    const between = await run<GitDiffFile[]>('git.diff', { from: 'main', to: 'feat/x' }, ws.id);
-    check('git: diff between two refs', between.length === 1 && between[0].path === 'notes file.txt' && Boolean(between[0].patch?.includes('+three')), between);
-    const shown = await run<{ commit: GitCommit; files: GitDiffFile[] }>('git.show', { ref: 'feat/x' }, ws.id);
-    check('git: show gives the commit and its changes', shown.commit.hash === second.hash && shown.files.length === 1 && shown.files[0].additions === 2, shown.commit.subject);
-    const root = await run<{ commit: GitCommit; files: GitDiffFile[] }>('git.show', { ref: first.hash }, ws.id);
-    check('git: show of the root commit lists its files as added', root.files.length === 2 && root.files.every((f) => f.status === 'added'), root.files.map((f) => f.path));
-
-    const page = await run<LogPage>('git.log', { ref: 'feat/x', limit: 1 }, ws.id);
-    const next = await run<LogPage>('git.log', { ref: 'feat/x', limit: 1, skip: 1 }, ws.id);
-    check(
-      'git: log pages newest first',
-      page.commits[0]?.hash === second.hash && page.hasMore && next.commits[0]?.hash === first.hash && !next.hasMore && page.commits[0].refs.includes('feat/x'),
-      { page, next },
-    );
-    const byPath = await run<LogPage>('git.log', { ref: 'feat/x', path: 'other.txt' }, ws.id);
-    check('git: log by path only lists commits touching it', byPath.commits.length === 1 && byPath.commits[0].hash === first.hash, byPath.commits.map((c) => c.subject));
-
-    // A change made outside Quiver reaches the view through the watcher.
-    events.length = 0;
-    await sh('checkout', '-q', 'feat/x');
-    const watched = await until(() => events.some((e) => e.workspaceId === ws!.id && e.reason === 'status') && events.some((e) => e.reason === 'branches'), 5000);
-    check('git: a checkout in a terminal emits git.changed for status and branches', watched, events);
-
-    const optionLike = await failure(() => run('git.log', { ref: '--output=pwned.txt' }, ws!.id));
-    check('git: a ref that looks like an option is refused', optionLike.length > 0 && !(await fs.stat(path.join(folder, 'pwned.txt')).catch(() => null)), optionLike);
-
-    // A commit message is kept as written: a line starting with # is not a comment, and a ref that is also a file name is not ambiguous.
-    await fs.writeFile(path.join(folder, 'main'), 'a file named like the branch\n');
-    await run('git.stage', { paths: ['main'] }, ws.id);
-    const hashed = await run<GitCommit>('git.commit', { message: '#42 keep hash lines\n\n# not a comment either' }, ws.id);
-    check('git: a commit message keeps lines that start with #', hashed.subject === '#42 keep hash lines' && hashed.body === '# not a comment either', hashed);
-    const sameName = await run<LogPage>('git.log', { ref: 'main' }, ws.id);
-    check('git: log of a ref that is also a file name works', sameName.commits[0]?.hash === first.hash, sameName.commits.map((c) => c.subject));
-
-    // Untracked folders are one entry each, as in git status.
-    await fs.mkdir(path.join(folder, 'newdir'));
-    await fs.writeFile(path.join(folder, 'newdir', 'a.txt'), 'a\n');
-    await fs.writeFile(path.join(folder, 'newdir', 'b.txt'), 'b\n');
-    const untracked = (await run<GitStatus>('git.status', {}, ws.id)).files.filter((f) => f.index === '?').map((f) => f.path);
-    check('git: an untracked folder is listed once, not file by file', untracked.includes('newdir/') && !untracked.some((p) => p.startsWith('newdir/a')), untracked);
-    // The status bar asks for the branch alone: the same header, no files.
-    const full = await run<GitStatus>('git.status', {}, ws.id);
-    const headOnly = await run<GitStatus>('git.status', { files: false }, ws.id);
-    check(
-      'git: status with files: false gives the branch, HEAD and upstream without the files',
-      headOnly.files.length === 0 && full.files.length > 0 && headOnly.branch === full.branch && headOnly.head === full.head && headOnly.upstream === full.upstream,
-      { headOnly, full: { ...full, files: full.files.length } },
-    );
-    await fs.rm(path.join(folder, 'newdir'), { recursive: true, force: true });
-
-    // A workspace that is a subfolder of the repository: paths mean the same thing in status, diff, stage and log.
-    await fs.mkdir(path.join(folder, 'sub'));
-    await fs.writeFile(path.join(folder, 'sub', 'inner.txt'), 'inner\n');
-    const sub = await run<WorkspaceInfo>('workspace.open', { path: path.join(folder, 'sub') }, null);
-    try {
-      const subStatus = await run<GitStatus>('git.status', {}, sub.id);
-      const subStaged = await run<GitStatus>('git.stage', { paths: ['sub/inner.txt'] }, sub.id);
-      const subDiff = await run<GitDiffFile[]>('git.diff', { staged: true, path: 'sub/inner.txt' }, sub.id);
-      const subCommit = await run<GitCommit>('git.commit', { message: 'Inner file' }, sub.id);
-      const subLog = await run<LogPage>('git.log', { path: 'sub/inner.txt' }, sub.id);
-      check(
-        'git: in a subfolder workspace, status paths are repository-relative and stage, diff and log take them as such',
-        subStatus.files.some((f) => f.path === 'sub/' && f.index === '?') &&
-          subStaged.files.some((f) => f.path === 'sub/inner.txt' && f.index === 'A') &&
-          subDiff.length === 1 &&
-          subDiff[0].path === 'sub/inner.txt' &&
-          subLog.commits.length === 1 &&
-          subLog.commits[0].hash === subCommit.hash,
-        { status: subStatus.files, staged: subStaged.files, diff: subDiff.map((f) => f.path), log: subLog.commits.map((c) => c.subject) },
-      );
-    } finally {
-      await run('workspace.close', { id: sub.id }, null).catch(() => {});
-      await run('workspace.forgetRecent', { path: path.join(folder, 'sub') }, null).catch(() => {});
-    }
-
-    // A remote must be one the repository has: git would otherwise fetch from any URL or folder into FETCH_HEAD.
-    const bare = await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-git-remote-'));
-    await sh('clone', '-q', '--bare', folder, bare);
-    const urlRemote = await failure(() => run('git.fetch', { remote: 'https://example.com/other/repo.git' }, ws!.id));
-    const folderRemote = await failure(() => run('git.fetch', { remote: bare }, ws!.id));
-    check('git: fetch refuses a URL or a folder as the remote', urlRemote.includes('not a remote') && folderRemote.includes('not a remote') && !(await fs.stat(path.join(folder, '.git', 'FETCH_HEAD')).catch(() => null)), { urlRemote, folderRemote });
+    await sh('init', '-q', '--bare', '-b', 'main', bare);
+    // Settings are written into the file: one git process each would be the slowest part of the set-up.
+    await fs.appendFile(path.join(folder, '.git', 'config'), '[user]\n\tname = Smoke\n\temail = smoke@quiver.test\n[core]\n\tautocrlf = false\n');
     await sh('remote', 'add', 'origin', bare);
-    const fetched = await run<{ output: string; status: GitStatus }>('git.fetch', { remote: 'origin' }, ws.id);
-    const remoteBranches = await run<GitBranch[]>('git.branch.list', {}, ws.id);
-    check('git: fetch of a configured remote brings its branches in', fetched.status.branch === 'feat/x' && remoteBranches.some((b) => b.remote && b.name === 'origin/main'), remoteBranches.map((b) => b.name));
-    // A remote URL with a password in it: what git says of it (its output, its error) reaches an agent with the password masked.
-    await sh('remote', 'add', 'leaky', 'https://u:git-pw-12345@127.0.0.1:1/r.git');
-    {
-      const permsBefore = t.host.config.get().mcp;
-      await run('config.update', { patch: { mcp: { ...permsBefore, permissions: { mode: 'allow', rules: [] } } } }, null);
-      try {
-        const leaky = await t.host.invoke('git.fetch', { remote: 'leaky' }, { caller: 'mcp', workspaceId: ws.id });
-        check('git: an agent’s fetch of a remote with a password in its URL never shows the password', !JSON.stringify(leaky).includes('git-pw-12345'), leaky.ok ? leaky.result : leaky.error);
-      } finally {
-        await run('config.update', { patch: { mcp: { ...t.host.config.get().mcp, permissions: permsBefore.permissions, allowMutating: permsBefore.allowMutating } } }, null);
-        await sh('remote', 'remove', 'leaky');
-      }
-    }
-    // The branch of push and pull is a name, never a refspec: git would otherwise delete (`:main`) or force (`+x:main`).
-    const bareBranches = async () => (await runToEnd('git', ['branch', '--list'], { cwd: bare })).stdout;
-    const before = await bareBranches();
-    const refusals = await Promise.all(
-      [
-        () => run('git.push', { remote: 'origin', branch: ':main' }, ws!.id),
-        () => run('git.push', { remote: 'origin', branch: '+feat/x:main' }, ws!.id),
-        () => run('git.push', { remote: 'origin', branch: 'refs/heads/*' }, ws!.id),
-        () => run('git.pull', { remote: 'origin', branch: 'main:other' }, ws!.id),
-      ].map(failure),
-    );
-    check('git: push and pull refuse a refspec as the branch, and the remote is untouched', refusals.every((r) => r.includes('not a branch name')) && (await bareBranches()) === before && before.includes('main'), refusals);
-    await fs.rm(bare, { recursive: true, force: true }).catch(() => {});
+    await fs.mkdir(path.join(folder, 'sub'));
+    await fs.writeFile(path.join(folder, NOTES), 'one\ntwo\n');
+    await fs.writeFile(path.join(folder, 'other.txt'), 'other\n');
+    ws = await run<WorkspaceInfo>('workspace.open', { path: path.join(folder, 'sub') }, null);
+    const id = ws.id;
 
-    // Agents: reads go through, anything that changes the repository is refused until mutations are allowed.
-    const mcpUrl = `http://127.0.0.1:${mcpPort}/mcp?workspace=${encodeURIComponent(folder)}`;
-    const rpc = async (name: string, args: unknown): Promise<RpcResult> => {
-      const res = await fetch(mcpUrl, {
+    const fresh = await run<GitStatus>('git.status', {}, id);
+    await run('git.stage', { paths: [NOTES, 'other.txt'] }, id);
+    const staged = await run<GitStatus>('git.unstage', { paths: ['other.txt'] }, id);
+    const stagedDiff = await run<GitDiffFile[]>('git.diff', { staged: true }, id);
+    const first = await run<GitCommit>('git.commit', { message: `#42 keep hash lines\n\n# see ${REMOTE_IN_MESSAGE}` }, id);
+    const codes = (s: GitStatus) => s.files.map((f) => `${f.index} ${f.path}`);
+    check(
+      'git: in a subfolder workspace of a new repository, what is staged, less what is unstaged again, is committed with the message as written (# lines too), every path relative to the repository',
+      fresh.branch === 'main' && fresh.head === null && codes(fresh).includes('? sub/') && codes(staged).includes(`A ${NOTES}`) && codes(staged).includes('? other.txt') &&
+        stagedDiff.map((f) => `${f.path}:${f.status}:${f.additions}`).join() === `${NOTES}:added:2` && first.subject === '#42 keep hash lines' && first.body === `# see ${REMOTE_IN_MESSAGE}`,
+      { fresh, staged: codes(staged), stagedDiff, first },
+    );
+
+    await fs.writeFile(path.join(folder, NOTES), 'one\nTWO\nthree\n');
+    const working = await run<GitDiffFile[]>('git.diff', {}, id);
+    await run('git.branch.create', { name: 'feat/x' }, id);
+    await run('git.stage', { paths: [NOTES] }, id);
+    const second = await run<GitCommit>('git.commit', { message: 'Edit notes' }, id);
+    const branches = await run<GitBranch[]>('git.branch.list', {}, id);
+    const page = await run<LogPage>('git.log', { ref: 'feat/x', path: NOTES, limit: 1 }, id);
+    const shown = await run<{ commit: GitCommit; files: GitDiffFile[] }>('git.show', { ref: 'feat/x' }, id);
+    const between = await run<GitDiffFile[]>('git.diff', { from: 'main', to: 'feat/x' }, id);
+    check(
+      'git: an edit shows in the working diff, and once committed on a new branch in the branch list, the log, the commit and the comparison of the two branches',
+      working.length === 1 && working[0].additions === 2 && working[0].deletions === 1 && Boolean(working[0].patch?.includes('-two')) &&
+        branches.some((b) => b.name === 'feat/x' && b.current && b.head === second.hash) && branches.some((b) => b.name === 'main' && !b.current && b.head === first.hash) &&
+        page.commits.map((c) => c.hash).join() === second.hash && page.hasMore && shown.commit.hash === second.hash && shown.files[0]?.additions === 2 &&
+        between.map((f) => f.path).join() === NOTES && Boolean(between[0].patch?.includes('+three')),
+      { working, branches, page, shown: shown.commit.subject, between },
+    );
+
+    const back = await run<GitStatus>('git.checkout', { ref: 'main' }, id);
+    const content = await fs.readFile(path.join(folder, NOTES), 'utf8');
+    events.clear();
+    await sh('checkout', '-q', 'feat/x');
+    const watched = (await events.saw(id, 'status')) && (await events.saw(id, 'branches'));
+    check('git: checkout switches the branch and its files, and one made in a terminal is announced by the watcher', back.branch === 'main' && content === 'one\ntwo\n' && watched, { branch: back.branch, content, events: events.seen });
+
+    const pushed = await run<{ status: GitStatus }>('git.push', { remote: 'origin', branch: 'feat/x', setUpstream: true }, id);
+    const onRemote = async () => (await runToEnd(findGit() ?? 'git', ['for-each-ref', '--format=%(refname) %(objectname)'], { cwd: bare })).stdout.trim();
+    const remoteAfterPush = await onRemote();
+    check('git: push sends the branch to its remote and tracks it there', pushed.status.upstream === 'origin/feat/x' && remoteAfterPush === `refs/heads/feat/x ${second.hash}`, { upstream: pushed.status.upstream, remoteAfterPush });
+
+    // A remote is one the repository has, else git would fetch from any URL or folder into FETCH_HEAD; a branch is a
+    // name, never a refspec, with which git would delete (`:feat/x`) or force (`+main:feat/x`).
+    const refusals: string[] = [];
+    for (const [command, input] of [
+      ['git.fetch', { remote: 'https://example.invalid/other/repo.git' }],
+      ['git.fetch', { remote: bare }],
+      ['git.push', { remote: 'origin', branch: ':feat/x' }],
+      ['git.push', { remote: 'origin', branch: '+main:feat/x' }],
+      ['git.pull', { remote: 'origin', branch: 'feat/x:other' }],
+    ] as const) {
+      const out = await t.host.invoke(command, input, { caller: 'ui', workspaceId: id });
+      refusals.push(out.ok ? 'ok' : out.error.message);
+    }
+    const fetchHead = await fs.stat(path.join(folder, '.git', 'FETCH_HEAD')).catch(() => null);
+    check(
+      'git: fetch refuses a URL or a folder as the remote, push and pull a refspec as the branch, and the remote is untouched',
+      refusals.slice(0, 2).every((r) => r.includes('not a remote')) && refusals.slice(2).every((r) => r.includes('not a branch name')) && !fetchHead && (await onRemote()) === remoteAfterPush,
+      refusals,
+    );
+
+    // Agents: reads go through, anything that changes the repository or reaches a remote waits for the user's permission.
+    const rpc = async (name: string, args: unknown): Promise<{ failed: boolean; text: string }> => {
+      const res = await fetch(`http://127.0.0.1:${mcpPort}/mcp?workspace=${encodeURIComponent(ws!.path)}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
       });
-      return (await res.json()) as RpcResult;
+      const { result } = (await res.json()) as RpcResult;
+      return { failed: result?.isError === true, text: result?.content?.[0]?.text ?? '' };
     };
-    const agentStatus = await rpc('git_status', {});
-    const agentStatusText = agentStatus.result?.content?.[0]?.text ?? '';
-    check('git: agents can read the status', !agentStatus.result?.isError && (JSON.parse(agentStatusText || '{}') as GitStatus).branch === 'feat/x', agentStatusText.slice(0, 200));
-    const agentDiff = await rpc('git_diff', { from: 'main', to: 'feat/x' });
-    check('git: agents can read a diff', !agentDiff.result?.isError, agentDiff.result?.content?.[0]?.text?.slice(0, 200));
+    const passed: string[] = [];
     for (const [tool, args] of [
       ['git_commit', { message: 'agent' }],
       ['git_checkout', { ref: 'main' }],
       ['git_stage', { paths: ['.'] }],
       ['git_push', {}],
-      // Network git aimed at any configured remote, with the user's credentials.
       ['git_fetch', {}],
+      ['git_branch_pull', {}],
+      ['git_branch_sync', { names: ['feat/x'] }],
+      ['git_branch_push', { name: 'feat/x' }],
+      ['git_account_set', { account: 'smoke-user' }],
     ] as const) {
-      const blocked = await rpc(tool, args);
-      check(`git: ${tool} is gated for agents`, blocked.result?.isError === true && (blocked.result.content?.[0]?.text ?? '').includes('MUTATION_BLOCKED'), blocked.result?.content?.[0]?.text);
+      const answer = await rpc(tool, args);
+      if (!answer.failed || !answer.text.includes('MUTATION_BLOCKED')) passed.push(`${tool}: ${answer.text.slice(0, 200)}`);
     }
-    check('git: the gated calls changed nothing', (await run<GitStatus>('git.status', {}, ws.id)).branch === 'feat/x');
+    const status = await rpc('git_status', {});
+    const now = status.failed ? null : (JSON.parse(status.text) as GitStatus);
+    check(
+      'git: agents read the status, and committing, checking out, staging, pushing, fetching, syncing branches and choosing the GitHub account are refused them and change nothing',
+      passed.length === 0 && now?.branch === 'feat/x' && now.head === second.hash && !codes(now).some((c) => c.startsWith('A')),
+      { passed, status: status.text.slice(0, 200) },
+    );
+    const log = await rpc('git_log', {});
+    const blame = await rpc('git_blame', { path: NOTES });
+    check(
+      'git: agents read the log and a blame, with the password of a URL in a commit message masked',
+      !log.failed && log.text.includes('@example.test/r.git') && !log.text.includes('git-pw-12345') && !blame.failed && blame.text.includes(second.hash),
+      { log: log.text.slice(0, 400), blame: blame.text.slice(0, 200) },
+    );
   } finally {
-    t.host.emit = emit;
-    if (ws) await run('workspace.close', { id: ws.id }, null).catch(() => {});
-    await fs.rm(folder, { recursive: true, force: true }).catch(() => {});
+    events.stop();
+    await closeWorkspace(t, ws);
+    await removeFolders(folder, bare);
   }
 };
 

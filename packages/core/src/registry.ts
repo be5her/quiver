@@ -43,6 +43,8 @@ interface Registered {
 export class CommandRegistry {
   private readonly commands = new Map<string, Registered>();
   private readonly modules = new Map<string, ModuleMain>();
+  /** What `list` says about each command, worked out once: a command does not change after it is registered. */
+  private readonly metas = new Map<string, CommandMeta>();
 
   register(moduleId: string, command: CommandDefinition): void {
     if (this.commands.has(command.id)) {
@@ -69,17 +71,26 @@ export class CommandRegistry {
   }
 
   list(): CommandMeta[] {
-    return [...this.commands.values()].map(({ module, command }) => ({
-      id: command.id,
-      module,
-      title: command.title,
-      description: command.description,
-      scope: command.scope,
-      mutating: Boolean(command.mutating),
-      conditional: typeof command.mutating === 'function',
-      hidden: Boolean(command.hidden),
-      noInput: command.input.safeParse({}).success,
-    }));
+    return [...this.commands.values()].map((entry) => ({ ...this.metaOf(entry) }));
+  }
+
+  private metaOf({ module, command }: Registered): CommandMeta {
+    let meta = this.metas.get(command.id);
+    if (!meta) {
+      meta = {
+        id: command.id,
+        module,
+        title: command.title,
+        description: command.description,
+        scope: command.scope,
+        mutating: Boolean(command.mutating),
+        conditional: typeof command.mutating === 'function',
+        hidden: Boolean(command.hidden),
+        noInput: command.input.safeParse({}).success,
+      };
+      this.metas.set(command.id, meta);
+    }
+    return meta;
   }
 
   /** The commands that declare actions, for agent rules (`db.query.run#ddl`). Hidden commands are left out. */

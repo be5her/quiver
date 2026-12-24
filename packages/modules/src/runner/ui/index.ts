@@ -2,11 +2,8 @@ import { inject, untracked } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { SquareTerminal } from 'lucide';
 import { RunnerActions } from './runner-actions';
-import { RunnerSidebar } from './runner-sidebar';
 import { RunnerStatusItem } from './runner-status-item';
 import { ScriptActions } from './script-actions';
-import { RunnerScriptTab } from './script-tab';
-import { RunnerTaskTab } from './task-tab';
 
 export const runnerModuleUI = defineModuleUI({
   id: 'runner',
@@ -14,13 +11,13 @@ export const runnerModuleUI = defineModuleUI({
   icon: SquareTerminal,
   order: 45,
   availability: 'workspace',
-  sidebar: RunnerSidebar,
+  sidebar: () => import('./runner-sidebar').then((m) => m.RunnerSidebar),
   statusItems: [RunnerStatusItem],
   // Running processes stay in sight while the Runner is hidden: an agent may have started them.
   statusItemsWhenHidden: true,
   tabs: {
-    'runner.task': RunnerTaskTab,
-    'runner.script': RunnerScriptTab,
+    'runner.task': () => import('./task-tab').then((m) => m.RunnerTaskTab),
+    'runner.script': () => import('./script-tab').then((m) => m.RunnerScriptTab),
   },
   actions: () => {
     const runner = inject(RunnerActions);

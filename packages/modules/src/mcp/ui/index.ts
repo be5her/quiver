@@ -3,9 +3,6 @@ import { AppState, defineModuleUI } from '@quiver/ui';
 import { Plug } from 'lucide';
 import { McpActions } from './mcp-actions';
 import { McpRecording, RECORDER_TAB } from './mcp-recording';
-import { McpSidebar } from './mcp-sidebar';
-import { McpRecorderTab } from './recorder-tab';
-import { McpServerTab } from './server-tab';
 
 export const mcpModuleUI = defineModuleUI({
   id: 'mcp',
@@ -13,10 +10,10 @@ export const mcpModuleUI = defineModuleUI({
   icon: Plug,
   order: 40,
   availability: 'workspace',
-  sidebar: McpSidebar,
+  sidebar: () => import('./mcp-sidebar').then((m) => m.McpSidebar),
   tabs: {
-    'mcp.server': McpServerTab,
-    [RECORDER_TAB]: McpRecorderTab,
+    'mcp.server': () => import('./server-tab').then((m) => m.McpServerTab),
+    [RECORDER_TAB]: () => import('./recorder-tab').then((m) => m.McpRecorderTab),
   },
   actions: () => {
     const mcp = inject(McpActions);

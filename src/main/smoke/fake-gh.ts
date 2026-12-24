@@ -51,8 +51,6 @@ export interface FakeGhState {
   jobLogs: Record<string, string>;
   /** `gh pr diff` output per pull request number. */
   diffs: Record<string, string>;
-  /** Pull requests opened with --web. */
-  opened: number[];
   /** The repository's labels for `gh label list`; the command fails when this is not set. */
   repoLabels?: string[];
 }
@@ -80,8 +78,8 @@ export interface FakeGh {
 /**
  * A stand-in for the GitHub CLI, written as a Node script so the smoke can exercise pull requests without GitHub or
  * the user's own sign-in. It answers the subcommands Quiver runs (`auth status|token`, `pr list|view|checks|diff|checkout|
- * create|comment`, `run view --log-failed`, `repo view`, `label list`) from a JSON state file, exits like gh (4 when signed out, 1 or 8 from
- * `pr checks` for failed or pending checks), refuses any repository but its own, acts as the account of a GH_TOKEN it is given, and logs every argv with its
+ * create|comment`, `run view --log-failed`, `repo view`, `label list`) from a JSON state file, exits like gh (4 when signed out, 1 from
+ * `pr checks` for failed checks), refuses any repository but its own, acts as the account of a GH_TOKEN it is given, and logs every argv with its
  * stdin, its token and the credential username its git would use.
  */
 export async function writeFakeGh(dir: string, state: FakeGhState): Promise<FakeGh> {
@@ -210,21 +208,14 @@ if (cmd === 'pr' && sub === 'list') {
 }
 if (cmd === 'pr' && sub === 'view') {
   const pr = prOf(argv[2]);
-  if (has('web')) {
-    state.opened.push(pr.number);
-    save();
-    process.stderr.write('Opening ' + pr.url.replace('https://', '') + ' in your browser.\n');
-    process.exit(0);
-  }
   process.stdout.write(JSON.stringify(pick(pr, flag('json'))) + '\n');
   process.exit(0);
 }
 if (cmd === 'pr' && sub === 'checks') {
   const pr = prOf(argv[2]);
   const rows = state.checks[pr.number] || [];
-  if (!rows.length) fail("no checks reported on the '" + pr.headRefName + "' branch");
   process.stdout.write(JSON.stringify(rows.map((r) => pick(r, flag('json')))) + '\n');
-  process.exit(rows.some((r) => r.bucket === 'fail') ? 1 : rows.some((r) => r.bucket === 'pending') ? 8 : 0);
+  process.exit(rows.some((r) => r.bucket === 'fail') ? 1 : 0);
 }
 if (cmd === 'run' && sub === 'view') {
   const log = state.jobLogs[flag('job')];

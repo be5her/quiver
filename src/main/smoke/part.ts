@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs';
+import type { Server } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -43,7 +44,12 @@ export interface UiContext {
   win: BrowserWindow;
   /** Run code in the renderer and get its result. */
   js: (code: string) => Promise<unknown>;
+  /** Wait until the app has settled after the last action (see settle.ts), at most `ms`. */
   wait: (ms: number) => Promise<void>;
+  /** Wait until this expression is truthy in the page, however busy the machine is; resolves to whether it became so. */
+  see: (expression: string) => Promise<boolean>;
+  /** Sleep for exactly `ms`; for what nothing in the app announces. */
+  pause: (ms: number) => Promise<void>;
   /** Capture the window into `<QUIVER_SMOKE_SHOTS>/<name>.png`. */
   shot: (name: string) => Promise<void>;
 }
@@ -65,6 +71,8 @@ export interface SmokePart {
   summary: string;
   /** The host checks; runs first. */
   run: (t: SmokeContext) => Promise<PartHooks | void>;
+  /** The part's sections by name, when each can run without the others: `npm run smoke -- <part>/<section>`. */
+  sections?: Record<string, SmokeSection>;
 }
 
 export function definePart(part: SmokePart): SmokePart {
@@ -74,18 +82,39 @@ export function definePart(part: SmokePart): SmokePart {
 /** One file of a part split across files, so parallel work on a module touches different files. */
 export type SmokeSection = (t: SmokeContext) => Promise<PartHooks | void>;
 
+/** A part of independent sections, in this order: each makes what it needs, so the runner may give them to different processes. */
+export function defineSections(part: Omit<SmokePart, 'run'> & { sections: Record<string, SmokeSection> }): SmokePart {
+  return { ...part, run: (t) => runSections(t, part.name, part.sections) };
+}
+
+/** The section running now, for the report of what failed. */
+export const running: { section: string | null } = { section: null };
+
+/** How long each section (`git/sync`) took so far, all phases together. */
+export const sectionMs = new Map<string, number>();
+
 /** Run a part's sections in order and chain their hooks, each phase in the same order. */
-export async function runSections(t: SmokeContext, sections: SmokeSection[]): Promise<PartHooks> {
-  const all: PartHooks[] = [];
-  for (const section of sections) {
-    const hooks = await section(t);
-    if (hooks) all.push(hooks);
+export async function runSections(t: SmokeContext, part: string, sections: Record<string, SmokeSection>): Promise<PartHooks> {
+  const timed = async <T>(section: string, work: () => Promise<T>): Promise<T> => {
+    const began = Date.now();
+    const name = `${part}/${section}`;
+    running.section = name;
+    try {
+      return await work();
+    } finally {
+      sectionMs.set(name, (sectionMs.get(name) ?? 0) + Date.now() - began);
+    }
+  };
+  const all: { section: string; hooks: PartHooks }[] = [];
+  for (const [section, run] of Object.entries(sections)) {
+    const hooks = await timed(section, async () => run(t));
+    if (hooks) all.push({ section, hooks });
   }
   const chain = <K extends keyof PartHooks>(key: K): PartHooks[K] | undefined => {
-    const fns = all.map((h) => h[key]).filter((f): f is NonNullable<PartHooks[K]> => Boolean(f));
+    const fns = all.flatMap(({ section, hooks }) => (hooks[key] ? [{ section, fn: hooks[key] as (arg: never) => Promise<void> }] : []));
     if (!fns.length) return undefined;
     return (async (arg: never) => {
-      for (const fn of fns) await (fn as (a: never) => Promise<void>)(arg);
+      for (const { section, fn } of fns) await timed(section, async () => fn(arg));
     }) as PartHooks[K];
   };
   return { renderer: chain('renderer'), ui: chain('ui'), after: chain('after') };
@@ -102,6 +131,14 @@ export function freePort(): Promise<number> {
   });
 }
 
+/** Close a server at once: `close` alone waits up to 5 seconds for the connections a client keeps alive. */
+export function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+}
+
 export function processAlive(pid: number | undefined): boolean {
   if (!pid) return false;
   try {
@@ -112,9 +149,15 @@ export function processAlive(pid: number | undefined): boolean {
   }
 }
 
-/** Poll until the predicate holds or the time is up; resolves to whether it held. */
-export async function until(predicate: () => boolean | Promise<boolean>, ms: number): Promise<boolean> {
-  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (await predicate()) return true;
+/**
+ * The least a wait for something that is meant to happen lasts before it counts as failed. A busy machine can take
+ * seconds to start one process, and a wait that succeeds returns at once, so patience only costs time in a failing run.
+ */
+const PATIENCE_MS = 60_000;
+
+/** Poll until the predicate holds, for `ms` or PATIENCE_MS, whichever is longer; resolves to whether it held. Not for checking that something does not happen. */
+export async function until(predicate: () => boolean | Promise<boolean>, ms = PATIENCE_MS): Promise<boolean> {
+  for (const end = Date.now() + Math.max(ms, PATIENCE_MS); Date.now() < end; await new Promise((r) => setTimeout(r, 50))) if (await predicate()) return true;
   return Boolean(await predicate());
 }
 
@@ -141,6 +184,8 @@ export async function scratchProject(t: SmokeContext, name: string) {
       await close();
       open = await t.run<WorkspaceInfo>('workspace.open', { path: folder }, null);
       opened.add(open.path);
+      // What connects by itself does so behind the open.
+      await t.host.workspaces.whenOpened(open.id);
       return open;
     },
     async asAgent(id: string, input: unknown): Promise<{ ok: boolean; error?: string }> {

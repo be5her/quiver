@@ -5,7 +5,7 @@ type Value = { type: 'string'; value: string } | { type: 'hash'; value: Map<stri
 
 /**
  * A tiny in-process RESP server that speaks enough Redis for the smoke test:
- * connection handshake, INFO, SCAN/TYPE/TTL, strings, hashes, lists, sets, sorted sets, expiry, rename and DEL.
+ * connection handshake, INFO, SCAN/TYPE/TTL, SET and DEL, and reading strings, hashes, lists, sets and sorted sets.
  * It exists so the Redis driver is exercised end to end without a Redis binary.
  */
 /** A Redis glob (`*`, `?`, `[…]` with `^` and ranges, a backslash escaping the next character) as a regular expression. */
@@ -140,89 +140,6 @@ export function startFakeRedis(options: { tls?: { key: Buffer; cert: Buffer } } 
         else if (!options.includes('KEEPTTL')) expires.delete(key);
         return enc.simple('OK');
       }
-      case 'EXPIRE':
-        if (!data.has(key)) return enc.int(0);
-        expires.set(key, Date.now() + Number(argv[2]) * 1000);
-        return enc.int(1);
-      case 'PERSIST':
-        return enc.int(expires.delete(key) ? 1 : 0);
-      case 'RENAME': {
-        if (!entry) return enc.error('no such key');
-        data.delete(key);
-        data.set(argv[2], entry);
-        const at = expires.get(key);
-        expires.delete(key);
-        if (at !== undefined) expires.set(argv[2], at);
-        return enc.simple('OK');
-      }
-      case 'HGET':
-        return enc.bulk(entry?.type === 'hash' ? (entry.value.get(argv[2]) ?? null) : null);
-      case 'HDEL': {
-        if (entry?.type !== 'hash') return enc.int(0);
-        let n = 0;
-        for (const f of argv.slice(2)) if (entry.value.delete(f)) n++;
-        return enc.int(n);
-      }
-      case 'SADD': {
-        const set = entry?.type === 'set' ? entry : { type: 'set' as const, value: new Set<string>() };
-        let n = 0;
-        for (const m of argv.slice(2)) {
-          if (!set.value.has(m)) n++;
-          set.value.add(m);
-        }
-        data.set(key, set);
-        return enc.int(n);
-      }
-      case 'SREM': {
-        if (entry?.type !== 'set') return enc.int(0);
-        let n = 0;
-        for (const m of argv.slice(2)) if (entry.value.delete(m)) n++;
-        return enc.int(n);
-      }
-      case 'ZADD': {
-        const zset = entry?.type === 'zset' ? entry : { type: 'zset' as const, value: new Map<string, number>() };
-        let n = 0;
-        for (let i = 2; i + 1 < argv.length; i += 2) {
-          if (!zset.value.has(argv[i + 1])) n++;
-          zset.value.set(argv[i + 1], Number(argv[i]));
-        }
-        data.set(key, zset);
-        return enc.int(n);
-      }
-      case 'ZREM': {
-        if (entry?.type !== 'zset') return enc.int(0);
-        let n = 0;
-        for (const m of argv.slice(2)) if (entry.value.delete(m)) n++;
-        return enc.int(n);
-      }
-      case 'RPUSH':
-      case 'LPUSH': {
-        const list = entry?.type === 'list' ? entry : { type: 'list' as const, value: [] as string[] };
-        if (cmd === 'RPUSH') list.value.push(...argv.slice(2));
-        else list.value.unshift(...argv.slice(2).reverse());
-        data.set(key, list);
-        return enc.int(list.value.length);
-      }
-      case 'LSET': {
-        if (entry?.type !== 'list') return enc.error('no such key');
-        const index = Number(argv[2]);
-        const at = index < 0 ? entry.value.length + index : index;
-        if (at < 0 || at >= entry.value.length) return enc.error('index out of range');
-        entry.value[at] = argv[3];
-        return enc.simple('OK');
-      }
-      case 'LREM': {
-        if (entry?.type !== 'list') return enc.int(0);
-        const count = Number(argv[2]);
-        let n = 0;
-        const keep: string[] = [];
-        for (const v of count < 0 ? [...entry.value].reverse() : entry.value) {
-          if (v === argv[3] && (count === 0 || n < Math.abs(count))) n++;
-          else keep.push(v);
-        }
-        entry.value = count < 0 ? keep.reverse() : keep;
-        return enc.int(n);
-      }
       case 'DEL': {
         let n = 0;
         for (const k of argv.slice(1)) if (data.delete(k)) n++;
@@ -232,16 +149,6 @@ export function startFakeRedis(options: { tls?: { key: Buffer; cert: Buffer } } 
         return enc.int(entry?.type === 'hash' ? entry.value.size : 0);
       case 'HGETALL':
         return entry?.type === 'hash' ? enc.array([...entry.value.entries()].flatMap(([f, v]) => [enc.bulk(f), enc.bulk(v)])) : enc.array([]);
-      case 'HSET': {
-        const hash = entry?.type === 'hash' ? entry : { type: 'hash' as const, value: new Map<string, string>() };
-        let added = 0;
-        for (let i = 2; i + 1 < argv.length; i += 2) {
-          if (!hash.value.has(argv[i])) added++;
-          hash.value.set(argv[i], argv[i + 1]);
-        }
-        data.set(key, hash);
-        return enc.int(added);
-      }
       case 'LLEN':
         return enc.int(entry?.type === 'list' ? entry.value.length : 0);
       case 'LRANGE': {

@@ -1,4 +1,4 @@
-import { DestroyRef, computed, inject, linkedSignal, resource, untracked, type ResourceSnapshot, type Signal } from '@angular/core';
+import { DestroyRef, computed, effect, inject, linkedSignal, resource, untracked, type ResourceSnapshot, type Signal } from '@angular/core';
 import { toErrorPayload, type ErrorPayload, type HostEventName } from '@quiver/core';
 import { AppState } from '../state/app-state';
 import { HostBridge } from './host-bridge';
@@ -59,6 +59,18 @@ export function invokeResource<T>(id: string, input: () => unknown = () => ({}),
     loader: ({ params: p }) => host.invoke<T>(id, p.input, p.workspaceId),
   });
 
+  // A resource ignores `reload` while it loads. What changed meanwhile may have come too late for that load, so it runs
+  // once more when it is done; without this the view kept the older answer until the next change.
+  let again = false;
+  const reload = () => {
+    again = !ref.reload() && untracked(ref.isLoading);
+  };
+  effect(() => {
+    if (ref.isLoading() || !again) return;
+    again = false;
+    ref.reload();
+  });
+
   // Each result and error is kept with the workspace it was read for. A resolved or failed snapshot always belongs to
   // the current params (the resource drops a load whose params changed), so they say which workspace that is.
   const loadedFor = () => untracked(params)?.workspaceId;
@@ -86,12 +98,12 @@ export function invokeResource<T>(id: string, input: () => unknown = () => ({}),
   const collections = typeof refreshOn === 'function' ? () => untracked(refreshOn) : () => refreshOn;
   const stateKeys = options.refreshOnState ?? [];
   if (typeof refreshOn === 'function' || refreshOn.length) {
-    offs.push(host.on('store.changed', (p) => p.workspaceId === untracked(workspaceId) && collections().includes(p.collection) && ref.reload()));
+    offs.push(host.on('store.changed', (p) => p.workspaceId === untracked(workspaceId) && collections().includes(p.collection) && reload()));
   }
   if (stateKeys.length) {
-    offs.push(host.on('state.changed', (p) => p.workspaceId === untracked(workspaceId) && stateKeys.includes(p.key) && ref.reload()));
+    offs.push(host.on('state.changed', (p) => p.workspaceId === untracked(workspaceId) && stateKeys.includes(p.key) && reload()));
   }
-  for (const event of options.refreshOnEvents ?? []) offs.push(host.on(event, () => ref.reload()));
+  for (const event of options.refreshOnEvents ?? []) offs.push(host.on(event, reload));
   inject(DestroyRef).onDestroy(() => offs.forEach((off) => off()));
 
   return {
@@ -100,6 +112,6 @@ export function invokeResource<T>(id: string, input: () => unknown = () => ({}),
     current: computed(() => (latest().workspaceId === workspaceId() ? latest().value : undefined)),
     currentError: computed(() => (failed().workspaceId === workspaceId() ? failed().error : null)),
     isLoading: ref.isLoading,
-    reload: () => void ref.reload(),
+    reload,
   };
 }

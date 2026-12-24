@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { QuiverError, effectiveSendOptions, type ApiRequest, type GraphqlSchemaDoc, type WorkspaceApi } from '@quiver/core';
-import { buildClientSchema, getIntrospectionQuery, printSchema, type IntrospectionQuery } from 'graphql';
+import type { IntrospectionQuery } from 'graphql';
 import { prepareRequest, sendPrepared, type HopGuard } from './http';
 import type { NetworkContext } from './network';
 
@@ -23,6 +23,7 @@ export async function readSchema(ws: WorkspaceApi, endpoint: string): Promise<Gr
  * ignored), then cache the schema as SDL under `.quiver/local` for editors, the explorer and agents.
  */
 export async function introspect(ws: WorkspaceApi, resolved: ApiRequest, network?: NetworkContext, guard?: HopGuard): Promise<GraphqlSchemaDoc> {
+  const { buildClientSchema, getIntrospectionQuery, printSchema } = await import('graphql');
   const probe: ApiRequest = {
     ...resolved,
     method: 'POST',

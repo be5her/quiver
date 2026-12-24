@@ -482,7 +482,7 @@ export class DriverPool {
         const ca = await approvedSslCa(ws, host, connection, resolved);
         const password = await storedPasswordFor(ws, host, connectionId, resolved, ca);
         const effective = await resolveAccess(sqlite.connection, host, key, { ws, template: connection });
-        const driver = createDriver(ca ? { ...effective, tlsCa: ca.pem } : effective, password, ws.path, host, { confined: sqlite.confined });
+        const driver = await createDriver(ca ? { ...effective, tlsCa: ca.pem } : effective, password, ws.path, host, { confined: sqlite.confined });
         try {
           await driver.connect();
         } catch (err) {
@@ -585,7 +585,7 @@ export async function withTemporaryDriver<T>(
   const ca = ownChoice ? await sslCaFor(ws, resolved) : await approvedSslCa(ws, host, connection, resolved);
   const secret = typeof password === 'string' ? password : await storedPasswordFor(ws, host, password.storedFor, resolved, ca);
   const effective = await resolveAccess(opened.connection, host, user, { ws, template: connection, userRan });
-  const driver = createDriver(ca ? { ...effective, tlsCa: ca.pem } : effective, secret, workspacePath, host, { confined: opened.confined });
+  const driver = await createDriver(ca ? { ...effective, tlsCa: ca.pem } : effective, secret, workspacePath, host, { confined: opened.confined });
   try {
     await driver.connect();
     return await fn(driver);

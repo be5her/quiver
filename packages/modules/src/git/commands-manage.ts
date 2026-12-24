@@ -33,7 +33,7 @@ import {
   type WorkspaceApi,
 } from '@quiver/core';
 import { z } from 'zod';
-import { changed, interactive, workspace } from './commands-local';
+import { changed, interactive, sharedRead, workspace } from './commands-local';
 import * as local from './local';
 
 // Managing the local repository: branches, merges and rebases with the operation they leave in progress, commits
@@ -292,7 +292,7 @@ const stashList = defineCommand({
   description: 'The stashes, newest first: index (the N of stash@{N}), hash, message, the branch it was made on and the date.',
   scope: 'workspace',
   input: z.object({}),
-  handler: async (_i, ctx): Promise<GitStash[]> => local.stashes(workspace(ctx).path),
+  handler: async (_i, ctx): Promise<GitStash[]> => sharedRead(ctx, 'stashes', local.stashes),
 });
 
 export interface GitStashShowResult {
@@ -419,7 +419,7 @@ const tagList = defineCommand({
   description: 'The tags, newest first: name, the commit it points at, whether it is annotated, its message (or the commit subject for a lightweight tag) and its date.',
   scope: 'workspace',
   input: z.object({}),
-  handler: async (_i, ctx): Promise<GitTag[]> => local.tags(workspace(ctx).path),
+  handler: async (_i, ctx): Promise<GitTag[]> => sharedRead(ctx, 'tags', local.tags),
 });
 
 const tagCreate = defineCommand({

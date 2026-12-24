@@ -1,23 +1,51 @@
-import type { Type } from '@angular/core';
+import { signal, type Signal, type Type } from '@angular/core';
 import { uiModules } from '@quiver/modules/ui';
-import type { ModuleUI, TabComponent } from '@quiver/ui';
-import { AgentActivityTab } from './agents/agent-activity-tab';
-import { SettingsTab } from './settings/settings-tab';
+import type { ComponentLoader, ModuleUI, TabComponent } from '@quiver/ui';
 
 /** Tabs the shell itself owns, outside any module. */
-export const shellTabs: Record<string, Type<TabComponent>> = {
-  'shell.settings': SettingsTab,
-  'shell.agents': AgentActivityTab,
+const shellTabs: Record<string, ComponentLoader<TabComponent>> = {
+  'shell.settings': () => import('./settings/settings-tab').then((m) => m.SettingsTab),
+  'shell.agents': () => import('./agents/agent-activity-tab').then((m) => m.AgentActivityTab),
 };
 
 export const modules: ModuleUI[] = uiModules;
 
-export function resolveTabComponent(type: string): Type<TabComponent> | undefined {
-  if (shellTabs[type]) return shellTabs[type];
-  for (const mod of modules) {
-    if (mod.tabs[type]) return mod.tabs[type];
+/** A component on its way: neither field while it loads. */
+export interface Loadable<T> {
+  component?: Type<T>;
+  error?: string;
+}
+
+const loads = new Map<unknown, Signal<Loadable<unknown>>>();
+
+/** The component behind a loader, loaded once and shared by every place that shows it. Reading it in a template redraws when it arrives. */
+export function load<T>(loader: ComponentLoader<T>): Loadable<T> {
+  let state = loads.get(loader);
+  if (!state) {
+    const loading = signal<Loadable<unknown>>({});
+    loads.set(loader, (state = loading));
+    loader().then(
+      (component) => loading.set({ component }),
+      (err: unknown) => {
+        console.error('[quiver] could not load a view', err);
+        loading.set({ error: err instanceof Error ? err.message : String(err) });
+      },
+    );
   }
-  return undefined;
+  return state() as Loadable<T>;
+}
+
+export function tabLoader(type: string): ComponentLoader<TabComponent> | undefined {
+  return shellTabs[type] ?? modules.find((mod) => mod.tabs[type])?.tabs[type];
+}
+
+/** Load the views not shown yet while the window is idle, one at a time, so opening one later does not wait for its code. */
+export async function preloadViews(): Promise<void> {
+  const loaders = [...modules.map((m) => m.sidebar), ...Object.values(shellTabs), ...modules.flatMap((m) => Object.values(m.tabs))];
+  for (const loader of loaders) {
+    await new Promise<void>((resolve) => requestIdleCallback(() => resolve(), { timeout: 2000 }));
+    await loader().catch(() => {});
+  }
 }
 
 export function moduleById(id: string | undefined): ModuleUI | undefined {

@@ -1,12 +1,7 @@
 import { inject, untracked } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { ChartColumnBig } from 'lucide';
-import { MetabaseConnectionTab } from './connection-tab';
 import { MetabaseActions } from './metabase-actions';
-import { MetabaseSidebar } from './metabase-sidebar';
-import { MetabaseQueryTab } from './query-tab';
-import { MetabaseQuestionTab } from './question-tab';
-import { MetabaseTableTab } from './table-tab';
 
 export const metabaseModuleUI = defineModuleUI({
   id: 'metabase',
@@ -14,12 +9,12 @@ export const metabaseModuleUI = defineModuleUI({
   icon: ChartColumnBig,
   order: 28,
   availability: 'workspace',
-  sidebar: MetabaseSidebar,
+  sidebar: () => import('./metabase-sidebar').then((m) => m.MetabaseSidebar),
   tabs: {
-    'metabase.connection': MetabaseConnectionTab,
-    'metabase.question': MetabaseQuestionTab,
-    'metabase.query': MetabaseQueryTab,
-    'metabase.table': MetabaseTableTab,
+    'metabase.connection': () => import('./connection-tab').then((m) => m.MetabaseConnectionTab),
+    'metabase.question': () => import('./question-tab').then((m) => m.MetabaseQuestionTab),
+    'metabase.query': () => import('./query-tab').then((m) => m.MetabaseQueryTab),
+    'metabase.table': () => import('./table-tab').then((m) => m.MetabaseTableTab),
   },
   actions: () => {
     const metabase = inject(MetabaseActions);

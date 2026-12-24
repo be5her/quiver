@@ -1,7 +1,7 @@
 import { DestroyRef, Service, effect, inject, untracked } from '@angular/core';
 import { arrangeActivityBar, type GlobalConfig, type UpdateState, type WorkspaceInfo } from '@quiver/core';
 import { AppState, GLOBAL_SCOPE, HostBridge, Theme, Toasts } from '@quiver/ui';
-import { modules } from './modules';
+import { modules, preloadViews } from './modules';
 import { ShellPersistence } from './persistence';
 import { ShellActions } from './shell-actions';
 import { Updates } from './updates';
@@ -19,6 +19,8 @@ export class ShellStartup {
   private readonly actions = inject(ShellActions);
   private readonly toasts = inject(Toasts);
   private readonly destroyRef = inject(DestroyRef);
+  /** Statuses the host has announced already: newer than what `load` was answered. */
+  private readonly heard = new Set<'mcp.status' | 'app.update'>();
 
   constructor() {
     inject(ShellPersistence);
@@ -28,8 +30,14 @@ export class ShellStartup {
         this.app.config.set(config);
         this.theme.apply(config.theme, config.palette);
       }),
-      this.host.on('mcp.status', (status) => this.app.mcpStatus.set(status)),
-      this.host.on('app.update', (state) => this.updates.handleEvent(state)),
+      this.host.on('mcp.status', (status) => {
+        this.heard.add('mcp.status');
+        this.app.mcpStatus.set(status);
+      }),
+      this.host.on('app.update', (state) => {
+        this.heard.add('app.update');
+        this.updates.handleEvent(state);
+      }),
       // The user's send made an origin trusted with secrets: an agent may have set that up, so say so once.
       this.host.on('secrets.originTrusted', ({ workspaceId, origin }) => {
         const other = workspaceId !== this.app.activeWorkspaceId() ? this.app.workspaces().find((w) => w.id === workspaceId)?.name : undefined;
@@ -77,8 +85,10 @@ export class ShellStartup {
     this.theme.apply(config.theme, config.palette);
     this.app.commands.set(commands);
     this.app.setWorkspaces(workspaces);
-    this.app.mcpStatus.set(info.mcp);
-    this.app.update.set(info.update);
+    // The host still starts while the shell loads, so either may have changed since it answered.
+    if (!this.heard.has('mcp.status')) this.app.mcpStatus.set(info.mcp);
+    if (!this.heard.has('app.update')) this.app.update.set(info.update);
     this.app.ready.set(true);
+    void preloadViews();
   }
 }

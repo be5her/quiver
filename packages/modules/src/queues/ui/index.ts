@@ -1,10 +1,7 @@
 import { inject, untracked } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { Layers } from 'lucide';
-import { QueuesConnectionTab } from './connection-tab';
-import { QueuesDestinationTab } from './destination-tab';
 import { QueuesActions } from './queues-actions';
-import { QueuesSidebar } from './queues-sidebar';
 
 export const queuesModuleUI = defineModuleUI({
   id: 'queues',
@@ -12,10 +9,10 @@ export const queuesModuleUI = defineModuleUI({
   icon: Layers,
   order: 29,
   availability: 'workspace',
-  sidebar: QueuesSidebar,
+  sidebar: () => import('./queues-sidebar').then((m) => m.QueuesSidebar),
   tabs: {
-    'queues.connection': QueuesConnectionTab,
-    'queues.destination': QueuesDestinationTab,
+    'queues.connection': () => import('./connection-tab').then((m) => m.QueuesConnectionTab),
+    'queues.destination': () => import('./destination-tab').then((m) => m.QueuesDestinationTab),
   },
   actions: () => {
     const queues = inject(QueuesActions);

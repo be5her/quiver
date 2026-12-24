@@ -2,10 +2,7 @@ import { inject, untracked } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { FileKey } from 'lucide';
 import { EnvActions } from './env-actions';
-import { EnvSidebar } from './env-sidebar';
-import { EnvFileTab } from './file-tab';
 import { EnvSecretsActions } from './secrets-actions';
-import { EnvSecretsTab } from './secrets-tab';
 
 export const envModuleUI = defineModuleUI({
   id: 'env',
@@ -13,10 +10,10 @@ export const envModuleUI = defineModuleUI({
   icon: FileKey,
   order: 50,
   availability: 'workspace',
-  sidebar: EnvSidebar,
+  sidebar: () => import('./env-sidebar').then((m) => m.EnvSidebar),
   tabs: {
-    'env.file': EnvFileTab,
-    'env.secrets': EnvSecretsTab,
+    'env.file': () => import('./file-tab').then((m) => m.EnvFileTab),
+    'env.secrets': () => import('./secrets-tab').then((m) => m.EnvSecretsTab),
   },
   actions: () => {
     const env = inject(EnvActions);

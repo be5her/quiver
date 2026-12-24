@@ -1,4 +1,4 @@
-import { BrowserWindow, app, session, type BrowserWindowConstructorOptions, type Cookie, type Session } from 'electron';
+import { BrowserWindow, app, session, type BrowserWindowConstructorOptions, type ClearStorageDataOptions, type Cookie, type Session } from 'electron';
 import { QuiverError, SIGN_IN_URL_REFUSED, isSignInUrl, type WebResponse, type WebSessionsApi, type WebSignInOptions } from '@quiver/core';
 import { iconPath } from './window';
 
@@ -12,6 +12,13 @@ const BROWSER_TOKENS = new Set(['Mozilla', 'AppleWebKit', 'Chrome', 'Safari']);
 export function browserUserAgent(ua: string = app.userAgentFallback): string {
   return ua.replace(/\s+([^\s/()]+)\/\S+/g, (token, name: string) => (BROWSER_TOKENS.has(name) ? token : '')).trim();
 }
+
+/**
+ * Every kind of storage a page can keep in a session. Named rather than left out: "everything" makes Chromium also go
+ * through browsing data Quiver's sessions never hold (ad measurement, shared storage), which takes it 2 to 12 seconds
+ * and had every sign-out wait for it.
+ */
+const STORAGES: NonNullable<ClearStorageDataOptions['storages']> = ['cookies', 'filesystem', 'indexdb', 'localstorage', 'shadercache', 'serviceworkers', 'cachestorage'];
 
 /** The window title for a page at `url`: what the window is for and the origin it shows, as there is no address bar. */
 function titleFor(title: string, url: string): string {
@@ -349,8 +356,6 @@ export class ElectronWebSessions implements WebSessionsApi {
     const open = this.pending.get(partition);
     if (open && !open.win.isDestroyed()) open.win.close();
     const ses = this.get(partition);
-    await ses.clearStorageData();
-    await ses.clearCache();
-    await ses.clearAuthCache();
+    await Promise.all([ses.clearStorageData({ storages: STORAGES }), ses.clearCache(), ses.clearAuthCache()]);
   }
 }

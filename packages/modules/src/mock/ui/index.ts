@@ -2,8 +2,6 @@ import { inject, untracked } from '@angular/core';
 import { AppState, defineModuleUI } from '@quiver/ui';
 import { Server } from 'lucide';
 import { MockActions } from './mock-actions';
-import { MockSidebar } from './mock-sidebar';
-import { MockServerTab } from './server-tab';
 
 export const mockModuleUI = defineModuleUI({
   id: 'mock',
@@ -11,9 +9,9 @@ export const mockModuleUI = defineModuleUI({
   icon: Server,
   order: 30,
   availability: 'workspace',
-  sidebar: MockSidebar,
+  sidebar: () => import('./mock-sidebar').then((m) => m.MockSidebar),
   tabs: {
-    'mock.server': MockServerTab,
+    'mock.server': () => import('./server-tab').then((m) => m.MockServerTab),
   },
   actions: () => {
     const mock = inject(MockActions);

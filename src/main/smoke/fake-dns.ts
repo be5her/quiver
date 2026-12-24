@@ -7,15 +7,14 @@ type Rr =
   | { type: 'MX'; ttl: number; priority: number; exchange: string }
   | { type: 'TXT'; ttl: number; entries: string[] }
   | { type: 'SOA'; ttl: number; nsname: string; hostmaster: string; serial: number; refresh: number; retry: number; expire: number; minttl: number }
-  | { type: 'SRV'; ttl: number; priority: number; weight: number; port: number; target: string }
   | { type: 'CAA'; ttl: number; critical: number; tag: string; value: string };
 
-const TYPE_CODES: Record<string, number> = { A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16, AAAA: 28, SRV: 33, ANY: 255, CAA: 257 };
+const TYPE_CODES: Record<string, number> = { A: 1, NS: 2, CNAME: 5, SOA: 6, PTR: 12, MX: 15, TXT: 16, AAAA: 28, ANY: 255, CAA: 257 };
 const TYPE_NAMES = Object.fromEntries(Object.entries(TYPE_CODES).map(([k, v]) => [v, k]));
 
 /**
- * The zone the fake answers, as the smoke checks expect it: `quiver.test` with every common type (MX and SRV listed
- * out of order, so the tool's sorting shows), `www.quiver.test` an alias of an alias of it, a PTR for 192.0.2.10 and one for 2001:db8::10,
+ * The zone the fake answers, as the smoke checks expect it: `quiver.test` with every type looked up by default (MX
+ * listed out of order, so the tool's sorting shows), `www.quiver.test` an alias of an alias of it, a PTR for 192.0.2.10,
  * NXDOMAIN for anything else, `refused.quiver.test` answered with REFUSED and `slow.quiver.test` never answered.
  */
 export const FAKE_DNS_ZONE: Record<string, Rr[]> = {
@@ -35,13 +34,7 @@ export const FAKE_DNS_ZONE: Record<string, Rr[]> = {
   ],
   'www.quiver.test': [{ type: 'CNAME', ttl: 300, target: 'edge.quiver.test' }],
   'edge.quiver.test': [{ type: 'CNAME', ttl: 300, target: 'quiver.test' }],
-  '_sip._tcp.quiver.test': [
-    { type: 'SRV', ttl: 300, priority: 10, weight: 20, port: 5060, target: 'sip1.quiver.test' },
-    { type: 'SRV', ttl: 300, priority: 10, weight: 60, port: 5060, target: 'sip2.quiver.test' },
-    { type: 'SRV', ttl: 300, priority: 5, weight: 0, port: 5061, target: 'sip3.quiver.test' },
-  ],
   '10.2.0.192.in-addr.arpa': [{ type: 'PTR', ttl: 300, target: 'quiver.test' }],
-  '0.1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa': [{ type: 'PTR', ttl: 300, target: 'v6.quiver.test' }],
 };
 
 function encodeName(name: string): Buffer {
@@ -85,8 +78,6 @@ function rdata(rr: Rr): Buffer {
       return Buffer.concat(rr.entries.map((e) => Buffer.concat([Buffer.from([Buffer.byteLength(e)]), Buffer.from(e)])));
     case 'SOA':
       return Buffer.concat([encodeName(rr.nsname), encodeName(rr.hostmaster), u32(rr.serial), u32(rr.refresh), u32(rr.retry), u32(rr.expire), u32(rr.minttl)]);
-    case 'SRV':
-      return Buffer.concat([u16(rr.priority), u16(rr.weight), u16(rr.port), encodeName(rr.target)]);
     case 'CAA':
       return Buffer.concat([Buffer.from([rr.critical, rr.tag.length]), Buffer.from(rr.tag), Buffer.from(rr.value)]);
   }

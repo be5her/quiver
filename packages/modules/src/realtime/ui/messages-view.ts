@@ -37,6 +37,8 @@ export class RealtimeMessagesView {
     const needle = this.filter().trim().toLowerCase();
     return needle ? items.filter((m) => `${m.event ?? ''} ${m.data} ${m.kind}`.toLowerCase().includes(needle)) : items;
   });
+  /** The last messages are always drawn, so following scrolls to where the list really ends. */
+  protected readonly drawnTail = 100;
   protected readonly selected = computed(() => this.items.value()?.find((m) => m.id === this.selectedId()) ?? null);
 
   constructor() {

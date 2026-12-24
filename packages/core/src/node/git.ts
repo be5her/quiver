@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { configIncludes, isUncPath, isValidHeadContent, networkConfigEntry, parseAlternates, parseGitConfigText, parseGitdirFile } from '../git-config';
 import { QuiverError } from '../errors';
-import { whichProgram } from './process';
+import { isFile, whichProgram } from './process';
 
 // The git program and the checks every module that runs git in a workspace shares (the git module, the env module's
 // tracked and ignored flags), so none of them starts a git the repository chose or sends git to a network share.
@@ -15,13 +15,35 @@ let gitMissedAt = 0;
 const GIT_MISS_MS = 10_000;
 
 /**
+ * Git for Windows puts `<root>\cmd\git.exe` on PATH, a small program that only starts the real git of the same
+ * installation and passes everything through: two processes for every command. This is the real one when it is there;
+ * git sets up the environment the wrapper would (PATH, MSYSTEM, HOME) by itself, but only while MSYSTEM is not set. Where
+ * Quiver inherited one and there is no `sh` on PATH, the wrapper stays, or hooks and aliases would find none.
+ */
+export function unwrapGit(program: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (env.MSYSTEM && !whichProgram('sh', env)) return program;
+  const dir = path.dirname(program);
+  if (path.basename(program).toLowerCase() !== 'git.exe' || !['cmd', 'bin'].includes(path.basename(dir).toLowerCase())) return program;
+  const root = path.dirname(dir);
+  // `C:\bin\git.exe` is no such installation, and anyone may make a `C:\mingw64`.
+  if (path.dirname(root) === root) return program;
+  // `mingw64\bin\git.exe` is itself in a folder called bin; the root above it has no mingw64 of its own.
+  for (const arch of ['mingw64', 'clangarm64', 'mingw32']) {
+    const real = path.join(root, arch, 'bin', 'git.exe');
+    if (isFile(real)) return real;
+  }
+  return program;
+}
+
+/**
  * The absolute path of git on PATH (a spawnable `git.exe` on Windows, never one in the current folder), or null.
  * Looked up again a few seconds after a miss, so installing git needs no restart.
  */
 export function findGit(): string | null {
   if (!gitPath && Date.now() - gitMissedAt >= GIT_MISS_MS) {
-    gitPath = whichProgram('git');
-    if (!gitPath) gitMissedAt = Date.now();
+    const found = whichProgram('git');
+    if (found) gitPath = process.platform === 'win32' ? unwrapGit(found) : found;
+    else gitMissedAt = Date.now();
   }
   return gitPath;
 }

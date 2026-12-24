@@ -1,4 +1,4 @@
-import { promises as fs, writeSync } from 'node:fs';
+import { promises as fs, mkdtempSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BrowserWindow, Notification, app, clipboard, dialog, safeStorage, shell } from 'electron';
@@ -8,10 +8,6 @@ import { LoginItems, electronLoginItemDriver } from './background';
 import { checkedClipboard } from './clipboard';
 import { Host } from './host';
 import { registerIpc } from './ipc';
-import { runSmokeTest } from './smoke';
-import { fakeClipboard } from './smoke/fake-clipboard';
-import { fakeLoginItemDriver } from './smoke/fake-login-item';
-import { runUpdateSmoke } from './smoke-update';
 import { Updater } from './updater';
 import { ElectronWebSessions } from './web-sessions';
 import { BackgroundTray } from './tray';
@@ -24,6 +20,9 @@ hardenProgramSearch();
 // Windows groups taskbar entries and notifications by this id; the installer gives the shortcut the same one.
 app.setAppUserModelId('dev.quiver.app');
 if (process.env.QUIVER_SMOKE) {
+  // Smoke runs must never touch the real user configuration or recent workspaces. Set before Electron is ready, so its
+  // own processes (GPU, network) keep their caches there too.
+  app.setPath('userData', mkdtempSync(path.join(os.tmpdir(), 'quiver-smoke-userdata-')));
   // The smoke's UI checks need a window that keeps painting: Chromium stops drawing one that other windows cover,
   // and then screenshots go stale and wheel and drag input is never delivered.
   app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
@@ -178,10 +177,6 @@ function notifyApproval(pending: PendingApproval): void {
 let host: Host | null = null;
 
 async function main(): Promise<void> {
-  // Smoke runs must never touch the real user configuration or recent workspaces.
-  if (process.env.QUIVER_SMOKE) {
-    app.setPath('userData', await fs.mkdtemp(path.join(os.tmpdir(), 'quiver-smoke-userdata-')));
-  }
   await app.whenReady();
   startedHidden =
     !process.env.QUIVER_SMOKE && launchedHidden({ argv: process.argv, wasOpenedAtLogin: process.platform === 'darwin' ? app.getLoginItemSettings().wasOpenedAtLogin : false });
@@ -196,7 +191,7 @@ async function main(): Promise<void> {
           emit: (state) => broadcast({ event: 'app.update', payload: state }),
         });
   // The smoke must never register a real login item: a recorder stands in for the calls, posing as an installed app.
-  const loginItems = new LoginItems(process.env.QUIVER_SMOKE ? fakeLoginItemDriver() : electronLoginItemDriver());
+  const loginItems = new LoginItems(process.env.QUIVER_SMOKE ? (await import('./smoke/fake-login-item')).fakeLoginItemDriver() : electronLoginItemDriver());
   host = new Host({
     userDataDir: app.getPath('userData'),
     version: app.getVersion(),
@@ -206,7 +201,7 @@ async function main(): Promise<void> {
     pickFile,
     pickSavePath,
     // The smoke must never touch what the user has copied: a recorder stands in for the system clipboard.
-    clipboard: process.env.QUIVER_SMOKE ? fakeClipboard : checkedClipboard(clipboard),
+    clipboard: process.env.QUIVER_SMOKE ? (await import('./smoke/fake-clipboard')).fakeClipboard : checkedClipboard(clipboard),
     revealFolder: process.env.QUIVER_SMOKE ? undefined : revealFolder,
     updates,
     // The smoke signs in against a local fake that needs no hands, so its window stays hidden.
@@ -217,22 +212,24 @@ async function main(): Promise<void> {
     background: loginItems,
   });
   registerIpc(host);
-  await host.start();
+  // The window opens as soon as the settings are read, and loads its page while the host reopens the workspaces.
+  const started = host.start();
+  await Promise.race([host.configLoaded, started]);
 
   if (process.env.QUIVER_SMOKE) {
+    await started;
     const code =
-      updates && process.env.QUIVER_UPDATE_FEED ? await runUpdateSmoke(updates) : await runSmokeTest(host, () => createMainWindow({ show: false }));
+      updates && process.env.QUIVER_UPDATE_FEED ? await (await import('./smoke-update')).runUpdateSmoke(updates) : await (await import('./smoke')).runSmokeTest(host, (prepare) => createMainWindow({ show: Boolean(process.env.QUIVER_SMOKE_SHOTS), prepare }));
     await host.stop();
     await fs.rm(app.getPath('userData'), { recursive: true, force: true }).catch(() => {});
+    // Tells scripts/smoke.mjs that nothing is left to do: Windows can take many seconds to end the process.
+    console.log('[smoke] stopped');
     // Piped stdout is asynchronous on Windows; give the final summary line a moment to leave the process.
     await new Promise((r) => setTimeout(r, 150));
     app.exit(code);
     return;
   }
 
-  // An installed app makes its login item match the setting at each start: it follows the executable after an update,
-  // and one left behind (turned off from a development build) goes. Nothing is written when it already matches.
-  await loginItems.sync(host.api.config.get().background.startAtLogin).catch((err) => console.warn(`[quiver] could not update the login item: ${(err as Error).message}`));
   tray = new BackgroundTray({
     icon: iconPath,
     status: () => {
@@ -242,10 +239,18 @@ async function main(): Promise<void> {
     open: () => showMainWindow(),
     quit: () => app.quit(),
   });
-  // The host has already reopened the workspaces and started the MCP server; a hidden start stops here.
+  // A hidden start stops here: the host reopens the workspaces and starts the MCP server without a window.
   ready = true;
   if (!startedHidden || windowAsked) showMainWindow();
   syncTray();
+  app.on('activate', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) showMainWindow();
+  });
+  await started;
+
+  // An installed app makes its login item match the setting at each start: it follows the executable after an update,
+  // and one left behind (turned off from a development build) goes. Nothing is written when it already matches.
+  await loginItems.sync(host.api.config.get().background.startAtLogin).catch((err) => console.warn(`[quiver] could not update the login item: ${(err as Error).message}`));
 
   // Look for a newer release shortly after launch, then every six hours, or every hour on the beta
   // channel so a merged change reaches testers soon. Nothing is downloaded until asked.
@@ -260,10 +265,6 @@ async function main(): Promise<void> {
       void updates.check('auto');
     }, hour);
   }
-
-  app.on('activate', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) showMainWindow();
-  });
 }
 
 // Closing the app window decides whether Quiver quits (see showMainWindow); the last sign-in window closing never
@@ -289,7 +290,7 @@ app.on('before-quit', (event) => {
   });
 });
 
-/** Startup has finished (the window may be shown); a second launch before that only asks for the window. */
+/** The settings are read, so the window may be shown; a second launch before that only asks for the window. */
 let ready = false;
 let windowAsked = false;
 

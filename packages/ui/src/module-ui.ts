@@ -11,6 +11,12 @@ export interface TabComponent {
 }
 
 /**
+ * Loads a component when it is first shown, so the first screen does not wait for every module's code:
+ * `() => import('./query-tab').then((m) => m.QueryTab)`.
+ */
+export type ComponentLoader<T = unknown> = () => Promise<Type<T>>;
+
+/**
  * The renderer half of a module. The shell reads this to draw the activity bar and the sidebar,
  * and to resolve tab components by type. This is also the future plugin contract.
  */
@@ -22,9 +28,9 @@ export interface ModuleUI {
   order: number;
   /** `workspace` modules are disabled until a folder is open. */
   availability: 'workspace' | 'always';
-  sidebar: Type<unknown>;
+  sidebar: ComponentLoader;
   /** Tab components keyed by full tab type, e.g. `api.request`. */
-  tabs: Record<string, Type<TabComponent>>;
+  tabs: Record<string, ComponentLoader<TabComponent>>;
   /** Palette entries. Called once in an injection context, so the actions can inject the module's services. */
   actions?: () => UIAction[];
   /**

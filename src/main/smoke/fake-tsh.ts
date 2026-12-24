@@ -11,12 +11,8 @@ export interface FakeTshState {
   /** tsh's current profile (what a bare `tsh` uses). */
   current: string | null;
   profiles: Record<string, FakeTshProfile>;
-  /** How long a certificate `tsh login` issues is valid (default 12 hours). */
-  lifetimeMs?: number;
-  /** How long `tsh login` takes (default 400 ms), so a smoke check can cancel one. */
+  /** How long `tsh login` takes (default 400 ms). */
   loginDelayMs?: number;
-  /** How long the fake identity provider takes to answer (default 0), like a slow network. */
-  idpDelayMs?: number;
 }
 
 export type SsoEvent = 'form' | 'signed-in' | 'silent' | 'callback' | 'tunnel-relogin';
@@ -33,8 +29,8 @@ export interface FakeTsh {
   expire(proxy: string): Promise<void>;
   /** Move a cluster's certificate expiry, e.g. into the expiring-soon window. */
   setValidUntil(proxy: string, validUntil: Date): Promise<void>;
-  /** Change how the next logins behave: certificate lifetime and how long a login takes. */
-  setLogin(options: { lifetimeMs?: number; loginDelayMs?: number; idpDelayMs?: number }): Promise<void>;
+  /** Change how long the next logins take. */
+  setLogin(options: { loginDelayMs?: number }): Promise<void>;
   /** Every argv the fake was started with, in order (after the script path). */
   calls(): Promise<string[][]>;
   /**
@@ -135,10 +131,11 @@ export async function writeFakeTsh(dir: string, redisPort: number): Promise<Fake
 }
 
 /**
- * The Node that runs the fakes and the fixtures' servers. `npm run smoke` always has it on PATH; resolved to an absolute
- * path so spawn needs no shell. Not Electron run as Node: on Windows that can take many seconds to end once killed.
+ * The Node that runs the fakes and fixtures, as an absolute path so spawn needs no shell: the one `npm run smoke` runs
+ * on, else the one on PATH. Electron run as Node would do as well, but it starts and above all ends far slower.
  */
 export function findNode(): string {
+  if (process.env.QUIVER_SMOKE_NODE) return process.env.QUIVER_SMOKE_NODE;
   const name = process.platform === 'win32' ? 'node.exe' : 'node';
   for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
     const candidate = path.join(dir, name);
@@ -459,7 +456,7 @@ switch (args[0]) {
       const state = read();
       const key = findProxy(state, proxy) || proxy;
       const previous = state.profiles[key] || {};
-      state.profiles[key] = { cluster: proxy.replace(/:\d+$/, ''), validUntil: new Date(Date.now() + (state.lifetimeMs || 12 * 3600 * 1000)).toISOString(), kube: previous.kube || null };
+      state.profiles[key] = { cluster: proxy.replace(/:\d+$/, ''), validUntil: new Date(Date.now() + 12 * 3600 * 1000).toISOString(), kube: previous.kube || null };
       state.current = key;
       write(state);
       out('> Profile URL:        https://' + key);
@@ -479,10 +476,6 @@ switch (args[0]) {
       const server = http.createServer((req, res) => {
         const url = new URL(req.url, 'http://127.0.0.1');
         if (url.pathname === '/' + id) { res.writeHead(302, { Location: '/idp/authorize' }); return res.end(); }
-        if (url.pathname === '/idp/authorize' && before.idpDelayMs && !req.headers['x-delayed']) {
-          req.headers['x-delayed'] = '1';
-          return setTimeout(() => server.emit('request', req, res), before.idpDelayMs);
-        }
         if (url.pathname === '/idp/authorize') {
           if (/(^|;\s*)fake_idp=signed-in/.test(req.headers.cookie || '')) { sso('silent'); res.writeHead(302, { Location: '/callback' }); return res.end(); }
           sso('form');

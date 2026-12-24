@@ -17,7 +17,7 @@ import {
 } from '@quiver/core';
 import { resolveProjectPath } from '@quiver/core/node';
 import { z } from 'zod';
-import { changed, workspace } from './commands-local';
+import { changed, sharedRead, workspace } from './commands-local';
 import * as local from './local';
 
 // Worktrees: more than one branch checked out at once, each in a folder of its own (`git worktree`). Listing is open
@@ -96,7 +96,7 @@ const list = defineCommand({
     'Every worktree of the repository, the main one first: its folder, the branch checked out (null when detached), HEAD, and whether it is bare, locked (with the reason), prunable (its folder is gone), the main worktree or the one this workspace is in (current).',
   scope: 'workspace',
   input: z.object({}),
-  handler: async (_i, ctx): Promise<GitWorktree[]> => local.worktrees(workspace(ctx).path),
+  handler: async (_i, ctx): Promise<GitWorktree[]> => sharedRead(ctx, 'worktrees', local.worktrees),
 });
 
 const add = defineCommand({
