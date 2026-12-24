@@ -227,7 +227,8 @@ export async function runSmokeTest(host: Host, openWindow: (prepare: (win: Brows
         const u: UiContext = { win: page, js, wait, see, pause: settle.pause, shot };
         await js(`document.documentElement.classList.add('dark')`);
         await wait(300);
-        await shot('01-welcome-dark');
+        // One process takes it: several writing the same file at once could spoil it.
+        if (parts.some((p) => p.name === 'shell')) await shot('01-welcome-dark');
         photograph = async (name) => fs.writeFile(path.join(shotsDir, `${name}.png`), (await page.webContents.capturePage()).toPNG());
         for (const part of withHooks('ui')) {
           console.log(`---------- ${part.name} ui ----------`);

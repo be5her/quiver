@@ -63,7 +63,7 @@ export function invokeResource<T>(id: string, input: () => unknown = () => ({}),
   // once more when it is done; without this the view kept the older answer until the next change.
   let again = false;
   const reload = () => {
-    if (!ref.reload()) again = untracked(ref.isLoading);
+    again = !ref.reload() && untracked(ref.isLoading);
   };
   effect(() => {
     if (ref.isLoading() || !again) return;

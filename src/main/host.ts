@@ -238,7 +238,11 @@ export class Host {
     // values of the env files among it) is known by then.
     await prepared;
     this.mayServe.open();
-    if (!this.stopped && this.config.get().mcp.enabled && !this.mcp) await this.startMcp();
+    if (this.stopped || this.opts.serve === false) return;
+    // Asked in its turn: a change of the settings meanwhile may have started it already.
+    await this.inMcpTurn(async () => {
+      if (!this.mcp) await this.serve();
+    });
   }
 
   async stop(): Promise<void> {

@@ -205,6 +205,15 @@ export class McpRuntime {
     const s = this.state(ws, definition);
     await this.ensureLog(s);
     if (s.status === 'disconnected') s.definition = definition;
+    return this.describe(s, definition);
+  }
+
+  /**
+   * The summary of a state at hand. What was still connecting when its workspace closed ends with this rather than
+   * `summary`, which would put a state for the closed workspace back, for the same folder to find when it opens again.
+   */
+  private async describe(s: ServerState, definition = s.definition): Promise<McpServerSummary> {
+    await this.ensureLog(s);
     return {
       ...definition,
       status: s.status,
@@ -237,7 +246,7 @@ export class McpRuntime {
   async connect(ws: WorkspaceApi, host: HostApi, definition: McpServer, target: ResolvedMcpTarget, secrets: string[] = []): Promise<McpServerSummary> {
     const s = this.state(ws, definition);
     s.host = host;
-    if (s.status !== 'disconnected') return this.summary(ws, s.definition);
+    if (s.status !== 'disconnected') return this.describe(s);
     s.definition = definition;
     // Kept with what came before: the log still holds the traffic of earlier sessions.
     s.secrets = [...new Set([...s.secrets, ...secrets])];
@@ -250,7 +259,7 @@ export class McpRuntime {
     // Loaded with the first connection: the SDK is slow to load, and starting Quiver does not need it.
     const sdk = await import('./sdk');
     // Disconnected (or the workspace closed) meanwhile: nothing may start any more.
-    if (gen !== s.generation) return this.summary(ws, s.definition);
+    if (gen !== s.generation) return this.describe(s);
     s.pendingOut.clear();
     s.pendingIn.clear();
 
@@ -294,13 +303,13 @@ export class McpRuntime {
     try {
       await client.connect(transport, { timeout: CONNECT_TIMEOUT_MS });
     } catch (err) {
-      if (gen !== s.generation) return this.summary(ws, s.definition);
+      if (gen !== s.generation) return this.describe(s);
       const message = s.error ?? errorMessage(err, 'Could not connect');
       s.generation++;
       await Promise.race([client.close(), delay(CLOSE_TIMEOUT_MS)]).catch(() => undefined);
       return this.failConnect(s, message);
     }
-    if (gen !== s.generation) return this.summary(ws, s.definition);
+    if (gen !== s.generation) return this.describe(s);
 
     s.status = 'connected';
     s.error = null;
@@ -314,7 +323,7 @@ export class McpRuntime {
     this.record(s, system(s, 'open', `Connected to ${who}${s.protocolVersion ? ` (protocol ${s.protocolVersion})` : ''}`));
     this.notify(s, 'status');
     await this.refreshLists(s, gen, 'all');
-    return this.summary(ws, s.definition);
+    return this.describe(s);
   }
 
   private failConnect(s: ServerState, message: string): Promise<McpServerSummary> {
@@ -322,7 +331,7 @@ export class McpRuntime {
     this.record(s, system(s, 'error', message));
     this.resetSession(s);
     this.notify(s, 'status');
-    return this.summary(s.workspace, s.definition);
+    return this.describe(s);
   }
 
   private resetSession(s: ServerState): void {

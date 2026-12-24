@@ -25,6 +25,8 @@ export function unwrapGit(program: string, env: NodeJS.ProcessEnv = process.env)
   const dir = path.dirname(program);
   if (path.basename(program).toLowerCase() !== 'git.exe' || !['cmd', 'bin'].includes(path.basename(dir).toLowerCase())) return program;
   const root = path.dirname(dir);
+  // `C:\bin\git.exe` is no such installation, and anyone may make a `C:\mingw64`.
+  if (path.dirname(root) === root) return program;
   // `mingw64\bin\git.exe` is itself in a folder called bin; the root above it has no mingw64 of its own.
   for (const arch of ['mingw64', 'clangarm64', 'mingw32']) {
     const real = path.join(root, arch, 'bin', 'git.exe');
