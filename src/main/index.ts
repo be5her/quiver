@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { promises as fs, mkdtempSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -40,7 +41,7 @@ if (process.env.QUIVER_SMOKE) {
 let smokeEnding = false;
 /** Ends a smoke run that cannot go on: what it started is stopped, for a few seconds at most, and its app folder removed. */
 async function endSmoke(message: string): Promise<void> {
-  if (smokeEnding) return app.exit(1);
+  if (smokeEnding) return;
   smokeEnding = true;
   setTimeout(() => app.exit(1), 5000);
   try {
@@ -48,6 +49,7 @@ async function endSmoke(message: string): Promise<void> {
   } catch {
     // Nobody reads the output any more.
   }
+  if (process.platform === 'win32') killOwnTree();
   try {
     await host?.stop();
     if (host) await fs.rm(app.getPath('userData'), { recursive: true, force: true });
@@ -55,6 +57,16 @@ async function endSmoke(message: string): Promise<void> {
     // The run has failed either way.
   }
   app.exit(1);
+}
+
+/**
+ * Windows: ends this process and all it started, at once. The checks go on while the host stops, so stopping the host
+ * first could leave a program one of them started just then: its shell is killed, and nothing finds it without. Waiting
+ * for taskkill keeps this process from starting more; the script removes the folder (scripts/smoke-folder.mjs).
+ */
+function killOwnTree(): void {
+  const taskkill = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+  spawnSync(taskkill, ['/PID', String(process.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 5000 });
 }
 
 /**
