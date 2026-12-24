@@ -17,7 +17,7 @@
 // A run that hangs would keep every other one waiting, so it is stopped after QUIVER_SMOKE_TIMEOUT_MIN minutes (45),
 // and one still waiting for its turn after QUIVER_SMOKE_MAX_WAIT_MIN (180) gives up.
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,6 +25,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { build } from './build.mjs';
 import { usePerformanceCores } from './cores.mjs';
+import { clearRunFolders, makeRunFolder, withTempFolder } from './smoke-folder.mjs';
 import { takeSmokeLock } from './smoke-lock.mjs';
 
 /**
@@ -135,9 +136,10 @@ function minutes(name, fallback) {
   return value;
 }
 
-/** The builds and the Electron processes that run now, and the lock while this run has it. */
+/** The builds and the Electron processes that run now, and the lock and the temporary folder while this run has them. */
 const children = new Set();
 let lock = null;
+let folder = null;
 let ending = false;
 
 const over = (child) => child.exitCode !== null || child.signalCode !== null;
@@ -162,6 +164,7 @@ async function end(code, message) {
   const gone = Promise.all(running.map((child) => new Promise((resolve) => child.once('exit', resolve))));
   running.forEach(stop);
   await Promise.race([gone, new Promise((resolve) => setTimeout(resolve, 5000))]);
+  if (folder) await clearRunFolders();
   await lock?.release();
   process.exit(code);
 }
@@ -193,14 +196,17 @@ if (shots) {
   if (existsSync(shots)) for (const file of readdirSync(shots)) if (/^failed-.*\.png$/.test(file)) rmSync(path.join(shots, file));
 }
 // QUIVER_SMOKE_NODE runs the fakes, the fixtures and the command line: this Node rather than Electron as Node.
-const env = { ...process.env, QUIVER_SMOKE: '1', QUIVER_SMOKE_NODE: process.execPath };
+await clearRunFolders();
+folder = makeRunFolder();
+const env = { ...withTempFolder(process.env, folder), QUIVER_SMOKE: '1', QUIVER_SMOKE_NODE: process.execPath };
 delete env.QUIVER_SMOKE_SKIP;
 // gh and git would use the caller's own GitHub token; the checks sign in to a fake gh.
 delete env.GH_TOKEN;
 delete env.GITHUB_TOKEN;
 if (shots) env.QUIVER_SMOKE_SHOTS = shots;
 else delete env.QUIVER_SMOKE_SHOTS;
-const reports = mkdtempSync(path.join(os.tmpdir(), 'quiver-smoke-reports-'));
+const reports = path.join(folder, 'reports');
+mkdirSync(reports);
 
 /**
  * The parts spread over `jobs` processes, the longest first and each to the process with the least to do. Every part
@@ -318,7 +324,6 @@ if (repeat.length) {
   onlyBeside = checks.filter((name) => !again.includes(name));
   failed = [...crashes, ...again];
 }
-rmSync(reports, { recursive: true, force: true });
 if (slowest) {
   console.log('---------- sections ----------');
   const sections = results.flatMap(({ result }) => Object.entries(result?.sections ?? {})).sort((a, b) => b[1] - a[1]);
