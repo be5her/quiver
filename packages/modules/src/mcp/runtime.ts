@@ -482,6 +482,11 @@ export class McpRuntime {
         return fallback;
       }
     };
+    // What the server does not offer is an empty list from the start. Left unread, every read of it would come here and
+    // announce new lists, and the view that listens would read it again, over and over.
+    if (!caps.tools) s.tools = [];
+    if (!caps.resources) s.resources = s.templates = [];
+    if (!caps.prompts) s.prompts = [];
     if ((which === 'all' || which === 'tools') && caps.tools) {
       const tools = await guard('tools', () => paginate((cursor) => client.listTools({ cursor }).then((r) => ({ items: r.tools, next: r.nextCursor }))), []);
       if (gen !== s.generation) return;
@@ -498,12 +503,6 @@ export class McpRuntime {
       const prompts = await guard('prompts', () => paginate((cursor) => client.listPrompts({ cursor }).then((r) => ({ items: r.prompts, next: r.nextCursor }))), []);
       if (gen !== s.generation) return;
       s.prompts = prompts as McpPrompt[];
-    }
-    if (which === 'all') {
-      s.tools ??= [];
-      s.resources ??= [];
-      s.templates ??= [];
-      s.prompts ??= [];
     }
     this.notify(s, 'lists');
   }

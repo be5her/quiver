@@ -16,7 +16,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(root, 'package.json'));
 const stamps = path.join(root, 'node_modules', '.cache', 'quiver-build');
-const SHARED = ['packages', 'package.json', 'package-lock.json', 'tsconfig.base.json', 'scripts/build.mjs'];
+// npm keeps in `node_modules/.package-lock.json` what is really installed: a pull changes the lock file before `npm install` does the packages.
+const SHARED = ['packages', 'package.json', 'package-lock.json', 'node_modules/.package-lock.json', 'tsconfig.base.json', 'scripts/build.mjs'];
 
 const TARGETS = [
   {

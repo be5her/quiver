@@ -47,6 +47,24 @@ const inspector = definePart({
     const stdioGone = await run<McpServerSummary>('mcp.server.get', { id: stdio.id }, ws.id);
     check('mcp inspector: a stdio server that exits is reported', stdioGone.status === 'disconnected' && (stdioGone.error ?? '').includes('exited') && stdioGone.pid === null, { status: stdioGone.status, error: stdioGone.error });
 
+    // Read while the first listing is still under way, as the view does: what the server does not offer is empty at once, and
+    // reading it announces nothing, or the view would read it again and again until the listing ends.
+    const slow = await run<McpServerSummary>('mcp.server.save', { server: { name: 'smoke slow', transport: 'stdio', command: fakeStdio.node, args: [fakeStdio.script], env: [{ id: 'e1', key: 'SMOKE_MCP_LIST_MS', value: '400', enabled: true }] } }, ws.id);
+    const connecting = run<McpServerSummary>('mcp.connect', { id: slow.id }, ws.id);
+    await until(async () => (await status(slow.id)) === 'connected');
+    let announced = 0;
+    const emit = t.host.emit;
+    t.host.emit = function (event, payload) {
+      if (event === 'mcp.changed' && (payload as { reason: string }).reason === 'lists') announced++;
+      return emit.call(this, event, payload);
+    };
+    for (let i = 0; i < 3; i++) for (const id of ['mcp.resource.list', 'mcp.prompt.list']) await run(id, { id: slow.id }, ws.id);
+    const whileListing = announced;
+    const slowOpen = await connecting;
+    t.host.emit = emit;
+    await run('mcp.server.delete', { id: slow.id }, ws.id);
+    check('mcp inspector: reading lists a server does not offer, while it still lists its tools, announces no change', whileListing === 0 && announced === 1 && slowOpen.toolCount === 2, { whileListing, announced, tools: slowOpen.toolCount });
+
     const http = await run<McpServerSummary>('mcp.server.save', { server: { name: 'smoke http', transport: 'http', url: fakeMcp.httpUrl, auth: { type: 'bearer', token: '{{token}}' }, headers: [{ id: 'h1', key: 'X-Smoke', value: '{{token}}', enabled: true }] } }, ws.id);
     await run('mcp.connect', { id: http.id }, ws.id);
     const echo = await run<McpToolCallOutcome>('mcp.tool.call', { id: http.id, name: 'echo', arguments: { text: 'hi' } }, ws.id);

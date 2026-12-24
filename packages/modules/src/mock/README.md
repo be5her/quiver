@@ -30,4 +30,4 @@ The smoke starts real listeners and checks that:
 
 In the UI it opens a server from its row, a route in the editor, and the request list, which updates live, with a request's detail.
 
-The smoke checks are in [`src/main/smoke/parts/mock.ts`](../../../../src/main/smoke/parts/mock.ts); `npm run smoke -- mock` runs them alone, with `--shots` for the UI checks. Path matching, templates, `HEAD`, the helpers of replay and forward and the 500-entry port list are unit-tested in `packages/core/src/models/mock.test.ts`.
+The smoke checks are in [`src/main/smoke/parts/mock.ts`](../../../../src/main/smoke/parts/mock.ts); `npm run smoke -- mock` runs them alone, with `--shots` for the UI checks. Path matching, templates, `HEAD`, the helpers of replay and forward and the 500-entry port list are unit-tested in `packages/core/src/models/mock.test.ts`, and a second start while the first is under way in `server.test.ts` here.

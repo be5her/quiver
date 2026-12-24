@@ -192,12 +192,20 @@ describe('unwrapGit', () => {
 
   it('gives the real git of the same installation for the wrapper on PATH, and any other git as it is', () => {
     const real = put('Git', 'mingw64', 'bin', 'git.exe');
-    expect(unwrapGit(put('Git', 'cmd', 'git.exe'))).toBe(real);
-    expect(unwrapGit(put('Git', 'bin', 'git.exe'))).toBe(real);
-    expect(unwrapGit(real)).toBe(real);
+    expect(unwrapGit(put('Git', 'cmd', 'git.exe'), {})).toBe(real);
+    expect(unwrapGit(put('Git', 'bin', 'git.exe'), {})).toBe(real);
+    expect(unwrapGit(real, {})).toBe(real);
     const arm = put('Arm', 'clangarm64', 'bin', 'git.exe');
-    expect(unwrapGit(put('Arm', 'cmd', 'git.exe'))).toBe(arm);
+    expect(unwrapGit(put('Arm', 'cmd', 'git.exe'), {})).toBe(arm);
     // No real git beside it, a shim of a package manager, another name: untouched.
-    for (const other of [put('Alone', 'cmd', 'git.exe'), put('Git', 'shims', 'git.exe'), put('Git', 'cmd', 'git.com')]) expect(unwrapGit(other)).toBe(other);
+    for (const other of [put('Alone', 'cmd', 'git.exe'), put('Git', 'shims', 'git.exe'), put('Git', 'cmd', 'git.com')]) expect(unwrapGit(other, {})).toBe(other);
+  });
+
+  it.runIf(process.platform === 'win32')('keeps the wrapper where MSYSTEM is set without an sh on PATH, as git then does not add the folder of its own', () => {
+    const real = put('Bash', 'mingw64', 'bin', 'git.exe');
+    const wrapper = put('Bash', 'cmd', 'git.exe');
+    const sh = put('Bash', 'usr', 'bin', 'sh.exe');
+    expect(unwrapGit(wrapper, { MSYSTEM: 'MINGW64', PATH: path.dirname(wrapper) })).toBe(wrapper);
+    expect(unwrapGit(wrapper, { MSYSTEM: 'MINGW64', PATH: path.dirname(sh) })).toBe(real);
   });
 });

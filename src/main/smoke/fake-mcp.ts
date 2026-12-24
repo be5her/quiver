@@ -48,7 +48,7 @@ rl.on('line', (line) => {
   }
   if (method === 'notifications/initialized') return;
   if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });
-  if (method === 'tools/list') return send({ jsonrpc: '2.0', id, result: { tools } });
+  if (method === 'tools/list') return setTimeout(() => send({ jsonrpc: '2.0', id, result: { tools } }), Number(process.env.SMOKE_MCP_LIST_MS) || 0);
   if (method === 'tools/call') {
     if (params.name === 'env_echo') {
       const text = JSON.stringify({ var: process.env.SMOKE_MCP_VAR ?? null, cwd: process.cwd(), argv: process.argv.slice(2) });

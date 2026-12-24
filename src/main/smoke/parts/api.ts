@@ -1044,6 +1044,14 @@ export default definePart({
         const filled = await see(`${url} === '{{baseUrl}}/things/{{smokeWho}}' && ${id('api-url')}.closest('div.flex')?.querySelector('select')?.value === 'POST'`);
         check('ui: a curl command pasted into a quick request fills it and says what it left out', noted && filled, { noted, filled });
 
+        // Asked from the tab's menu, as Close Others or closing the workspace would.
+        await rightClick(one('[data-testid=tab][aria-selected=true]'));
+        await click(one('[data-testid=tab-menu-close]'));
+        const askedToClose = await see(`[...document.querySelectorAll('div.fixed h2')].some((h) => h.textContent.trim().startsWith('Close'))`);
+        if (askedToClose) await click(button('Cancel'));
+        const keptOpen = await see(`!document.querySelector('div.fixed h2') && ${url} === '{{baseUrl}}/things/{{smokeWho}}'`);
+        check('ui: closing a tab with edits not kept anywhere asks first, and Cancel keeps them', askedToClose && keptOpen, { askedToClose, keptOpen });
+
         const cardPart = (part: string) => one(`[data-testid=variable-card-${part}]`);
         const hover = `(() => {
           const input = ${id('api-url')};
@@ -1188,6 +1196,17 @@ export default definePart({
         await need(`${url} === '{{baseUrl}}/by-agent'`);
         await fs.writeFile(file, (await fs.readFile(file, 'utf8')).replace('/by-agent', '/changed-on-disk'));
         const followed = await see(`${url} === '{{baseUrl}}/changed-on-disk'`);
+        // Moved while its tab has edits not saved: saving them keeps the edit and the new place.
+        await click(id('api-section-settings'));
+        await fill(id('api-option-timeout'), '120');
+        const save = `[...document.querySelectorAll('button')].find((b) => b.offsetParent !== null && b.title === 'Ctrl+S')`;
+        const edited = await see(`${save}?.textContent.trim() === 'Save*'`);
+        await run('api.request.move', { id: added.id, collectionId: made.id }, ws.id);
+        await click(save);
+        const stored = async () => run<ApiRequest>('api.request.get', { id: added.id }, ws.id);
+        const saved = await until(async () => (await stored()).options?.timeoutMs === 120_000);
+        const place = (await stored()).collectionId;
+        check('ui: saving edits made before the request was moved elsewhere keeps the edits and the move', edited && saved && place === made.id, { edited, saved, place });
         await closeTab();
         await fs.rm(file);
         const gone = await see(`!${rowOf('ui by agent')}`);

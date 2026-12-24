@@ -57,6 +57,8 @@ interface ServerState {
   host: HostApi | null;
   definition: MockServer;
   http: Server | null;
+  /** The start under way: a second one meanwhile (the user's click while it starts by itself) shares it. */
+  starting: Promise<MockServerSummary> | null;
   boundPort: number;
   error: string | null;
   log: MockCapturedRequest[];
@@ -166,6 +168,7 @@ export class MockRuntime {
         host: null,
         definition,
         http: null,
+        starting: null,
         boundPort: 0,
         error: null,
         log: [],
@@ -219,6 +222,11 @@ export class MockRuntime {
     const s = this.state(ws, definition);
     s.host = host;
     if (s.http) return this.summary(ws, s.definition);
+    s.starting ??= this.listen(s, ws, host, definition).finally(() => (s.starting = null));
+    return s.starting;
+  }
+
+  private async listen(s: ServerState, ws: WorkspaceApi, host: HostApi, definition: MockServer): Promise<MockServerSummary> {
     s.definition = definition;
     await this.ensureLog(s);
     const server = createServer((req, res) => this.handle(s, req, res));

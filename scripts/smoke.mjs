@@ -343,7 +343,11 @@ if (groups.length > 1) {
     const times = Object.entries(r.ms).filter(([, ms]) => ms >= 50);
     console.log(`${r.name.padEnd(9)} ${String(r.checks).padStart(4)} checks${r.failed ? ` (${r.failed} failed)` : ''}  ${times.map(([phase, ms]) => `${phase} ${seconds(ms)}`).join(', ')}`);
   }
-  if (onlyBeside.length) console.log(`Failed beside the other processes and passed alone (${onlyBeside.length}): ${onlyBeside.join(', ')}`);
+  if (onlyBeside.length) {
+    console.log(`Failed beside the other processes and passed alone (${onlyBeside.length}): ${onlyBeside.join(', ')}`);
+    // On GitHub also as a warning on the run, where a green result would hide it.
+    if (process.env.GITHUB_ACTIONS) for (const name of onlyBeside) console.log(`::warning title=Smoke check passed only when run again::${name.replace(/%/g, '%25').replace(/[\r\n]+/g, ' ')}`);
+  }
   const passes = results.reduce((sum, { result }) => sum + (result?.passes ?? 0), 0) + onlyBeside.length;
   console.log(failed.length ? `SMOKE FAILED: ${failed.join(', ')}` : `SMOKE PASSED (${passes} checks${full ? '' : `, parts: ${units.join(' ')}`}) in ${seconds(Date.now() - started)}`);
 }

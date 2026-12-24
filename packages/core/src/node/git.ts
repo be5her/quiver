@@ -17,9 +17,11 @@ const GIT_MISS_MS = 10_000;
 /**
  * Git for Windows puts `<root>\cmd\git.exe` on PATH, a small program that only starts the real git of the same
  * installation and passes everything through: two processes for every command. This is the real one when it is there;
- * git sets up the environment the wrapper would (PATH, MSYSTEM, HOME) by itself.
+ * git sets up the environment the wrapper would (PATH, MSYSTEM, HOME) by itself, but only while MSYSTEM is not set. Where
+ * Quiver inherited one and there is no `sh` on PATH, the wrapper stays, or hooks and aliases would find none.
  */
-export function unwrapGit(program: string): string {
+export function unwrapGit(program: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (env.MSYSTEM && !whichProgram('sh', env)) return program;
   const dir = path.dirname(program);
   if (path.basename(program).toLowerCase() !== 'git.exe' || !['cmd', 'bin'].includes(path.basename(dir).toLowerCase())) return program;
   const root = path.dirname(dir);
