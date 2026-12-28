@@ -33,11 +33,19 @@ export class LinkOpener {
   private busy = false;
   /** A link came while another was being opened. */
   private more = false;
+  /** The link the user gave in Quiver itself, waiting for its turn; the last one, as in the host. */
+  private given: string | null = null;
 
   /** Register what the modules' links open; returns the function that takes them out. */
   register(): () => void {
     const targets = runInInjectionContext(this.injector, () => modules.map((m) => m.links?.() ?? {}));
     return this.links.register(Object.assign({}, ...targets) as Record<string, LinkTarget>);
+  }
+
+  /** Open a link the user pasted into Quiver, with the questions of any other: it was still written by someone else. */
+  openUrl(url: string): Promise<void> {
+    this.given = url;
+    return this.take();
   }
 
   /**
@@ -51,6 +59,9 @@ export class LinkOpener {
     try {
       while (this.more) {
         this.more = false;
+        const given = this.given;
+        this.given = null;
+        if (given) await this.open(given);
         const { url } = await this.host.invoke<{ url: string | null }>('link.take', {}, null);
         if (url) await this.open(url);
       }

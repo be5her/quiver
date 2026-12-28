@@ -103,6 +103,30 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     const went = await see(`${onScreen(opened.id)} && ${shown('api.request')}`);
     check('ui: a link to an open project that is not on screen asks before it goes there; Cancel stays, Go to project shows the item', asksToGo && stays && stayed && went, { asksToGo, stays, stayed, went });
 
+    // Pasted into the command palette, a link opens like one that was clicked: with the question, and a reason when it is wrong.
+    await js(`document.querySelector('[data-testid=workspace-tab][data-drag-id="${ws.id}"]').click()`);
+    await see(onScreen(ws.id));
+    const palette = `document.querySelector('.palette-input')`;
+    const paste = async (text: string) => {
+      if (!(await js(`!!${palette}`))) await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))`);
+      await see(`!!${palette}`);
+      await js(`(() => { const i = ${palette}; i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    };
+    const enter = () => js(`${palette}.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))`);
+    const entries = `[...document.querySelectorAll('.palette-item')].map((e) => e.textContent.replace(/\\s+/g, ' ').trim())`;
+    await paste('quiver://run/runner.task/1');
+    const explains = await see(`${entries}.length === 0 && document.querySelector('[data-testid=palette-empty]')?.textContent.includes('quiver://open/')`);
+    await enter();
+    const nothing = Boolean(await js(`!!${palette} && ${message} === undefined`));
+    await paste(`  ${link(`runner.script/${items.script}`)} `);
+    const oneEntry = await see(`${entries}.length === 1 && ${entries}[0].includes('Open link') && ${entries}[0].includes('runner.script in ${REPO}')`);
+    await shot('28f-link-in-palette-dark');
+    await enter();
+    const paletteAsks = (await see(`${message}?.includes(${JSON.stringify(path.basename(project.folder))})`)) && Boolean(await js(`!${palette} && ${onScreen(ws.id)}`));
+    await js(`${dialogButton('Go to project')}?.click()`);
+    const fromPalette = await see(`${onScreen(opened.id)} && ${shown('runner.script')}`);
+    check('ui: a link pasted into the command palette is its only entry and opens after the same question; a wrong one says why and does nothing', explains && nothing && oneEntry && paletteAsks && fromPalette, { explains, nothing, oneEntry, paletteAsks, fromPalette, entries: await js(entries) });
+
     // Every kind of link. Copy link of the tab it opened gives the link back, with what is on screen.
     // No two in a row open the same tab: it would be on screen before the second link did anything.
     const kinds: [type: string, title: string, rest: string][] = [
