@@ -1,4 +1,4 @@
-import { Service, signal } from '@angular/core';
+import { Service, signal, untracked } from '@angular/core';
 
 export interface PromptOptions {
   title: string;
@@ -38,7 +38,10 @@ export type PendingDialog =
   | { kind: 'prompt'; options: PromptOptions; resolve(value: string | null, choice?: string): void }
   | { kind: 'confirm'; options: ConfirmOptions; resolve(value: boolean): void };
 
-/** Prompt and confirm dialogs as promises. The shell's dialog host draws the pending one. */
+/**
+ * Prompt and confirm dialogs as promises. The shell's dialog host draws the pending one. A dialog opened over another
+ * takes its place, and the one that had it is cancelled: whoever waits for its answer always gets one.
+ */
 @Service()
 export class Dialogs {
   private readonly current = signal<PendingDialog | null>(null);
@@ -47,28 +50,30 @@ export class Dialogs {
 
   prompt(options: PromptOptions): Promise<string | null> {
     return new Promise((resolve) => {
-      this.current.set({
+      const dialog: PendingDialog = {
         kind: 'prompt',
         options,
         resolve: (value) => {
-          this.current.set(null);
+          this.close(dialog);
           resolve(value);
         },
-      });
+      };
+      this.show(dialog);
     });
   }
 
   /** A prompt with a select next to the text; resolves with both, or null when cancelled. */
   promptWithChoice(options: PromptOptions & { choice: PromptChoice }): Promise<PromptResult | null> {
     return new Promise((resolve) => {
-      this.current.set({
+      const dialog: PendingDialog = {
         kind: 'prompt',
         options,
         resolve: (value, choice) => {
-          this.current.set(null);
+          this.close(dialog);
           resolve(value === null ? null : { value, choice: choice ?? options.choice.defaultValue });
         },
-      });
+      };
+      this.show(dialog);
     });
   }
 
@@ -79,14 +84,27 @@ export class Dialogs {
 
   confirm(options: ConfirmOptions): Promise<boolean> {
     return new Promise((resolve) => {
-      this.current.set({
+      const dialog: PendingDialog = {
         kind: 'confirm',
         options,
         resolve: (value) => {
-          this.current.set(null);
+          this.close(dialog);
           resolve(value);
         },
-      });
+      };
+      this.show(dialog);
     });
+  }
+
+  private show(dialog: PendingDialog): void {
+    const replaced = untracked(this.current);
+    this.current.set(dialog);
+    if (replaced?.kind === 'prompt') replaced.resolve(null);
+    else replaced?.resolve(false);
+  }
+
+  /** Off the screen, unless another has taken its place already. */
+  private close(dialog: PendingDialog): void {
+    if (untracked(this.current) === dialog) this.current.set(null);
   }
 }

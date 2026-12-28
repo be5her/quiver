@@ -9,7 +9,7 @@ quiver://open/mock.server/1f0c9a2b7d3e4f56?repo=github.com/be5her/quiver&view=ro
 
 ## Which project
 
-Items are committed files, so everyone who has the project has them under the same ids, but its folder is somewhere else on each machine. A link therefore names the project by its git remote (`repo`), and Quiver looks for a folder that has it: the workspace on screen first, then the other open ones, then the recent folders. A recent folder is opened only after you say so; a project Quiver has never opened gives a message to open its folder first. With a fork, the link names the repository it was forked from, as `gh` picks it (the remote marked by `gh repo set-default`, `upstream`, `github`, `origin`, then the first); any remote of a folder counts as a match. The `https`, `ssh` and `git@host:` addresses of a repository are the same one, on Azure DevOps too; a shorthand from someone's own git settings (`insteadOf`) or an alias from their `~/.ssh/config` is not resolved, so a link copied there only matches a folder that uses the same one.
+Items are committed files, so everyone who has the project has them under the same ids, but its folder is somewhere else on each machine. A link therefore names the project by its git remote (`repo`), and Quiver looks for a folder that has it: the workspace on screen first, then the other open ones, then the recent folders. Quiver asks before it goes to another project than the one on screen, open or not; a project Quiver has never opened gives a message to open its folder first. With a fork, the link names the repository it was forked from, as `gh` picks it (the remote marked by `gh repo set-default`, `upstream`, `github`, `origin`, then the first); any remote of a folder counts as a match. The `https`, `ssh` and `git@host:` addresses of a repository are the same one, on Azure DevOps too; a shorthand from someone's own git settings (`insteadOf`) or an alias from their `~/.ssh/config` is not resolved, so a link copied there only matches a folder that uses the same one.
 
 A project without a remote gets `workspace=<id>` instead. That id comes from the folder's path, so such a link only works on the machine it was copied on, and Copy link says so.
 
@@ -42,10 +42,9 @@ Any web page can fire a link, so opening one only shows something. It never send
 
 A saved query, a topic and a queue connect when you open them yourself, to complete names or show messages. Opened by a link they say so and wait for **Load** (running the query, or opening the item from the sidebar, does the same); they still wait after a restart. A tab you had loaded already comes up as it is. The Access section of a database connection's settings, which asks Grafana or Teleport what there is, stays folded until you open it. For the same reason these links leave the sidebar where it is: its expanded connections would connect.
 
-What still happens without a click:
+Going to another project takes your answer to a question, because it does more than show the item: the tabs and the sidebar you left open there load, a table's rows included, and agents that follow the window work in that project from then on.
 
-- The Git tabs read with git, and pull requests with `gh`, which asks GitHub.
-- A project that is open but was not on screen comes up as when you switch to it, so the tabs you left open in it load, a table's rows included.
+What still happens without a click: the Git tabs read with git, and pull requests with `gh`, which asks GitHub.
 
 Links carry no text that would be run, such as SQL; views that run on opening (logs, tables, Metabase, schema search) have no links yet for that reason.
 
@@ -61,7 +60,7 @@ An installed Quiver registers the scheme: on Windows for your user when it start
 
 - `packages/core/src/deep-link.ts` knows only what all links share: the shape, the length, the project and the names of remotes.
 - Each module declares what its links open in `links` of its `defineModuleUI`, with `linkTarget` from `packages/ui/src/links/links.ts`: a zod schema for its parameters (and `id` for one `find` does not look up), `find` to read the item from a workspace that is not on screen yet, `open` to show it, and `ofTab` to write the link of an open tab. The name of a target is the type of the tab it opens. A tab adds what it shows with `injectTabLink`, and `DeepLinks.menuItem` is Copy link for a sidebar's menu. The names `repo` and `workspace` are taken.
-- `src/renderer/src/app/link-opener.ts` does the rest: it parses, checks the id and the parameters, finds the workspace, reads the item, switches, waits for the tabs to be restored and calls the module.
+- `src/renderer/src/app/link-opener.ts` does the rest: it parses, checks the id and the parameters, finds the workspace, reads the item, asks before it switches, waits for the tabs to be restored and calls the module.
 - The main process (`src/main/index.ts`) gets the link from the command line, a second launch or macOS's `open-url`, keeps it in the host (`Host.openLink`) and shows the window, which takes it with `link.take`.
 - A target whose tab or sidebar reaches a server by being shown says `connects`, and its `open` sets `held` on the tab. The tab then disables what it would load (`enabled` of its resources) and shows `HeldNotice`, whose Load clears it; opening the tab again without `held` clears it too.
 - A new target must keep to [what a link may do](#what-a-link-may-do). Add it to the table above and to the list in `src/main/smoke/link-checks.ts`, which opens every one and copies it back.

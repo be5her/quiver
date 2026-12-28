@@ -19,8 +19,8 @@ const ItemIdSchema = z.string().regex(/^[\w.-]{1,128}$/, 'it is not the id of an
 /**
  * Opens the `quiver://` links the system hands to Quiver: reads the link, finds the workspace it is for, waits for its
  * tabs to be restored and passes the item to the module that registered the target. Links come from anywhere, a web
- * page included, so a folder that is not open is only opened when the user says so, and a module only shows things
- * (see `LinkTarget`).
+ * page included, so Quiver leaves the project on screen only when the user says so, and a module only shows things (see
+ * `LinkTarget`).
  */
 @Service()
 export class LinkOpener {
@@ -68,11 +68,14 @@ export class LinkOpener {
       // All that can be wrong with the link itself is known before anything on screen changes.
       if (link.id !== null) checked(target.id ?? ItemIdSchema, link.id, 'Its id');
       const params = target.params ? checked(target.params, link.params, 'Its parameter') : {};
-      const workspaceId = await this.workspaceOf(link);
+      const { workspaceId, agreed } = await this.workspaceOf(link);
       const item = link.id !== null && target.find ? await target.find(link.id, workspaceId) : { id: link.id ?? '' };
-      // Closed by the user while the item was read.
+      if (!agreed) await this.askToSwitch(workspaceId);
+      // Closed by the user while the item was read or the question was on screen.
       if (!untracked(this.app.workspaces).some((w) => w.id === workspaceId)) return;
       this.app.activeWorkspaceId.set(workspaceId);
+      // At once, so a project shown for the first time does not bring up another module's sidebar meanwhile.
+      if (!target.connects) this.app.setActiveModule(link.target.split('.')[0]);
       // Restoring a workspace's tabs replaces the ones it has, so a tab opened before that would be gone. They are only
       // restored while the workspace is on screen: a user who leaves it does not want the link's tab later either.
       await this.when(
@@ -80,7 +83,6 @@ export class LinkOpener {
         () => this.app.activeWorkspaceId() !== workspaceId,
       );
       target.open(item, params);
-      if (!target.connects) this.app.setActiveModule(link.target.split('.')[0]);
     } catch (err) {
       if (err instanceof Dropped) return;
       await this.dialogFree();
@@ -88,8 +90,11 @@ export class LinkOpener {
     }
   }
 
-  /** The workspace a link is for: the one on screen when it fits, else another open one, else a recent folder the user agrees to open. */
-  private async workspaceOf(link: DeepLink): Promise<string> {
+  /**
+   * The workspace a link is for: the one on screen when it fits, else another open one, else a recent folder, which is
+   * opened here once the user has agreed.
+   */
+  private async workspaceOf(link: DeepLink): Promise<{ workspaceId: string; agreed: boolean }> {
     let folders: RepoFolders;
     let missing: string;
     if (link.repo) {
@@ -102,12 +107,25 @@ export class LinkOpener {
     } else throw new QuiverError('INVALID_INPUT', 'The link does not say which project it is for.');
     const active = untracked(this.app.activeWorkspaceId);
     const open = folders.open.find((w) => w.id === active) ?? folders.open[0];
-    if (open) return open.id;
+    if (open) return { workspaceId: open.id, agreed: false };
     const recent = folders.recent[0];
     if (!recent) throw new QuiverError('NOT_FOUND', missing);
     await this.dialogFree();
     if (!(await this.dialogs.confirm({ title: `Open ${recent.name}?`, message: `A link leads to this project, which is not open:\n${recent.path}`, confirmLabel: 'Open project' }))) throw new Dropped();
-    return (await this.host.invoke<WorkspaceInfo>('workspace.open', { path: recent.path }, null)).id;
+    return { workspaceId: (await this.host.invoke<WorkspaceInfo>('workspace.open', { path: recent.path }, null)).id, agreed: true };
+  }
+
+  /**
+   * Another project coming on screen loads the tabs and the sidebar left open in it, which may connect, and agents that
+   * follow the window work in it from then on. A link must not do that by itself.
+   */
+  private async askToSwitch(workspaceId: string): Promise<void> {
+    if (untracked(this.app.activeWorkspaceId) === workspaceId) return;
+    await this.dialogFree();
+    const workspace = untracked(this.app.workspaces).find((w) => w.id === workspaceId);
+    if (!workspace || untracked(this.app.activeWorkspaceId) === workspaceId) return;
+    const message = `A link leads to this project. Going there loads the tabs you left open in it, as switching to it does:\n${workspace.path}`;
+    if (!(await this.dialogs.confirm({ title: `Go to ${workspace.name}?`, message, confirmLabel: 'Go to project' }))) throw new Dropped();
   }
 
   /** A link must not take the place of a question the user is being asked. */

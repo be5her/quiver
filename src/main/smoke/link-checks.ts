@@ -87,11 +87,27 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     await shot('28b-link-opened-dark');
     check('ui: a link to a project that is not open asks first, unless the link itself is wrong; Cancel opens nothing, Open project opens it, keeps its tabs and shows the item', early && asked && refused && inProject && both, { early, asked, refused, inProject, tabs: await tabs() });
 
-    // Every kind of link, from another workspace. Copy link of the tab it opened gives the link back, with what is on screen.
+    // Open but not on screen: a link asks before it leaves the project there. The project on screen needs no question.
+    const onScreen = (id: string) => `document.querySelector('[data-testid=workspace-tab][aria-selected=true]')?.getAttribute('data-drag-id') === '${id}'`;
+    await js(`document.querySelector('[data-testid=workspace-tab][data-drag-id="${ws.id}"]').click()`);
+    await see(onScreen(ws.id));
+    host.openLink(link(`api.request/${items.request}`));
+    const asksToGo = await see(`${message}?.includes(${JSON.stringify(path.basename(project.folder))})`);
+    await shot('28e-link-asks-to-go-dark');
+    const stays = Boolean(await js(onScreen(ws.id)));
+    await js(`${dialogButton('Cancel')}.click()`);
+    const stayed = (await see(`${message} === undefined`)) && Boolean(await js(onScreen(ws.id)));
+    host.openLink(link(`api.request/${items.request}`));
+    await see(`!!${message}`);
+    await js(`${dialogButton('Go to project')}.click()`);
+    const went = await see(`${onScreen(opened.id)} && ${shown('api.request')}`);
+    check('ui: a link to an open project that is not on screen asks before it goes there; Cancel stays, Go to project shows the item', asksToGo && stays && stayed && went, { asksToGo, stays, stayed, went });
+
+    // Every kind of link. Copy link of the tab it opened gives the link back, with what is on screen.
     // No two in a row open the same tab: it would be on screen before the second link did anything.
     const kinds: [type: string, title: string, rest: string][] = [
-      ['api.request', 'link request', items.request],
       ['api.collection', 'link collection', collection],
+      ['api.request', 'link request', items.request],
       ['api.environment', 'Env: link env', items.env],
       ['db.connection', 'link db', items.db],
       ['db.query', 'link query', items.query],
@@ -116,8 +132,7 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     for (const [type, title, rest] of kinds) {
       const [item, query] = rest.split('?');
       const url = `quiver://open/${type}${item ? `/${item}` : ''}?repo=${REPO}${query ? `&${query}` : ''}`;
-      await js(`window.__copied = null; document.querySelector('[data-testid=workspace-tab][data-drag-id="${ws.id}"]').click()`);
-      await see(`document.querySelector('[data-testid=workspace-tab][aria-selected=true]')?.getAttribute('data-drag-id') === '${ws.id}'`);
+      await js(`window.__copied = null; undefined`);
       host.openLink(url);
       const tab = `document.querySelector('[data-testid=tab][data-title=${JSON.stringify(title)}]')`;
       // The view is a chunk of its own, and until it is there the tab cannot say what it shows.
@@ -137,7 +152,7 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
       procs: (await run<unknown[]>('runner.proc.list', {}, opened.id)).length,
       reached,
     };
-    check('ui: a link of every kind switches to its project and opens the item on the view it names, Copy link of the tab gives the same link, and nothing was started or connected to', !wrong.length && !running.mock && running.mcp === 'disconnected' && running.socket === 'disconnected' && running.procs === 0 && running.reached === 0, { wrong, running });
+    check('ui: a link of every kind to the project on screen opens the item on the view it names, Copy link of the tab gives the same link, and nothing was started or connected to', !wrong.length && !running.mock && running.mcp === 'disconnected' && running.socket === 'disconnected' && running.procs === 0 && running.reached === 0, { wrong, running });
 
     // Load is the user's click: the query's tab connects, and the queue's reads its messages. A rename shows on the open tab.
     const showTab = (title: string) => js(`document.querySelector('[data-testid=tab][data-title=${JSON.stringify(title)}]').click()`);
@@ -167,6 +182,18 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     await js(`document.querySelector('[data-testid=dialog-ok]').click()`);
     const then = (await see(shown('mock.server'))) && (await js(message)) === undefined;
     check('ui: links open one after another: the second waits until the message about the first is closed', held && then, { held, then });
+
+    // Another dialog taking the place of a link's cancels it, so the links after it still open.
+    await js(`document.querySelector('[data-testid=activity-item][data-drag-id=api]').click()`);
+    await see(`!!document.querySelector('[aria-label="New collection"]')`);
+    host.openLink(link('mock.server/gone'));
+    await see(`!!${message}`);
+    await js(`document.querySelector('[aria-label="New collection"]').click()`);
+    const replaced = await see(`${message} === undefined && !!${dialogButton('Create')}`);
+    await js(`${dialogButton('Cancel')}.click()`);
+    host.openLink(link(`runner.script/${items.script}`));
+    const after = await see(shown('runner.script'));
+    check('ui: a dialog opened over that of a link takes its place, and the next link still opens', replaced && after, { replaced, after });
 
     // What cannot be opened says why, and opens nothing.
     const before = await tabs();
