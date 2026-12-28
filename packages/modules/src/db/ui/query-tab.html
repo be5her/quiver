@@ -12,6 +12,9 @@
   @if (hasSchemas()) {
     <select qSelect class="h-7 text-xs max-w-48" [title]="kind() === 'postgres' ? 'Schema' : 'Database'" (change)="pickDatabase($event)">
       <option value="" [selected]="!database()">{{ connection()?.database && kind() === 'mysql' ? connection()!.database + ' (default)' : kind() === 'postgres' ? 'public (default)' : 'Pick a database' }}</option>
+      @if (held() && database(); as db) {
+        <option [value]="db" selected>{{ db }}</option>
+      }
       @for (db of databases.value() ?? []; track db) {
         <option [value]="db" [selected]="db === database()">{{ db }}</option>
       }
@@ -59,6 +62,9 @@
   }
   <button qButton size="sm" [variant]="dirty() || !saved() ? 'secondary' : 'ghost'" [icon]="icons.Save" title="Ctrl+S" (click)="save()">{{ saved() ? 'Save' + (dirty() ? '*' : '') : 'Save as…' }}</button>
 </div>
+@if (held()) {
+  <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Quiver has not connected to {{ connection()?.name ?? 'the database' }} yet.</q-held-notice>
+}
 <div class="flex flex-col flex-1 min-h-0">
   <div class="basis-[42%] min-h-[120px] p-2 border-b border-edge flex flex-col gap-1" qApiVariables>
     <q-code-editor

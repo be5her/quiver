@@ -2,7 +2,8 @@ import { Service, inject, untracked } from '@angular/core';
 import type { MockServerSummary } from '@quiver/core';
 import { AppState, Dialogs, HostBridge, TabsState, Toasts } from '@quiver/ui';
 
-export type ServerView = 'routes' | 'requests' | 'settings';
+export const SERVER_VIEWS = ['routes', 'requests', 'settings'] as const;
+export type ServerView = (typeof SERVER_VIEWS)[number];
 export type ServerKind = 'mock' | 'webhook';
 
 /** Opens, creates, starts and stops mock servers. */

@@ -135,12 +135,12 @@
             </div>
           }
           <div class="rounded-md border border-edge">
-            <button type="button" class="w-full flex items-center gap-2 px-3 h-8 text-xs text-left hover:bg-elevated" data-testid="db-access-toggle" (click)="accessOpen.set(!accessOpen())">
-              <svg [qIcon]="accessOpen() ? icons.ChevronDown : icons.ChevronRight" class="size-3.5 text-muted"></svg>
+            <button type="button" class="w-full flex items-center gap-2 px-3 h-8 text-xs text-left hover:bg-elevated" data-testid="db-access-toggle" (click)="toggleAccess()">
+              <svg [qIcon]="accessShown() ? icons.ChevronDown : icons.ChevronRight" class="size-3.5 text-muted"></svg>
               <span class="font-medium">Access</span>
               <span class="text-muted truncate">{{ accessSummary() }}</span>
             </button>
-            @if (accessOpen()) {
+            @if (accessShown()) {
               <div class="px-3 pb-3 flex flex-col gap-3 border-t border-edge pt-3">
                 <div>
                   <label qLabel>How the server is reached</label>

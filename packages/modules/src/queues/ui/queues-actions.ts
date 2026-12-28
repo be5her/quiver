@@ -1,9 +1,12 @@
 import { Service, inject, signal, untracked } from '@angular/core';
 import type { QueueDestination, QueueKind } from '@quiver/core';
-import { AppState, Dialogs, HostBridge, TabsState, Toasts, TreeState, type ContextMenuItem } from '@quiver/ui';
+import { AppState, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, TreeState, type ContextMenuItem } from '@quiver/ui';
 import { KIND_LABEL, QUEUE_KINDS, destinationWord, type QueueConnectionSummary } from './queues-format';
 
 type ConnRef = Pick<QueueConnectionSummary, 'id' | 'name' | 'kind'>;
+
+/** The views of a topic or queue. */
+export const DESTINATION_VIEWS = ['messages', 'produce', 'tail', 'groups'] as const;
 
 /** Opens the Queues tabs, and creates, tests and deletes connections and destinations; whatever destroys data asks first. */
 @Service()
@@ -14,6 +17,7 @@ export class QueuesActions {
   private readonly tree = inject(TreeState);
   private readonly dialogs = inject(Dialogs);
   private readonly toasts = inject(Toasts);
+  private readonly links = inject(DeepLinks);
 
   private scope(): string {
     return untracked(this.app.scope);
@@ -42,6 +46,21 @@ export class QueuesActions {
     );
     // A tab that was already open keeps its data unless asked for another view.
     if (view) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, view, nonce: Date.now() } });
+  }
+
+  /**
+   * Open a topic or queue for a link: the tab contacts the broker only once the user loads it. One the user has loaded
+   * already comes up as it is, since another view could read from the broker again.
+   */
+  openDestinationHeld(conn: Pick<ConnRef, 'id'>, destination: string, view?: string): void {
+    const scope = this.scope();
+    const id = `${conn.id}:${destination}`;
+    const tab = this.tabs.openTab(
+      scope,
+      { type: 'queues.destination', title: destination, held: true, data: { id, connectionId: conn.id, destination, view, nonce: Date.now() } },
+      { singletonKey: `queues.destination:${id}` },
+    );
+    if (view && tab.held) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, view, nonce: Date.now() } });
   }
 
   async createConnection(kind?: QueueKind): Promise<void> {
@@ -251,6 +270,7 @@ export class QueuesActions {
       { label: `New ${word}…`, testId: 'queues-menu-new-destination', select: () => void this.createDestination(conn) },
       { label: 'Test connection', testId: 'queues-menu-test', select: () => void this.testConnection(conn) },
       { label: 'Edit connection', testId: 'queues-menu-edit', select: () => this.openConnectionTab(conn) },
+      this.links.menuItem({ target: 'queues.connection', id: conn.id }),
       'separator',
       { label: 'Delete connection', testId: 'queues-menu-delete', danger: true, select: () => void this.deleteConnection(conn) },
     ];
@@ -265,6 +285,8 @@ export class QueuesActions {
     ];
     if (conn.kind === 'kafka') items.push({ label: 'Consumer groups', select: () => this.openDestination(conn, destination, 'groups') });
     items.push(
+      'separator',
+      this.links.menuItem({ target: 'queues.destination', id: conn.id, params: { destination } }),
       'separator',
       { label: 'Purge…', testId: 'queues-menu-purge', danger: true, select: () => void this.purge(conn, destination) },
       { label: `Delete ${destinationWord(conn.kind)}…`, testId: 'queues-menu-delete-destination', danger: true, select: () => void this.deleteDestination(conn, destination) },

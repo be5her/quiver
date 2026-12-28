@@ -1,10 +1,11 @@
 import { Service, inject, untracked } from '@angular/core';
 import type { RunnerDiscoveredRow, RunnerProcInfo, RunnerTask } from '@quiver/core';
-import { AppState, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
+import { AppState, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
 import { isLive, taskState } from './runner-format';
 
 type TaskRef = Pick<RunnerTask, 'id' | 'name'>;
-export type TaskView = 'output' | 'settings';
+export const TASK_VIEWS = ['output', 'settings'] as const;
+export type TaskView = (typeof TASK_VIEWS)[number];
 
 /** The workspace an action began in, and the tabs that go with it. */
 export interface Place {
@@ -60,6 +61,7 @@ export class RunnerActions {
   private readonly tabs = inject(TabsState);
   private readonly dialogs = inject(Dialogs);
   private readonly toasts = inject(Toasts);
+  private readonly links = inject(DeepLinks);
 
   private scope(): string {
     return untracked(this.app.scope);
@@ -223,6 +225,7 @@ export class RunnerActions {
       'separator',
       { label: 'Output', select: () => this.openTask(task, 'output') },
       { label: 'Edit task', testId: 'runner-menu-edit', select: () => this.openTask(task, 'settings') },
+      this.links.menuItem({ target: 'runner.task', id: task.id }),
       'separator',
       { label: 'Delete task…', testId: 'runner-menu-delete', danger: true, select: () => void this.deleteTask(task, live) },
     ];

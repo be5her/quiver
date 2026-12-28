@@ -154,6 +154,12 @@ const section: SmokeSection = async (t) => ({
       check('git ui: the checks of a pull request show their failed log only when asked', unread && log, { unread, log });
       await shot('32i-git-pr-checks-light');
 
+      // A link knows a pull request by its number only.
+      t.host.openLink(`quiver://open/git.pr/2?workspace=${id}`);
+      const title = `#2 ${(await fake.getState()).prs.find((p) => p.number === 2)?.title}`;
+      const titled = await see(`document.querySelector('[data-testid=tab][aria-selected=true]')?.getAttribute('data-title') === ${JSON.stringify(title)}`);
+      check('git ui: a link to a pull request opens it, and its tab takes the title once it is read', titled, { title });
+
       // Back on the first workspace, the sidebar never shows this repository's files while it reads that one's.
       const here = await see(has(file('untracked', 'notes.txt')));
       await showWorkspace(t.ws.id);

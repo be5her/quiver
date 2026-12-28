@@ -4,6 +4,7 @@ import { accountCommands } from './commands-account';
 import { blameCommands } from './commands-blame';
 import { conflictCommands } from './commands-conflict';
 import { draftCommands } from './commands-draft';
+import { linkCommands } from './commands-link';
 import { localCommands, localLifecycle } from './commands-local';
 import { manageCommands } from './commands-manage';
 import { prCommands } from './commands-pr';
@@ -43,6 +44,6 @@ export const gitModule = defineModule({
   id: 'git',
   // Every command runs as the GitHub account its workspace chose (account.ts), down to each git and gh it starts,
   // and the trust gate knows the workspace whose approval it checks.
-  commands: asAgentScrubbed(asWorkspaceGit(asWorkspaceAccount([...accountCommands, ...localCommands, ...syncCommands, ...manageCommands, ...prCommands, ...draftCommands, ...blameCommands, ...conflictCommands, ...worktreeCommands]))),
+  commands: asAgentScrubbed(asWorkspaceGit(asWorkspaceAccount([...accountCommands, ...localCommands, ...syncCommands, ...manageCommands, ...prCommands, ...draftCommands, ...blameCommands, ...conflictCommands, ...worktreeCommands, ...linkCommands]))),
   ...localLifecycle,
 });

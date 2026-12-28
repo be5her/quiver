@@ -1,6 +1,6 @@
 import { Service, inject, untracked } from '@angular/core';
 import { hasSchemaFilter, newId, schemaNoun, type DbConnectionSummary, type DbKind, type SavedQuery } from '@quiver/core';
-import { AppState, CopyConnection, Dialogs, HostBridge, TabsState, Toasts, TreeState, type ContextMenuItem } from '@quiver/ui';
+import { AppState, CopyConnection, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, TreeState, type ContextMenuItem } from '@quiver/ui';
 import { DbConnectionOrder } from './connection-order';
 import { firstLine } from './db-format';
 import { DbSchemaFilterState } from './schema-filter-state';
@@ -11,6 +11,8 @@ export interface OpenQueryOptions {
   database?: string | null;
   text?: string;
   title?: string;
+  /** For a link: the tab connects only once the user loads or runs it (see `Tab.held`). */
+  held?: boolean;
 }
 
 /** What `db.connection.list` adds to a saved connection. */
@@ -28,12 +30,14 @@ export class DbActions {
   private readonly tree = inject(TreeState);
   private readonly dialogs = inject(Dialogs);
   private readonly copier = inject(CopyConnection);
+  private readonly links = inject(DeepLinks);
   private readonly toasts = inject(Toasts);
   private readonly order = inject(DbConnectionOrder);
   private readonly schemaFilters = inject(DbSchemaFilterState);
 
-  openConnectionTab(conn: { id: string; name: string }): void {
-    this.tabs.openTab(this.scope(), { type: 'db.connection', title: conn.name, data: { id: conn.id } }, { singletonKey: `db.connection:${conn.id}` });
+  /** `held` is for a link: the tab asks Grafana or Teleport nothing until its Access section is unfolded. */
+  openConnectionTab(conn: { id: string; name: string }, held = false): void {
+    this.tabs.openTab(this.scope(), { type: 'db.connection', title: conn.name, held, data: { id: conn.id } }, { singletonKey: `db.connection:${conn.id}` });
   }
 
   /** One draft tab per kind; it turns into the real connection's tab on save. A pasted URL prefills it. */
@@ -51,6 +55,7 @@ export class DbActions {
       {
         type: 'db.query',
         title: options.title ?? (options.text ? firstLine(options.text, 32) : 'Query'),
+        held: options.held,
         data: { id, queryId: options.queryId, connectionId: options.connectionId ?? null, database: options.database ?? null, text: options.text ?? '' },
       },
       options.queryId ? { singletonKey: `db.query:${options.queryId}` } : undefined,
@@ -113,6 +118,7 @@ export class DbActions {
     }
     items.push('separator', { label: 'Edit connection', select: () => this.openConnectionTab(conn) });
     items.push(this.copier.menuItem({ command: 'db.connection.copy', id: conn.id, name: conn.name }));
+    items.push(this.links.menuItem({ target: 'db.connection', id: conn.id }));
     items.push({ label: 'Disconnect', disabled: !conn.connected, select: () => void this.disconnect(conn) });
     const moves = this.order.moveItems(conn.id);
     if (moves.length) items.push('separator', ...moves);

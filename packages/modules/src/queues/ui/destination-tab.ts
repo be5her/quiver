@@ -1,23 +1,23 @@
 import { Component, DestroyRef, computed, inject, input, linkedSignal, signal, untracked } from '@angular/core';
 import type { QueueDestination, QueueMessage } from '@quiver/core';
-import { Button, HostBridge, Icon, Segment, Segmented, Spinner, TabsState, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, HeldNotice, HostBridge, Icon, Segment, Segmented, Spinner, TabsState, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { Eraser, Inbox, RefreshCw, Trash2 } from 'lucide';
 import { QueuesGroupLag } from './group-lag';
 import { QueuesLiveTail } from './live-tail';
 import { QueuesPeekView } from './peek-view';
 import { QueuesProducer, type ProducerPreset } from './producer';
-import { QueuesActions } from './queues-actions';
+import { DESTINATION_VIEWS, QueuesActions } from './queues-actions';
 import { concernsDestination, injectQueuesChanged } from './queues-events';
 import { KIND_BADGE, destinationWord, kindClass, type QueueConnectionSummary } from './queues-format';
 import { QueuesTails } from './queues-tails';
 
-type View = 'messages' | 'produce' | 'tail' | 'groups';
-const VIEWS: View[] = ['messages', 'produce', 'tail', 'groups'];
+const VIEWS = DESTINATION_VIEWS;
+type View = (typeof VIEWS)[number];
 
 /** A topic or queue: its messages (peeked), a producer, a live tail and, on Kafka, the lag of the groups reading it. */
 @Component({
   selector: 'q-queues-destination-tab',
-  imports: [Button, Icon, QueuesGroupLag, QueuesLiveTail, QueuesPeekView, QueuesProducer, Segment, Segmented, Spinner],
+  imports: [Button, HeldNotice, Icon, QueuesGroupLag, QueuesLiveTail, QueuesPeekView, QueuesProducer, Segment, Segmented, Spinner],
   template: `
     @if (connection.error(); as error) {
       <div class="p-4 text-sm text-danger">{{ error.message }}</div>
@@ -30,7 +30,7 @@ const VIEWS: View[] = ['messages', 'produce', 'tail', 'groups'];
           <button type="button" class="text-xs text-muted hover:text-fg truncate shrink-0" title="Connection settings" (click)="actions.openConnectionTab(c)">{{ c.name }}</button>
           <span class="text-xs text-muted truncate min-w-0" data-testid="queues-destination-info">{{ infoText() }}</span>
           <span class="flex-1 min-w-4"></span>
-          <button qButton size="sm" variant="ghost" [icon]="icons.RefreshCw" [loading]="info.isLoading()" (click)="info.reload()">Refresh</button>
+          <button qButton size="sm" variant="ghost" [icon]="icons.RefreshCw" [loading]="info.isLoading()" [disabled]="held()" (click)="info.reload()">Refresh</button>
           <button qButton size="sm" variant="ghost" [icon]="icons.Eraser" [disabled]="missing()" data-testid="queues-purge" (click)="actions.purge(c, destination())">Purge</button>
           <button qButton size="sm" variant="danger" [icon]="icons.Trash2" [disabled]="missing()" data-testid="queues-delete-destination" (click)="actions.deleteDestination(c, destination())">Delete</button>
         </div>
@@ -42,35 +42,39 @@ const VIEWS: View[] = ['messages', 'produce', 'tail', 'groups'];
             <button qSegment="groups" data-testid="queues-view-groups">Consumer groups</button>
           }
         </q-segmented>
-        <div class="flex-1 min-h-0 flex flex-col">
-          @switch (view()) {
-            @case ('messages') {
-              <q-queues-peek-view [connectionId]="c.id" [destination]="destination()" [kind]="c.kind" [info]="info.value()" (produceAgain)="produceAgain($event)" />
-            }
-            @case ('groups') {
-              @if (c.kind === 'kafka') {
-                <q-queues-group-lag [connectionId]="c.id" [topic]="destination()" />
+        @if (held()) {
+          <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Quiver has not contacted {{ c.name }} yet.</q-held-notice>
+        } @else {
+          <div class="flex-1 min-h-0 flex flex-col">
+            @switch (view()) {
+              @case ('messages') {
+                <q-queues-peek-view [connectionId]="c.id" [destination]="destination()" [kind]="c.kind" [info]="info.value()" (produceAgain)="produceAgain($event)" />
+              }
+              @case ('groups') {
+                @if (c.kind === 'kafka') {
+                  <q-queues-group-lag [connectionId]="c.id" [topic]="destination()" />
+                }
               }
             }
-          }
-          @if (producerVisited()) {
-            <!-- Kept while the tab is open, so a message being written survives a look at another view. -->
-            <q-queues-producer [class.hidden]="view() !== 'produce'" [connectionId]="c.id" [destination]="destination()" [kind]="c.kind" [info]="info.value()" [preset]="preset()" />
-          }
-          @if (tailVisited()) {
-            <!-- Kept while the tab is open, so switching views does not stop the tail. -->
-            <q-queues-live-tail
-              [class.hidden]="view() !== 'tail'"
-              [connectionId]="c.id"
-              [destination]="destination()"
-              [kind]="c.kind"
-              [scope]="scope()"
-              [tabId]="tab().id"
-              (produceAgain)="produceAgain($event)"
-              (runningChange)="tailRunning.set($event)"
-            />
-          }
-        </div>
+            @if (producerVisited()) {
+              <!-- Kept while the tab is open, so a message being written survives a look at another view. -->
+              <q-queues-producer [class.hidden]="view() !== 'produce'" [connectionId]="c.id" [destination]="destination()" [kind]="c.kind" [info]="info.value()" [preset]="preset()" />
+            }
+            @if (tailVisited()) {
+              <!-- Kept while the tab is open, so switching views does not stop the tail. -->
+              <q-queues-live-tail
+                [class.hidden]="view() !== 'tail'"
+                [connectionId]="c.id"
+                [destination]="destination()"
+                [kind]="c.kind"
+                [scope]="scope()"
+                [tabId]="tab().id"
+                (produceAgain)="produceAgain($event)"
+                (runningChange)="tailRunning.set($event)"
+              />
+            }
+          </div>
+        }
       </div>
     } @else {
       <div class="flex items-center justify-center h-full w-full"><svg qSpinner></svg></div>
@@ -90,8 +94,10 @@ export class QueuesDestinationTab implements TabComponent {
   protected readonly icons = { Eraser, Inbox, RefreshCw, Trash2 };
   protected readonly connectionId = computed(() => String(this.tab().data?.['connectionId'] ?? ''));
   protected readonly destination = computed(() => String(this.tab().data?.['destination'] ?? ''));
+  /** Opened by a link and not loaded yet: nothing here asks the broker. */
+  protected readonly held = computed(() => this.tab().held === true);
   protected readonly connection = invokeResource<QueueConnectionSummary>('queues.connection.get', () => ({ id: this.connectionId() }), { refreshOn: ['queues'] });
-  protected readonly info = invokeResource<QueueDestination>('queues.destination.describe', () => ({ connectionId: this.connectionId(), destination: this.destination() }));
+  protected readonly info = invokeResource<QueueDestination>('queues.destination.describe', () => ({ connectionId: this.connectionId(), destination: this.destination() }), { enabled: () => !this.held() });
   /** The view on screen; the sidebar's menu can ask for another through the tab's data. */
   protected readonly view = linkedSignal<unknown, View>({
     source: () => this.tab().data?.['nonce'],
@@ -139,6 +145,7 @@ export class QueuesDestinationTab implements TabComponent {
   });
 
   constructor() {
+    injectTabLink(this.tab, () => ({ view: this.view() }));
     injectQueuesChanged((p) => {
       if (p.reason !== 'consumer' && concernsDestination(p, this.connectionId(), this.destination())) this.info.reload();
     });

@@ -1,6 +1,7 @@
 import { DestroyRef, Service, effect, inject, untracked } from '@angular/core';
 import { arrangeActivityBar, type GlobalConfig, type UpdateState, type WorkspaceInfo } from '@quiver/core';
 import { AppState, GLOBAL_SCOPE, HostBridge, Theme, Toasts } from '@quiver/ui';
+import { LinkOpener } from './link-opener';
 import { modules, preloadViews } from './modules';
 import { ShellPersistence } from './persistence';
 import { ShellActions } from './shell-actions';
@@ -18,6 +19,7 @@ export class ShellStartup {
   private readonly updates = inject(Updates);
   private readonly actions = inject(ShellActions);
   private readonly toasts = inject(Toasts);
+  private readonly links = inject(LinkOpener);
   private readonly destroyRef = inject(DestroyRef);
   /** Statuses the host has announced already: newer than what `load` was answered. */
   private readonly heard = new Set<'mcp.status' | 'app.update'>();
@@ -49,6 +51,9 @@ export class ShellStartup {
         this.toasts.notify(`${who} put a generated value (${length} characters, ${strengthBits} bits) in your clipboard, replacing what was there`, 'info', { replaces: 'tools.random.copied' });
       }),
       this.actions.register(),
+      this.links.register(),
+      // One that comes while the page loads is taken at the end of `load`.
+      this.host.on('link.opened', () => this.app.ready() && this.takeLink()),
     ];
     this.destroyRef.onDestroy(() => offs.forEach((off) => off()));
     this.theme.followSystem(this.destroyRef);
@@ -89,6 +94,11 @@ export class ShellStartup {
     if (!this.heard.has('mcp.status')) this.app.mcpStatus.set(info.mcp);
     if (!this.heard.has('app.update')) this.app.update.set(info.update);
     this.app.ready.set(true);
+    this.takeLink();
     void preloadViews();
+  }
+
+  private takeLink(): void {
+    void this.links.take().catch((err) => this.toasts.error(err));
   }
 }

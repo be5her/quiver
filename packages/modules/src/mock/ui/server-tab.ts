@@ -1,7 +1,7 @@
 import { Component, computed, effect, inject, input, linkedSignal, untracked } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import { MockMethodSchema, MockServerSchema, mockServerUrl, newMockRoute, newMockServer, type MockCapturedRequest, type MockMethod, type MockServer, type MockServerSummary } from '@quiver/core';
-import { Button, HostBridge, Icon, IconButton, Input, Segment, Segmented, Spinner, TabsState, Toasts, injectHostEvent, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, HostBridge, Icon, IconButton, Input, Segment, Segmented, Spinner, TabsState, Toasts, injectHostEvent, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { Copy, Play, Save, Square } from 'lucide';
 import { MockActions, type ServerView } from './mock-actions';
 import { MockRequestsView } from './requests-view';
@@ -70,6 +70,7 @@ export class MockServerTab implements TabComponent {
   });
 
   constructor() {
+    injectTabLink(this.tab, () => ({ view: this.view(), route: this.view() === 'routes' ? (this.routeId() ?? undefined) : undefined }));
     injectHostEvent('mock.changed', (p) => p.serverId === this.serverId() && this.summary.reload());
 
     effect(() => {

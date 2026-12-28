@@ -9,6 +9,7 @@ import { DEFAULT_PALETTE, resolvePalette } from '@quiver/core';
 import type { BackgroundStatus, UpdateState } from '@quiver/core';
 import { externalUrlRefused } from '../../external';
 import { loginItemCalls } from '../fake-login-item';
+import { linkHostChecks, linkUiChecks } from '../link-checks';
 import { closeServer, definePart, outcomeOf, until } from '../part';
 
 /** A host nothing resolves: where a page in a sign-in window tries to go. */
@@ -39,7 +40,7 @@ const SIGN_IN_PAGES: Record<string, string> = {
 
 export default definePart({
   name: 'shell',
-  summary: 'Shell: updater, sign-in windows, background, links, theme, tabs, the activity bar and settings',
+  summary: 'Shell: updater, sign-in windows, background, links out and quiver:// links in, theme, tabs, the activity bar and settings',
   async run(t) {
     const { host, check, run, ws } = t;
 
@@ -143,6 +144,8 @@ export default definePart({
       );
     }
 
+    await linkHostChecks(t);
+
     return {
       renderer: async (win) => {
         // The page has the host bridge, so it never leaves the app's own page, and a file: link (which could start a
@@ -245,6 +248,8 @@ export default definePart({
         await js(`document.documentElement.classList.remove('dark')`);
         await run('config.update', { patch: { palette: DEFAULT_PALETTE } }, null);
         await run('app.background.set', { keepRunning: false }, null);
+
+        await linkUiChecks(t, u);
       },
     };
   },

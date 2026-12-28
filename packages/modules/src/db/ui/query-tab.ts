@@ -22,12 +22,14 @@ import {
   Button,
   CodeEditor,
   Dialogs,
+  HeldNotice,
   HostBridge,
   Segment,
   Segmented,
   Select,
   TabsState,
   Toasts,
+  injectHostEvent,
   invokeResource,
   type SQLNamespace,
   type Tab,
@@ -91,7 +93,7 @@ function completionSchema(tables: DbTableColumns[] | undefined, kind: SqlKind): 
  */
 @Component({
   selector: 'q-query-tab',
-  imports: [AccessBadge, ApiVariables, Badge, Button, CodeEditor, DbError, ExportMenu, KindIcon, QueryResultView, Segment, Segmented, Select],
+  imports: [AccessBadge, ApiVariables, Badge, Button, CodeEditor, DbError, ExportMenu, HeldNotice, KindIcon, QueryResultView, Segment, Segmented, Select],
   templateUrl: './query-tab.html',
   host: { class: 'flex flex-col h-full min-h-0', '(keydown)': 'shortcut($event)' },
 })
@@ -126,6 +128,8 @@ export class QueryTab implements TabComponent, OnInit {
   private readonly lastRun = signal<string | null>(null);
   private queryId: string | undefined;
 
+  /** Opened by a link and not loaded or run yet: nothing here connects. */
+  protected readonly held = computed(() => this.tab().held === true);
   protected readonly connections = invokeResource<DbConnectionRow[]>('db.connection.list', () => ({}), { refreshOn: ['db-connections'], refreshOnState: [DB_CONNECTION_ORDER_KEY] });
   /** The picker's connections, in the order the sidebar lists them. */
   protected readonly connectionOptions = computed(() => this.order.sorted(this.connections.value() ?? []));
@@ -136,9 +140,9 @@ export class QueryTab implements TabComponent, OnInit {
     return kind && kind !== 'redis' ? kind : null;
   });
   protected readonly hasSchemas = computed(() => this.kind() === 'mysql' || this.kind() === 'postgres');
-  protected readonly databases = invokeResource<string[]>('db.schema.databases', () => ({ connectionId: this.connectionId() }), { enabled: () => this.hasSchemas() });
+  protected readonly databases = invokeResource<string[]>('db.schema.databases', () => ({ connectionId: this.connectionId() }), { enabled: () => this.hasSchemas() && !this.held() });
   private readonly columns = invokeResource<DbTableColumns[]>('db.schema.columns', () => ({ connectionId: this.connectionId(), database: this.database() }), {
-    enabled: () => (this.kind() === 'mysql' ? Boolean(this.database() || this.connection()?.database) : this.sqlKind() !== null),
+    enabled: () => !this.held() && (this.kind() === 'mysql' ? Boolean(this.database() || this.connection()?.database) : this.sqlKind() !== null),
     refreshOn: () => (this.connectionId() ? [`db-data:${this.connectionId()}`] : []),
   });
   private readonly variables = invokeResource<VariableScope>('api.variables.list', () => ({}), { refreshOn: ['environments'], refreshOnState: ['api.activeEnvironment'], refreshOnEvents: ['config.changed'] });
@@ -170,7 +174,7 @@ export class QueryTab implements TabComponent, OnInit {
   /** The editor's cursor, for the Redis signature hint. */
   protected readonly cursor = signal(0);
   private readonly redisCompleter = new RedisCompleter(this.host, () => untracked(this.connectionId));
-  protected readonly completions = computed(() => (this.kind() === 'redis' ? this.redisCompleter.source : null));
+  protected readonly completions = computed(() => (this.kind() === 'redis' && !this.held() ? this.redisCompleter.source : null));
   protected readonly redisHint = computed(() => (this.kind() === 'redis' ? redisHintAt(this.text(), Math.min(this.cursor(), this.text().length)) : null));
 
   constructor() {
@@ -194,11 +198,16 @@ export class QueryTab implements TabComponent, OnInit {
       const tab = this.tab();
       if (tab.dirty !== dirty) untracked(() => this.tabs.updateTab(this.scope(), tab.id, { dirty }));
     });
-    // An unsaved query is named after its first line.
+    // Renamed in the sidebar, by an agent or by a pull: the tab follows, and its next save keeps the new name.
+    injectHostEvent('store.changed', (p) => {
+      if (p.collection === 'db-queries' && p.workspaceId === untracked(this.scope)) void this.readName();
+    });
+    // A saved query goes by its name, once it is read; an unsaved one is named after its first line.
     effect(() => {
-      if (this.saved()) return;
-      const title = firstLine(this.text(), 32) || 'Query';
-      const tab = this.tab();
+      const saved = this.saved();
+      if (this.queryId && !saved) return;
+      const title = saved ? saved.name : firstLine(this.text(), 32) || 'Query';
+      const tab = untracked(this.tab);
       if (tab.title !== title) untracked(() => this.tabs.updateTab(this.scope(), tab.id, { title }));
     });
   }
@@ -268,6 +277,7 @@ export class QueryTab implements TabComponent, OnInit {
     if (query === null) return;
     const writes = connection.kind === 'redis' ? !redisScriptIsReadOnly(query) : !scriptIsReadOnly(query);
     if (writes && !(await this.db.confirmWrite(connection, `The script "${firstLine(query, 60)}" can change data.`))) return;
+    if (this.held()) this.tabs.updateTab(this.scope(), this.tab().id, { held: false });
     this.running.set(true);
     this.error.set(null);
     try {
@@ -358,6 +368,14 @@ export class QueryTab implements TabComponent, OnInit {
     } catch (err) {
       this.toasts.error(err);
     }
+  }
+
+  private async readName(): Promise<void> {
+    const id = untracked(this.saved)?.id;
+    if (!id) return;
+    // Deleted meanwhile: the tab is closed by whoever deleted it, or keeps its text.
+    const query = await this.host.invoke<SavedQuery>('db.query.get', { id }, untracked(this.scope)).catch(() => null);
+    if (query) this.saved.update((saved) => (saved?.id === id && saved.name !== query.name ? { ...saved, name: query.name } : saved));
   }
 
   /** A saved query loads once; the tab's own text then wins, so unsaved edits survive restarts. */

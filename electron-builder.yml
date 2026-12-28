@@ -18,6 +18,11 @@ extraResources:
   - from: resources/icon.png
     to: icon.png
 asar: true
+# quiver:// links, for the macOS bundle and the .deb's desktop entry; on Windows the app registers itself (src/main/link-scheme.ts).
+protocols:
+  - name: Quiver link
+    schemes:
+      - quiver
 # No native modules: nothing to rebuild against Electron's Node.
 npmRebuild: false
 publish:

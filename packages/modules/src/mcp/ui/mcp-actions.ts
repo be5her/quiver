@@ -2,7 +2,8 @@ import { Service, inject, untracked } from '@angular/core';
 import type { McpServerSummary, McpTransport } from '@quiver/core';
 import { AppState, Dialogs, HostBridge, TabsState, Toasts } from '@quiver/ui';
 
-export type ServerView = 'tools' | 'resources' | 'prompts' | 'log' | 'info' | 'settings';
+export const SERVER_VIEWS = ['tools', 'resources', 'prompts', 'log', 'info', 'settings'] as const;
+export type ServerView = (typeof SERVER_VIEWS)[number];
 
 const TRANSPORT_TITLE: Record<McpTransport, string> = { stdio: 'New command server (stdio)', http: 'New HTTP server', sse: 'New SSE server (legacy)' };
 

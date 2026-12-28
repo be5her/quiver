@@ -101,6 +101,8 @@ The key browser scans by pattern a page at a time and shows the server's vitals 
 
 A line under the console shows the syntax and summary of the command being typed (or the subcommands of `CLIENT `, `CONFIG `…).
 
+**Copy link** in a connection's menu, and of the tab of a connection or a saved query, gives a `quiver://` link to it ([links](../../../../docs/links.md)). The link carries the id only, never SQL, and opening it neither connects nor runs: the query's tab lists no databases and completes no names until **Load** (or Run), and the Access section of a connection's settings stays folded, since it asks Grafana or Teleport.
+
 ## Storage
 
 Connections are committed under `.quiver/db-connections/` and saved queries under `.quiver/db-queries/`; their order in the sidebar (the manual order and the chosen sort) is per machine, in the workspace state under `.quiver/local`; passwords are encrypted per machine in `.quiver/local` and never committed (a headless [`quiver`](../../../../docs/cli.md) run cannot decrypt them and says so with `SECRET_UNAVAILABLE` rather than connecting without one). A password in that file that was not encrypted on this machine (it came with the project, an archive or another machine) is not used: `hasPassword` is false, so the form asks for it, and connecting says once, with `SECRET_UNAVAILABLE`, that it must be entered again. SQLite files referenced by a relative path resolve against the project folder, so a committed connection works for every teammate. A SQLite file is a path, never a `file:` URI (refused for everyone: SQLite's URI mode could name another file in its query than the one checked); the driver is handed it as a plain real path.

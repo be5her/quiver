@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { applyPatch, checksSummary, cleanupCandidates, groupChanges, isPushRejected, languageForPath, parsePatch, refMatches, remotesOf, splitPath, splitRemoteBranch, splitRows, syncSummary, tracksRemote } from './git-format';
 import type { GitBranch, GitBranchSyncItem } from '@quiver/core';
-import { blameBefore, blameKey, blameMarkers, blameText, blameTitle } from './git-format';
+import { blameBefore, blameKey, blameMarkers, blameText, blameTitle, diffLink, diffOfLink, type DiffSource } from './git-format';
 import type { GitBlameCommit } from '@quiver/core';
 
 const PATCH = [
@@ -22,6 +22,22 @@ const PATCH = [
   '\\ No newline at end of file',
   '',
 ].join('\n');
+
+describe('diffLink', () => {
+  it('names a commit or two refs, and reads back the same', () => {
+    const sources: DiffSource[] = [{ kind: 'commit', ref: 'abc' }, { kind: 'commit', ref: 'abc', path: 'a b.txt' }, { kind: 'compare', from: 'main', to: 'feat/x' }];
+    for (const source of sources) expect(diffOfLink(diffLink(source)!)).toEqual(source);
+  });
+
+  it('has none for what only this machine has', () => {
+    expect(diffLink({ kind: 'stash', index: 0, hash: 'abc' })).toBeNull();
+    expect(diffLink(undefined)).toBeNull();
+  });
+
+  it('refuses neither, both, or half of a comparison', () => {
+    for (const params of [{}, { path: 'a' }, { from: 'main' }, { to: 'main' }, { commit: 'abc', from: 'main', to: 'x' }]) expect(() => diffOfLink(params)).toThrow('names a commit');
+  });
+});
 
 describe('parsePatch', () => {
   it('numbers the lines of each hunk and leaves the headers out', () => {

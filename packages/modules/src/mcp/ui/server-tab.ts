@@ -1,7 +1,7 @@
 import { Component, computed, effect, inject, input, linkedSignal, signal, untracked } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import { McpServerSchema, joinCommandLine, newMcpServer, splitCommandLine, transportLabel, type McpServer, type McpServerSummary } from '@quiver/core';
-import { Button, HostBridge, Input, Segment, Segmented, Spinner, TabsState, Toasts, VariableInput, formatMs, injectHostEvent, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, HostBridge, Input, Segment, Segmented, Spinner, TabsState, Toasts, VariableInput, formatMs, injectHostEvent, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { Activity, Plug, Save, Unplug } from 'lucide';
 import { ApiVariables } from '../../api/ui';
 import { McpInfoView } from './info-view';
@@ -84,6 +84,7 @@ export class McpServerTab implements TabComponent {
   });
 
   constructor() {
+    injectTabLink(this.tab, () => ({ view: this.view() }));
     injectHostEvent('mcp.changed', (p) => p.serverId === this.serverId() && p.reason !== 'log' && this.summary.reload());
 
     effect(() => {

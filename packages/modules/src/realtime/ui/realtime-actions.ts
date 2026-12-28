@@ -2,7 +2,8 @@ import { Service, inject, untracked } from '@angular/core';
 import type { RealtimeConnectionSummary, RealtimeKind } from '@quiver/core';
 import { AppState, Dialogs, HostBridge, TabsState, Toasts } from '@quiver/ui';
 
-export type ConnectionView = 'messages' | 'headers' | 'auth' | 'saved' | 'settings';
+export const CONNECTION_VIEWS = ['messages', 'headers', 'auth', 'saved', 'settings'] as const;
+export type ConnectionView = (typeof CONNECTION_VIEWS)[number];
 
 /** Opens, creates, connects and deletes realtime connections. */
 @Service()

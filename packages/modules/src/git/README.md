@@ -233,6 +233,8 @@ The UI hook of [`parts/git/worktrees.ts`](../../../../src/main/smoke/parts/git/w
 
 The smoke section [`parts/git/tree.ts`](../../../../src/main/smoke/parts/git/tree.ts) (UI checks, with `--shots`) opens a repository with files changed under folders as a second workspace and checks: View as tree putting them under their folders; Stage all in folder staging exactly its files; and Delete all in folder asking with the count and the folder, Cancel keeping the files. Screenshot `32ta`.
 
+**Copy link** in a commit's menu and of the tab of a pull request, the pull request list (with its filter), a blame or the diff of a commit or of two refs gives a `quiver://` link to it ([links](../../../../docs/links.md)). Local changes and stashes have none. Links name their project by its git remote: `git.repo.get` says which one a workspace is shared as and `git.repo.find` finds the folders that have it, both for the window only. They read the remotes from the repository's own config file, which runs nothing, so they need no trust.
+
 ## Agents
 
 Every result an agent gets from git has the credentials of the URLs in it masked (a remote URL's password or token, which git's output of fetch, pull, push and a branch's sync names), and errors too. The smoke checks an agent's fetch of a remote with a password in its URL.

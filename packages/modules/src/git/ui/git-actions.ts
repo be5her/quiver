@@ -1,6 +1,6 @@
 import { Service, inject, signal, untracked } from '@angular/core';
 import { toErrorPayload, type GitAccountInfo, type GitBranch, type GitBranchSyncResult, type GitCommit, type GitOperationResult, type GitStash, type GitStatus, type GitPullRequest, type GitTag, type TodoItem } from '@quiver/core';
-import { AppState, ContextMenu, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
+import { AppState, ContextMenu, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
 import { blameKey, blameTitle, errorReason, groupChanges, isPushRejected, remotesOf, splitPath, splitRemoteBranch, syncSummary, tracksRemote, type BlameAt, type DiffSource, type GitLogPage, type GitRemoteResult, type PrFilter } from './git-format';
 import { GitWorktreeActions } from './worktree-actions';
 
@@ -22,6 +22,7 @@ export class GitActions {
   private readonly toasts = inject(Toasts);
   private readonly worktrees = inject(GitWorktreeActions);
   private readonly contextMenu = inject(ContextMenu);
+  private readonly links = inject(DeepLinks);
 
   /** Fetch, pull and push under way, so their buttons spin and are not pressed twice. */
   readonly busy = signal<ReadonlySet<RemoteOp>>(new Set());
@@ -80,7 +81,7 @@ export class GitActions {
   }
 
   openPullRequest(pr: Pick<GitPullRequest, 'number' | 'title'>): void {
-    this.tabs.openTab(this.scope(), { type: 'git.pr', title: `#${pr.number} ${pr.title}`, data: { id: pr.number } }, { singletonKey: `git.pr:${pr.number}` });
+    this.tabs.openTab(this.scope(), { type: 'git.pr', title: `#${pr.number} ${pr.title}`.trimEnd(), data: { id: pr.number } }, { singletonKey: `git.pr:${pr.number}` });
   }
 
   /** The conflict editor of one conflicted file. */
@@ -970,6 +971,7 @@ export class GitActions {
       { label: 'Reset current branch here (hard: discard changes)…', testId: 'git-menu-reset-hard', danger: true, select: () => void this.reset(commit, 'hard') },
       'separator',
       { label: 'Copy hash', testId: 'git-menu-copy', select: () => this.toasts.copy(commit.hash, 'Hash copied') },
+      this.links.menuItem({ target: 'git.diff', params: { commit: commit.hash } }),
     ];
   }
 }
