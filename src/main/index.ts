@@ -112,6 +112,8 @@ let earlyLink: string | null = null;
 
 /** The system opened a `quiver://` link: bring the window up and let it show what the link names. */
 function receiveLink(url: string): void {
+  // Quitting: a window opened now would close at once.
+  if (quitStage !== 'running') return;
   if (host) host.openLink(url);
   else earlyLink = url;
   if (ready) showMainWindow();

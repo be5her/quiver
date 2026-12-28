@@ -28,15 +28,16 @@ export const queuesModuleUI = defineModuleUI({
   links: () => {
     const queues = inject(QueuesActions);
     const host = inject(HostBridge);
-    const find = (id: string) => host.invoke<QueueConnectionSummary>('queues.connection.get', { id });
+    const find = (id: string, workspaceId: string) => host.invoke<QueueConnectionSummary>('queues.connection.get', { id }, workspaceId);
     return {
-      'queues.connection': linkTarget({ item: true, find, open: (conn) => queues.openConnectionTab(conn), ofTab: tabId }),
-      // A topic or queue of a connection. A producer comes up empty and a live tail stopped, whatever the link says.
+      'queues.connection': linkTarget({ item: true, connects: true, find, open: (conn) => queues.openConnectionTab(conn), ofTab: tabId }),
+      // A topic or queue of a connection. The broker is not asked about it until the user loads the tab.
       'queues.destination': linkTarget({
         item: true,
+        connects: true,
         params: z.object({ destination: z.string().min(1), view: z.enum(DESTINATION_VIEWS).optional() }),
         find,
-        open: (conn, { destination, view }) => queues.openDestination(conn, destination, view),
+        open: (conn, { destination, view }) => queues.openDestinationHeld(conn, destination, view === 'groups' && conn.kind !== 'kafka' ? undefined : view),
         ofTab: ({ connectionId, destination }) => (typeof connectionId === 'string' && typeof destination === 'string' ? { id: connectionId, params: { destination } } : null),
       }),
     };

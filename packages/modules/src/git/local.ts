@@ -545,10 +545,12 @@ const REMOTES_TIMEOUT_MS = 10_000;
 
 /**
  * The repositories a folder's git remotes name (`reposOfRemotes`), the one it is shared as first; none outside a
- * repository, without git, for a folder that is gone or on a network share. Only the repository's own config file is
+ * repository, without git or for a folder that is gone. Only the repository's own config file is
  * read, which runs nothing it names, so this needs no trust and also works for a folder that is not open.
  */
 export async function remoteRepos(cwd: string): Promise<string[]> {
+  // Starting git in a folder that is gone fails as if git were missing, and git would be looked for again.
+  if (!existsSync(cwd)) return [];
   try {
     const { code, stdout } = await rawGit(cwd, ['config', '--local', '--no-includes', '--get-regexp', '^remote\\..*\\.(url|gh-resolved)$'], { allowFailure: true, timeoutMs: REMOTES_TIMEOUT_MS });
     return code === 0 ? reposOfRemotes(stdout) : [];

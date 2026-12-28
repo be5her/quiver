@@ -44,11 +44,11 @@ export const runnerModuleUI = defineModuleUI({
       'runner.task': linkTarget({
         item: true,
         params: z.object({ view: z.enum(TASK_VIEWS).optional() }),
-        find: (id) => host.invoke<RunnerTask>('runner.task.get', { id }),
+        find: (id, workspaceId) => host.invoke<RunnerTask>('runner.task.get', { id }, workspaceId),
         open: (task, { view }) => runner.openTask(task, view),
         ofTab: tabId,
       }),
-      'runner.script': linkTarget({ item: true, find: (id) => host.invoke<RunnerScript>('runner.script.get', { id }), open: (script) => scripts.open(script), ofTab: tabId }),
+      'runner.script': linkTarget({ item: true, find: (id, workspaceId) => host.invoke<RunnerScript>('runner.script.get', { id }, workspaceId), open: (script) => scripts.open(script), ofTab: tabId }),
     };
   },
 });

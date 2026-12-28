@@ -1,5 +1,5 @@
 import { DestroyRef, Service, inject, signal, untracked, type Signal } from '@angular/core';
-import { DEEP_LINK_RESERVED, QuiverError, formatDeepLink } from '@quiver/core';
+import { DEEP_LINK_MAX_LENGTH, DEEP_LINK_RESERVED, QuiverError, formatDeepLink } from '@quiver/core';
 import type { z } from 'zod';
 import type { ContextMenuItem } from '../context-menu/context-menu';
 import { HostBridge } from '../host/host-bridge';
@@ -14,16 +14,26 @@ export type LinkParams = Record<string, string | undefined>;
  * Something a `quiver://` link opens. The module says which parameters it takes and what opening means; the shell has
  * parsed the link, found its project and checked the parameters against `params` before it calls anything here.
  *
- * Any web page can fire a link, so opening one only shows something: it reads what its id names, as a click in the
- * sidebar does, and never sends, runs, starts or saves anything, nor runs text that came with it (a query, a filter).
+ * Any web page can fire a link, so opening one only shows something: it reads what its id names and never sends, runs,
+ * starts, connects or saves anything, nor runs text that came with it (a query, a filter).
  */
 export interface LinkTarget<P = unknown, T = unknown> {
   /** Whether a link names an item (`quiver://open/<target>/<id>`) or the target alone. */
   item: boolean;
+  /** What an id must look like, for one that `find` does not look up. */
+  id?: z.ZodType<string>;
+  /**
+   * The module's tabs or sidebar reach a server by being shown. `open` must leave its tab waiting for the user
+   * (`Tab.held`), and the shell leaves the sidebar as it is: its expanded nodes would connect.
+   */
+  connects?: boolean;
   /** An object schema over text. Parameters it does not know are ignored, so links from a newer Quiver still open. */
   params?: z.ZodType<P, LinkParams>;
-  /** Read the item from the host; one that is not there throws, and the user is told. Without it `open` gets just the id. */
-  find?(id: string): Promise<T>;
+  /**
+   * Read the item from the host; one that is not there throws, and the user is told. Without it `open` gets just the id.
+   * The workspace is not on screen yet, so it goes with every command.
+   */
+  find?(id: string, workspaceId: string): Promise<T>;
   /** Show it in the active workspace. */
   open(item: T, params: P): void;
   /** The link of an open tab of this type, from its data; null when it shows something no link can name (a draft, a stash). */
@@ -97,6 +107,7 @@ export class DeepLinks {
       const reserved = Object.keys(params ?? {}).find((key) => (DEEP_LINK_RESERVED as readonly string[]).includes(key));
       if (reserved) throw new QuiverError('INTERNAL', `The link target ${target} uses ${reserved}, which every link has`);
       const link = formatDeepLink({ target, id, params, ...(repo ? { repo } : { workspace }) });
+      if (link.length > DEEP_LINK_MAX_LENGTH) throw new QuiverError('INVALID_INPUT', 'This is too long for a link');
       this.toasts.copy(link, repo ? 'Link copied' : 'Link copied. It only works on this machine: the project has no git remote');
     } catch (err) {
       this.toasts.error(err);

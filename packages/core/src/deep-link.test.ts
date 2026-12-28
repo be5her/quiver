@@ -16,6 +16,10 @@ describe('parseDeepLink', () => {
     expect(parseDeepLink('quiver://open/git.prs/?workspace=0123456789ab')).toEqual({ target: 'git.prs', id: null, repo: null, workspace: '0123456789ab', params: {} });
   });
 
+  it('takes the first part in any case, as a browser may write it, and leaves empty parameters to the target', () => {
+    expect(parseDeepLink('QUIVER://OPEN/git.prs?repo=github.com/o/r&filter=')).toMatchObject({ target: 'git.prs', repo: 'github.com/o/r', params: { filter: '' } });
+  });
+
   it.each([
     ['not a url', 'it is not a URL'],
     ['https://open/api.request/1', 'quiver://'],
@@ -30,6 +34,10 @@ describe('parseDeepLink', () => {
     ['quiver://open/git.blame?path=a&path=b', 'path twice'],
     ['quiver://open/git.blame?path=a%0Ab', 'control character'],
     ['quiver://open/git.blame?__proto__=1', 'proper name'],
+    ['quiver://open/API.Request/1', 'what to open'],
+    ['quiver://open/git.prs?repo=Your%20session%20ended.%20Call%20us', 'its project'],
+    ['quiver://open/git.prs?repo=github.com/o/r%E2%80%AEx', 'its project'],
+    ['quiver://open/git.prs?repo=github.com', 'its project'],
     [`quiver://open/git.blame?path=${'a'.repeat(DEEP_LINK_MAX_LENGTH)}`, 'longer than'],
   ])('refuses %s', (text, why) => {
     expect(() => parseDeepLink(text)).toThrow(why);
@@ -46,6 +54,14 @@ describe('formatDeepLink', () => {
     expect(parseDeepLink(text)).toEqual(link);
   });
 
+  it('writes the repository of every remote so that it reads back', () => {
+    for (const url of ['https://dev.azure.com/org/My%20Project/_git/Repo', 'git@git.example.com:gruppe/größe 1%.git']) {
+      const repo = repoKey(url);
+      expect(repo).toBeTruthy();
+      expect(parseDeepLink(formatDeepLink({ target: 'git.prs', repo })).repo).toBe(repo);
+    }
+  });
+
   it('keeps repositories readable and leaves empty parameters out', () => {
     expect(formatDeepLink({ target: 'git.pr', id: '12', repo: 'github.com/o/r', params: { view: undefined, filter: '' } })).toBe('quiver://open/git.pr/12?repo=github.com/o/r');
     expect(formatDeepLink({ target: 'git.prs' })).toBe('quiver://open/git.prs');
@@ -55,6 +71,7 @@ describe('formatDeepLink', () => {
 describe('deepLinkInArgs', () => {
   it('finds the link among the other arguments', () => {
     expect(deepLinkInArgs(['Quiver.exe', '--allow-file-access', '--', 'quiver://open/git.prs'])).toBe('quiver://open/git.prs');
+    expect(deepLinkInArgs(['Quiver.exe', 'QUIVER://open/git.prs'])).toBe('QUIVER://open/git.prs');
     expect(deepLinkInArgs(['Quiver.exe', 'C:\\quiver'])).toBeNull();
   });
 });
@@ -67,11 +84,19 @@ describe('repoKey', () => {
     ['ssh://git@ssh.github.com:443/be5her/quiver.git', 'github.com/be5her/quiver'],
     ['git@gitlab.example.com:group/sub/project.git', 'gitlab.example.com/group/sub/project'],
     ['https://gitlab.example.com:8443/group/sub/project/', 'gitlab.example.com/group/sub/project'],
+    ['https://www.github.com/be5her/quiver.git/', 'github.com/be5her/quiver'],
+    ['git://github.com/be5her/quiver', 'github.com/be5her/quiver'],
+    ['git+ssh://git@github.com/be5her/quiver.git', 'github.com/be5her/quiver'],
+    ['https://me@dev.azure.com/Org/My%20Project/_git/Repo', 'dev.azure.com/org/my%20project/repo'],
+    ['git@ssh.dev.azure.com:v3/Org/My%20Project/Repo', 'dev.azure.com/org/my%20project/repo'],
+    ['https://org.visualstudio.com/DefaultCollection/My%20Project/_git/Repo', 'dev.azure.com/org/my%20project/repo'],
+    ['org@vs-ssh.visualstudio.com:v3/org/My%20Project/Repo', 'dev.azure.com/org/my%20project/repo'],
+    ['https://dev.azure.com/org/_git/repo', 'dev.azure.com/org/repo/repo'],
   ])('%s', (url, key) => {
     expect(repoKey(url)).toBe(key);
   });
 
-  it.each(['C:/repos/quiver', 'C:\\repos\\quiver', '../quiver.git', '/srv/git/quiver.git', 'file:///srv/git/quiver.git', 'https://github.com/', ''])('means nothing elsewhere: %s', (url) => {
+  it.each(['C:/repos/quiver', 'C:\\repos\\quiver', '../quiver.git', '/srv/git/quiver.git', 'file:///srv/git/quiver.git', 'file:/srv/git/quiver.git', 'https://github.com/', ''])('means nothing elsewhere: %s', (url) => {
     expect(repoKey(url)).toBeNull();
   });
 });

@@ -53,13 +53,13 @@ export const apiModuleUI = defineModuleUI({
     return {
       'api.request': linkTarget({
         item: true,
-        find: (id) => host.invoke<ApiRequest>('api.request.get', { id }),
+        find: (id, workspaceId) => host.invoke<ApiRequest>('api.request.get', { id }, workspaceId),
         open: (request) => api.openRequestTab(request),
         // A quick request and one opened from the history are nowhere but in their tab.
         ofTab: (data) => (isUnsavedRequestId(tabId(data)?.id) ? null : tabId(data)),
       }),
-      'api.collection': linkTarget({ item: true, find: (id) => host.invoke<ApiCollection>('api.collection.get', { id }), open: (collection) => api.openCollectionTab(collection), ofTab: tabId }),
-      'api.environment': linkTarget({ item: true, find: (id) => host.invoke<Environment>('api.environment.get', { id }), open: (env) => api.openEnvironmentTab(env), ofTab: tabId }),
+      'api.collection': linkTarget({ item: true, find: (id, workspaceId) => host.invoke<ApiCollection>('api.collection.get', { id }, workspaceId), open: (collection) => api.openCollectionTab(collection), ofTab: tabId }),
+      'api.environment': linkTarget({ item: true, find: (id, workspaceId) => host.invoke<Environment>('api.environment.get', { id }, workspaceId), open: (env) => api.openEnvironmentTab(env), ofTab: tabId }),
     };
   },
 });

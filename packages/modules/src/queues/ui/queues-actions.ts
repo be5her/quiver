@@ -48,6 +48,21 @@ export class QueuesActions {
     if (view) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, view, nonce: Date.now() } });
   }
 
+  /**
+   * Open a topic or queue for a link: the tab contacts the broker only once the user loads it. One the user has loaded
+   * already comes up as it is, since another view could read from the broker again.
+   */
+  openDestinationHeld(conn: Pick<ConnRef, 'id'>, destination: string, view?: string): void {
+    const scope = this.scope();
+    const id = `${conn.id}:${destination}`;
+    const tab = this.tabs.openTab(
+      scope,
+      { type: 'queues.destination', title: destination, held: true, data: { id, connectionId: conn.id, destination, view, nonce: Date.now() } },
+      { singletonKey: `queues.destination:${id}` },
+    );
+    if (view && tab.held) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, view, nonce: Date.now() } });
+  }
+
   async createConnection(kind?: QueueKind): Promise<void> {
     const answer = await this.dialogs.promptWithChoice({
       title: 'New queue connection',

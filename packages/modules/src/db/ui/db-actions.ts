@@ -11,6 +11,8 @@ export interface OpenQueryOptions {
   database?: string | null;
   text?: string;
   title?: string;
+  /** For a link: the tab connects only once the user loads or runs it (see `Tab.held`). */
+  held?: boolean;
 }
 
 /** What `db.connection.list` adds to a saved connection. */
@@ -33,8 +35,9 @@ export class DbActions {
   private readonly order = inject(DbConnectionOrder);
   private readonly schemaFilters = inject(DbSchemaFilterState);
 
-  openConnectionTab(conn: { id: string; name: string }): void {
-    this.tabs.openTab(this.scope(), { type: 'db.connection', title: conn.name, data: { id: conn.id } }, { singletonKey: `db.connection:${conn.id}` });
+  /** `held` is for a link: the tab asks Grafana or Teleport nothing until its Access section is unfolded. */
+  openConnectionTab(conn: { id: string; name: string }, held = false): void {
+    this.tabs.openTab(this.scope(), { type: 'db.connection', title: conn.name, held, data: { id: conn.id } }, { singletonKey: `db.connection:${conn.id}` });
   }
 
   /** One draft tab per kind; it turns into the real connection's tab on save. A pasted URL prefills it. */
@@ -52,6 +55,7 @@ export class DbActions {
       {
         type: 'db.query',
         title: options.title ?? (options.text ? firstLine(options.text, 32) : 'Query'),
+        held: options.held,
         data: { id, queryId: options.queryId, connectionId: options.connectionId ?? null, database: options.database ?? null, text: options.text ?? '' },
       },
       options.queryId ? { singletonKey: `db.query:${options.queryId}` } : undefined,

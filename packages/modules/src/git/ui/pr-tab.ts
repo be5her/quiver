@@ -1,7 +1,7 @@
 import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import type { GitDiffFile, GitPrCheckWithLog, GitPullRequestDetail } from '@quiver/core';
-import { Badge, Button, Icon, Segment, Segmented, Spinner, TextArea, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Badge, Button, Icon, Segment, Segmented, Spinner, TabsState, TextArea, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { CircleCheck, CircleDashed, CircleDot, CircleSlash, CircleX, ExternalLink, GitBranch, GitPullRequest, ListPlus, MessageSquare, RefreshCw } from 'lucide';
 import { GitDiffView } from './diff-view';
 import { GitActions } from './git-actions';
@@ -156,6 +156,7 @@ const REVIEW_STATE: Record<string, string> = {
 })
 export class GitPrTab implements TabComponent {
   protected readonly actions = inject(GitActions);
+  private readonly tabs = inject(TabsState);
   readonly tab = input.required<Tab>();
   readonly scope = input.required<string>();
 
@@ -211,6 +212,13 @@ export class GitPrTab implements TabComponent {
     const reloadShown = injectReloadWhenShown(visible, () => this.reload());
     injectGitChanged((p) => {
       if (p.reason === 'prs') reloadShown();
+    });
+    // A link only knows the number, and a title can be edited on GitHub.
+    effect(() => {
+      const p = this.pr.value();
+      const tab = untracked(this.tab);
+      const title = p ? `#${p.number} ${p.title}` : tab.title;
+      if (title !== tab.title) untracked(() => this.tabs.updateTab(this.scope(), tab.id, { title }));
     });
     effect(() => {
       const v = this.view();

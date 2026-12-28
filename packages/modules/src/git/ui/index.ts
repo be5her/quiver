@@ -1,5 +1,5 @@
 import { inject, untracked } from '@angular/core';
-import { GitArgSchema, QuiverError } from '@quiver/core';
+import { GitArgSchema } from '@quiver/core';
 import { AppState, defineModuleUI, linkTarget } from '@quiver/ui';
 import { GitBranch } from 'lucide';
 import { z } from 'zod';
@@ -59,11 +59,9 @@ export const gitModuleUI = defineModuleUI({
     return {
       'git.pr': linkTarget({
         item: true,
+        id: z.string().regex(/^[1-9]\d{0,8}$/, 'it is not the number of a pull request'),
         // The tab takes the title once it has read the pull request.
-        open: ({ id }) => {
-          if (!/^[1-9]\d{0,8}$/.test(id)) throw new QuiverError('INVALID_INPUT', `${id} is not the number of a pull request`);
-          git.openPullRequest({ number: Number(id), title: '' });
-        },
+        open: ({ id }) => git.openPullRequest({ number: Number(id), title: '' }),
         ofTab: (data) => (typeof data['id'] === 'number' ? { id: String(data['id']) } : null),
       }),
       'git.prs': linkTarget({
@@ -80,8 +78,8 @@ export const gitModuleUI = defineModuleUI({
       }),
       'git.diff': linkTarget({
         item: false,
-        params: z.object({ commit: GitArgSchema.optional(), from: GitArgSchema.optional(), to: GitArgSchema.optional(), path: GitArgSchema.optional() }),
-        open: (_item, params) => git.openDiff(diffOfLink(params)),
+        params: z.object({ commit: GitArgSchema.optional(), from: GitArgSchema.optional(), to: GitArgSchema.optional(), path: GitArgSchema.optional() }).transform(diffOfLink),
+        open: (_item, source) => git.openDiff(source),
         ofTab: ({ source }) => {
           const params = diffLink(source as DiffSource | undefined);
           return params && { params };

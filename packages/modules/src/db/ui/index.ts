@@ -40,19 +40,21 @@ export const dbModuleUI = defineModuleUI({
     const db = inject(DbActions);
     const host = inject(HostBridge);
     return {
-      // The settings of the connection: nothing connects.
+      // The settings of the connection. Its Access section stays folded: it asks Grafana or Teleport what there is.
       'db.connection': linkTarget({
         item: true,
-        find: (id) => host.invoke<DbConnectionSummary>('db.connection.get', { id }),
-        open: (conn) => db.openConnectionTab(conn),
+        connects: true,
+        find: (id, workspaceId) => host.invoke<DbConnectionSummary>('db.connection.get', { id }, workspaceId),
+        open: (conn) => db.openConnectionTab(conn, true),
         ofTab: (data) => (tabId(data)?.id.startsWith('new-') ? null : tabId(data)),
       }),
-      // A saved query, by its id only: a link never carries SQL, and the query waits for Run.
+      // A saved query, by its id only: a link never carries SQL. The tab connects once the user loads or runs it.
       'db.query': linkTarget({
         item: true,
-        find: (id) => host.invoke<SavedQuery>('db.query.get', { id }),
-        open: (query) => db.openQueryTab({ queryId: query.id, connectionId: query.connectionId, database: query.database, text: query.text, title: query.name }),
-        ofTab: (data) => (typeof data['queryId'] === 'string' ? { id: data['queryId'] } : null),
+        connects: true,
+        find: (id, workspaceId) => host.invoke<SavedQuery>('db.query.get', { id }, workspaceId),
+        open: (query) => db.openQueryTab({ queryId: query.id, connectionId: query.connectionId, database: query.database, text: query.text, title: query.name, held: true }),
+        ofTab: (data) => (typeof data['queryId'] === 'string' && data['queryId'] ? { id: data['queryId'] } : null),
       }),
     };
   },

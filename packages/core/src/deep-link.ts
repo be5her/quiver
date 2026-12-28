@@ -27,9 +27,11 @@ export interface DeepLink {
   params: Record<string, string>;
 }
 
-const TARGET = /^[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$/i;
+const TARGET = /^(?=.{3,60}$)[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$/;
 const PARAM = /^[a-z][a-z0-9]*$/i;
 const CONTROL = /[\u0000-\u001f\u007f]/;
+/** `host/path` as `repoKey` writes it: no spaces and nothing invisible, as Quiver shows it when it has no such project. */
+const REPO = /^(?=.{3,300}$)[\w.:[\]-]+(\/[^\s/\p{C}]+)+$/u;
 
 function invalid(why: string): QuiverError {
   return new QuiverError('INVALID_INPUT', `This is not a link Quiver can open: ${why}.`, { reason: 'bad-link' });
@@ -45,7 +47,7 @@ export function parseDeepLink(text: string): DeepLink {
     throw invalid('it is not a URL');
   }
   if (url.protocol !== DEEP_LINK_SCHEME) throw invalid('it does not start with quiver://');
-  if (url.hostname !== 'open' || url.port || url.username || url.password || url.hash) throw invalid('it does not start with quiver://open/');
+  if (url.hostname.toLowerCase() !== 'open' || url.port || url.username || url.password || url.hash) throw invalid('it does not start with quiver://open/');
   // A browser may add a slash at the end.
   const segments = url.pathname.replace(/^\/|\/$/g, '').split('/');
   if (segments.length > 2) throw invalid('it names more than one item');
@@ -66,6 +68,7 @@ export function parseDeepLink(text: string): DeepLink {
     params[key] = value;
   }
   const { repo, workspace, ...own } = params;
+  if (repo && !REPO.test(repo)) throw invalid('it does not name its project properly');
   return { target, id: id ?? null, repo: repo ? repo.toLowerCase() : null, workspace: workspace || null, params: own };
 }
 
@@ -86,39 +89,62 @@ export function formatDeepLink(link: { target: string; id?: string | null; repo?
   return query.length ? `${path}?${query.join('&')}` : path;
 }
 
-/** The link in a command line, where Windows and Linux put it when one is clicked; null when there is none. */
+/** The link in a command line (the program first), where Windows and Linux put it when one is clicked; null when there is none. */
 export function deepLinkInArgs(argv: readonly string[]): string | null {
-  return argv.find((arg) => arg.toLowerCase().startsWith(DEEP_LINK_SCHEME)) ?? null;
+  return argv.slice(1).find((arg) => arg.toLowerCase().startsWith(DEEP_LINK_SCHEME)) ?? null;
 }
 
 /**
  * A git remote as links name the repository: `host/path` in lower case, without credentials, port or `.git`, the same
- * for `https://`, `ssh://` and `git@host:` spellings. Null for a folder or anything else that means nothing on
- * another machine.
+ * for `https://`, `ssh://` and `git@host:` spellings, also of Azure DevOps, whose paths differ between them. Null for a
+ * folder or anything else that means nothing on another machine.
  */
 export function repoKey(remoteUrl: string): string | null {
   const url = remoteUrl.trim();
   let host: string;
   let path: string;
-  if (/^(https?|ssh|git):\/\//i.test(url)) {
+  if (/^(https?|(git\+)?ssh|git):\/\//i.test(url)) {
     try {
       const parsed = new URL(url);
       host = parsed.hostname;
-      path = decodeURIComponent(parsed.pathname);
+      path = parsed.pathname;
     } catch {
       return null;
     }
   } else {
     // git@host:owner/name; one letter before the colon is a Windows drive.
-    const scp = /^(?:[^@/\\:]+@)?([\w.-]{2,}):(?!\/\/)(.+)$/.exec(url);
+    const scp = /^(?!file:)(?:[^@/\\:]+@)?([\w.-]{2,}):(?!\/\/)(.+)$/i.exec(url);
     if (!scp) return null;
     [, host, path] = scp;
   }
-  path = path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
-  if (!host || !path || CONTROL.test(path)) return null;
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    // Not encoded: a path may hold a percent sign of its own.
+  }
   host = host.toLowerCase();
+  path = path.toLowerCase().replace(/^\/+|\/+$/g, '').replace(/\.git$/, '').replace(/\s/g, '%20');
   if (host === 'ssh.github.com' || host === 'www.github.com') host = 'github.com';
-  return `${host}/${path.toLowerCase()}`;
+  const key = azureKey(host, path) ?? `${host}/${path}`;
+  return REPO.test(key) ? key : null;
+}
+
+/**
+ * Azure DevOps writes one repository as `dev.azure.com/org/project/_git/repo`, `ssh.dev.azure.com/v3/org/project/repo`
+ * and, before it was renamed, `org.visualstudio.com/project/_git/repo`; a project's own repository leaves the project
+ * out. All of them are `dev.azure.com/org/project/repo` here.
+ */
+function azureKey(host: string, path: string): string | null {
+  const parts = path.split('/');
+  if (host === 'ssh.dev.azure.com' || host === 'vs-ssh.visualstudio.com') return parts.length === 4 && parts[0] === 'v3' ? `dev.azure.com/${parts.slice(1).join('/')}` : null;
+  const old = /^([\w-]+)\.visualstudio\.com$/.exec(host);
+  if (host !== 'dev.azure.com' && !old) return null;
+  const at = parts.indexOf('_git');
+  const repo = parts[at + 1];
+  if (at < 0 || !repo) return null;
+  const before = parts.slice(0, at).filter((part) => part !== 'defaultcollection');
+  const [org, project = repo] = old ? [old[1], ...before] : before;
+  return org ? `dev.azure.com/${org}/${project}/${repo}` : null;
 }
 
 /**

@@ -1,6 +1,7 @@
 import { Injector, Service, effect, inject, runInInjectionContext, untracked } from '@angular/core';
 import { QuiverError, parseDeepLink, toErrorPayload, type DeepLink, type RecentWorkspace, type WorkspaceInfo } from '@quiver/core';
 import { AppState, DeepLinks, Dialogs, HostBridge, TabsState, type LinkTarget } from '@quiver/ui';
+import { z } from 'zod';
 import { modules } from './modules';
 
 /** The folders `git.repo.find` found for a repository. */
@@ -9,8 +10,11 @@ interface RepoFolders {
   recent: RecentWorkspace[];
 }
 
-/** Another link was opened meanwhile, or the user went elsewhere: this one is dropped without a word. */
-class Superseded extends Error {}
+/** The user said no, or went elsewhere meanwhile: the link is dropped without a word. */
+class Dropped extends Error {}
+
+/** The id of a saved item, which is the name of its file. Anything else is not looked up, nor repeated in a message. */
+const ItemIdSchema = z.string().regex(/^[\w.-]{1,128}$/, 'it is not the id of an item');
 
 /**
  * Opens the `quiver://` links the system hands to Quiver: reads the link, finds the workspace it is for, waits for its
@@ -26,7 +30,9 @@ export class LinkOpener {
   private readonly dialogs = inject(Dialogs);
   private readonly links = inject(DeepLinks);
   private readonly injector = inject(Injector);
-  private latest = 0;
+  private busy = false;
+  /** A link came while another was being opened. */
+  private more = false;
 
   /** Register what the modules' links open; returns the function that takes them out. */
   register(): () => void {
@@ -34,44 +40,56 @@ export class LinkOpener {
     return this.links.register(Object.assign({}, ...targets) as Record<string, LinkTarget>);
   }
 
-  /** Open the link that waits in the host, if one does. */
+  /**
+   * Open the link that waits in the host, if one does. One at a time, so two never ask or switch at once: those that
+   * come meanwhile wait in the host, which keeps the last.
+   */
   async take(): Promise<void> {
-    const { url } = await this.host.invoke<{ url: string | null }>('link.take', {}, null);
-    if (url) await this.open(url);
+    this.more = true;
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      while (this.more) {
+        this.more = false;
+        const { url } = await this.host.invoke<{ url: string | null }>('link.take', {}, null);
+        if (url) await this.open(url);
+      }
+    } finally {
+      this.busy = false;
+    }
   }
 
-  async open(url: string): Promise<void> {
-    const turn = ++this.latest;
-    const current = () => {
-      if (turn !== this.latest) throw new Superseded();
-    };
+  private async open(url: string): Promise<void> {
     try {
       const link = parseDeepLink(url);
       const target = this.links.target(link.target);
       if (!target) throw new QuiverError('NOT_FOUND', `This Quiver does not know how to open "${link.target}". A newer version may.`);
-      if (target.item && !link.id) throw new QuiverError('INVALID_INPUT', 'The link does not say which item to open.');
-      const params = checkedParams(target, link.params);
-      const workspaceId = await this.workspaceOf(link, current);
-      current();
+      if (target.item !== (link.id !== null)) throw new QuiverError('INVALID_INPUT', target.item ? 'The link does not say which item to open.' : 'The link names an item where there is none.');
+      // All that can be wrong with the link itself is known before anything on screen changes.
+      if (link.id !== null) checked(target.id ?? ItemIdSchema, link.id, 'Its id');
+      const params = target.params ? checked(target.params, link.params, 'Its parameter') : {};
+      const workspaceId = await this.workspaceOf(link);
+      const item = link.id !== null && target.find ? await target.find(link.id, workspaceId) : { id: link.id ?? '' };
+      // Closed by the user while the item was read.
+      if (!untracked(this.app.workspaces).some((w) => w.id === workspaceId)) return;
       this.app.activeWorkspaceId.set(workspaceId);
-      // Restoring a workspace's tabs replaces the ones it has, so a tab opened before that would be gone.
-      await this.when(() => this.tabs.scope(workspaceId).hydrated);
-      const item = link.id && target.find ? await target.find(link.id) : { id: link.id ?? '' };
-      current();
-      // Tabs open in the workspace on screen: not in another one the user turned to meanwhile.
-      if (untracked(this.app.activeWorkspaceId) !== workspaceId) return;
-      this.app.setActiveModule(link.target.split('.')[0]);
+      // Restoring a workspace's tabs replaces the ones it has, so a tab opened before that would be gone. They are only
+      // restored while the workspace is on screen: a user who leaves it does not want the link's tab later either.
+      await this.when(
+        () => this.tabs.scope(workspaceId).hydrated,
+        () => this.app.activeWorkspaceId() !== workspaceId,
+      );
       target.open(item, params);
+      if (!target.connects) this.app.setActiveModule(link.target.split('.')[0]);
     } catch (err) {
-      if (err instanceof Superseded) return;
+      if (err instanceof Dropped) return;
       await this.dialogFree();
       await this.dialogs.notice({ title: 'The link could not be opened', message: toErrorPayload(err).message });
     }
   }
 
   /** The workspace a link is for: the one on screen when it fits, else another open one, else a recent folder the user agrees to open. */
-  private async workspaceOf(link: DeepLink, current: () => void): Promise<string> {
-    const active = untracked(this.app.activeWorkspaceId);
+  private async workspaceOf(link: DeepLink): Promise<string> {
     let folders: RepoFolders;
     let missing: string;
     if (link.repo) {
@@ -82,14 +100,13 @@ export class LinkOpener {
       folders = { open: untracked(this.app.workspaces).filter(is), recent: (await this.host.invoke<RecentWorkspace[]>('workspace.recent', {}, null)).filter(is) };
       missing = 'It is for a project without a git remote, and only works on the machine it was copied on. If this is that machine, open the project’s folder, then the link again.';
     } else throw new QuiverError('INVALID_INPUT', 'The link does not say which project it is for.');
+    const active = untracked(this.app.activeWorkspaceId);
     const open = folders.open.find((w) => w.id === active) ?? folders.open[0];
     if (open) return open.id;
     const recent = folders.recent[0];
     if (!recent) throw new QuiverError('NOT_FOUND', missing);
     await this.dialogFree();
-    current();
-    if (!(await this.dialogs.confirm({ title: `Open ${recent.name}?`, message: `A link leads to this project, which is not open:\n${recent.path}`, confirmLabel: 'Open project' }))) throw new Superseded();
-    current();
+    if (!(await this.dialogs.confirm({ title: `Open ${recent.name}?`, message: `A link leads to this project, which is not open:\n${recent.path}`, confirmLabel: 'Open project' }))) throw new Dropped();
     return (await this.host.invoke<WorkspaceInfo>('workspace.open', { path: recent.path }, null)).id;
   }
 
@@ -98,13 +115,16 @@ export class LinkOpener {
     return this.when(() => this.dialogs.pending() === null);
   }
 
-  private when(ready: () => boolean): Promise<void> {
-    return new Promise((resolve) => {
+  /** Resolves once `ready`; throws `Dropped` if `gone` comes first. */
+  private when(ready: () => boolean, gone: () => boolean = () => false): Promise<void> {
+    return new Promise((resolve, reject) => {
       const ref = effect(
         () => {
-          if (!ready()) return;
+          const over = gone();
+          if (!over && !ready()) return;
           ref.destroy();
-          resolve();
+          if (over) reject(new Dropped());
+          else resolve();
         },
         { injector: this.injector },
       );
@@ -112,10 +132,9 @@ export class LinkOpener {
   }
 }
 
-function checkedParams(target: LinkTarget, params: Record<string, string>): unknown {
-  if (!target.params) return {};
-  const checked = target.params.safeParse(params);
-  if (checked.success) return checked.data;
-  const { path, message } = checked.error.issues[0];
-  throw new QuiverError('INVALID_INPUT', path.length ? `Its parameter "${path.join('.')}" is not right: ${message}` : message);
+function checked(schema: z.ZodType, value: unknown, what: string): unknown {
+  const result = schema.safeParse(value);
+  if (result.success) return result.data;
+  const { path, message } = result.error.issues[0];
+  throw new QuiverError('INVALID_INPUT', `${what}${path.length ? ` "${path.join('.')}"` : ''} is not right: ${message}`);
 }

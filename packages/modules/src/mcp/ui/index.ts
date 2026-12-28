@@ -48,7 +48,7 @@ export const mcpModuleUI = defineModuleUI({
       'mcp.server': linkTarget({
         item: true,
         params: z.object({ view: z.enum(SERVER_VIEWS).optional() }),
-        find: (id) => host.invoke<McpServerSummary>('mcp.server.get', { id }),
+        find: (id, workspaceId) => host.invoke<McpServerSummary>('mcp.server.get', { id }, workspaceId),
         open: (server, { view }) => mcp.openServerTab(server, view),
         ofTab: tabId,
       }),

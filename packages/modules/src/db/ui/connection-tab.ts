@@ -120,6 +120,8 @@ export class ConnectionTab implements TabComponent {
   protected readonly url = signal('');
   /** The Access section is folded while the connection is direct. */
   protected readonly accessOpen = linkedSignal<DbConnection | null, boolean>({ source: this.saved, computation: (saved, previous) => (saved ? saved.access.type !== 'direct' : (previous?.value ?? false)) });
+  /** Opened by a link: the section stays folded until the user opens it, since its fields ask Grafana or Teleport. */
+  protected readonly accessShown = computed(() => this.accessOpen() && !this.tab().held);
   protected readonly dirty = computed(() => {
     if (!this.loaded()) return false;
     if (this.isNew()) return true;
@@ -209,6 +211,11 @@ export class ConnectionTab implements TabComponent {
       event.preventDefault();
       void this.save();
     }
+  }
+
+  protected toggleAccess(): void {
+    this.accessOpen.set(!this.accessShown());
+    if (this.tab().held) this.tabs.updateTab(this.scope(), this.tab().id, { held: false });
   }
 
   protected patch(patch: Partial<DbConnection>): void {

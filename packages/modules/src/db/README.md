@@ -101,7 +101,7 @@ The key browser scans by pattern a page at a time and shows the server's vitals 
 
 A line under the console shows the syntax and summary of the command being typed (or the subcommands of `CLIENT `, `CONFIG `…).
 
-**Copy link** in a connection's menu, and of the tab of a connection or a saved query, gives a `quiver://` link to it ([links](../../../../docs/links.md)). The link carries the id only, never SQL, and opening it neither connects nor runs.
+**Copy link** in a connection's menu, and of the tab of a connection or a saved query, gives a `quiver://` link to it ([links](../../../../docs/links.md)). The link carries the id only, never SQL, and opening it neither connects nor runs: the query's tab lists no databases and completes no names until **Load** (or Run), and the Access section of a connection's settings stays folded, since it asks Grafana or Teleport.
 
 ## Storage
 

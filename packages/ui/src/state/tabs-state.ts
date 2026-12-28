@@ -9,6 +9,11 @@ export interface Tab {
   /** Free-form payload the tab component reads, e.g. `{ requestId }`. */
   data?: Record<string, unknown>;
   dirty?: boolean;
+  /**
+   * Opened by a `quiver://` link, and not yet loaded by the user: a tab that reaches a server when it opens waits while
+   * this is set (see `HeldNotice`). Any web page can fire a link, so it must not make Quiver connect.
+   */
+  held?: boolean;
 }
 
 export interface TabScope {
@@ -44,8 +49,10 @@ export class TabsState {
     if (options?.singletonKey) {
       const existing = current.tabs.find((t) => singletonKey(t) === options.singletonKey);
       if (existing) {
-        this.withScope(scope, (sc) => ({ ...sc, activeTabId: existing.id }));
-        return existing;
+        // Opened by the user this time, so what a link left waiting loads.
+        const shown = existing.held && !tab.held ? { ...existing, held: false } : existing;
+        this.withScope(scope, (sc) => ({ ...sc, tabs: shown === existing ? sc.tabs : sc.tabs.map((t) => (t.id === shown.id ? shown : t)), activeTabId: shown.id }));
+        return shown;
       }
     }
     const created: Tab = { ...tab, id: tab.id ?? newId() };
