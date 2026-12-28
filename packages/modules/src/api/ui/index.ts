@@ -1,5 +1,6 @@
 import { inject, untracked } from '@angular/core';
-import { AppState, defineModuleUI } from '@quiver/ui';
+import { isUnsavedRequestId, type ApiCollection, type ApiRequest, type Environment } from '@quiver/core';
+import { AppState, HostBridge, defineModuleUI, linkTarget, tabId } from '@quiver/ui';
 import { Globe } from 'lucide';
 import { ApiActions } from './api-actions';
 
@@ -45,5 +46,20 @@ export const apiModuleUI = defineModuleUI({
       { id: 'api.cookies.show', title: 'Show cookie jar', group: 'API', run: () => api.openCookieJar(), when: hasWorkspace },
       { id: 'api.certificates.show', title: 'Client certificates', group: 'API', run: () => api.openCertificates(), when: hasWorkspace },
     ];
+  },
+  links: () => {
+    const api = inject(ApiActions);
+    const host = inject(HostBridge);
+    return {
+      'api.request': linkTarget({
+        item: true,
+        find: (id) => host.invoke<ApiRequest>('api.request.get', { id }),
+        open: (request) => api.openRequestTab(request),
+        // A quick request and one opened from the history are nowhere but in their tab.
+        ofTab: (data) => (isUnsavedRequestId(tabId(data)?.id) ? null : tabId(data)),
+      }),
+      'api.collection': linkTarget({ item: true, find: (id) => host.invoke<ApiCollection>('api.collection.get', { id }), open: (collection) => api.openCollectionTab(collection), ofTab: tabId }),
+      'api.environment': linkTarget({ item: true, find: (id) => host.invoke<Environment>('api.environment.get', { id }), open: (env) => api.openEnvironmentTab(env), ofTab: tabId }),
+    };
   },
 });

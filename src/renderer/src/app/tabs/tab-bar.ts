@@ -1,5 +1,5 @@
 import { Component, ElementRef, afterRenderEffect, computed, inject, untracked, viewChild } from '@angular/core';
-import { AppState, ContextMenu, DropMarker, Icon, TabsState, dragReorder, type Tab } from '@quiver/ui';
+import { AppState, ContextMenu, DeepLinks, DropMarker, Icon, TabsState, dragReorder, type Tab } from '@quiver/ui';
 import { X } from 'lucide';
 import { ShellActions } from '../shell-actions';
 
@@ -15,6 +15,7 @@ export class TabBar {
   private readonly tabsState = inject(TabsState);
   private readonly contextMenu = inject(ContextMenu);
   private readonly shell = inject(ShellActions);
+  private readonly links = inject(DeepLinks);
   private readonly strip = viewChild<ElementRef<HTMLDivElement>>('strip');
 
   protected readonly closeIcon = X;
@@ -91,12 +92,14 @@ export class TabBar {
         if (activeClosing && after.tabs.some((t) => t.id === tab.id)) this.tabsState.setActiveTab(scope, tab.id);
       });
     };
+    const link = this.links.ofTab(tab);
     this.contextMenu.open(event, [
       { label: 'Close', shortcut: 'Ctrl+W', select: () => void this.shell.closeTabs(scope, [tab.id]), testId: 'tab-menu-close' },
       { label: 'Close Others', select: keep(others), disabled: others.length === 0, testId: 'tab-menu-close-others' },
       { label: 'Close to the Right', select: keep(right), disabled: right.length === 0, testId: 'tab-menu-close-right' },
       { label: 'Close Saved', select: keep(saved), disabled: saved.length === 0, testId: 'tab-menu-close-saved' },
       { label: 'Close All', select: () => void this.shell.closeTabs(scope, tabs.map((t) => t.id)), testId: 'tab-menu-close-all' },
+      ...(link ? (['separator', this.links.menuItem(link)] as const) : []),
     ]);
   }
 }

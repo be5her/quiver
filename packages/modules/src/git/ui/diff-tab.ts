@@ -1,6 +1,6 @@
 import { Component, computed, inject, input, linkedSignal } from '@angular/core';
 import type { GitDiffFile, GitStatus } from '@quiver/core';
-import { Button, Icon, Spinner, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, Icon, Spinner, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { FileDiff, Plus, RefreshCw } from 'lucide';
 import { GitDiffView } from './diff-view';
 import { GitActions } from './git-actions';
@@ -154,6 +154,8 @@ export class GitDiffTab implements TabComponent {
   protected readonly reloadShown = injectReloadWhenShown(tabVisible(this.tab, this.scope), () => this.reload());
 
   constructor() {
+    // The file picked in a commit; a comparison opened on a path has only that one.
+    injectTabLink(this.tab, () => (this.source().kind === 'commit' ? { path: this.selected() } : {}));
     injectGitChanged((p) => {
       if (p.reason === 'status' && this.local()) this.reloadShown();
       if (p.reason === 'branches' && this.source().kind === 'compare') this.reloadShown();

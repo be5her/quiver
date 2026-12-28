@@ -95,6 +95,8 @@ The palette has Run task and Open task (pick from the list or type part of a nam
 
 The smoke section [`ui.ts`](../../../../src/main/smoke/parts/runner/ui.ts) saves a fixture task (a Node server without a ready pattern) and a Makefile, then with `--shots`: starts the task from the sidebar and waits for it to be ready once its port opens, with the port as hint and the status bar counting it, checks its tab (colours drawn, the port link with `target=_blank`), Stop, the settings form saving into `.quiver/runner/<id>.json`, the Makefile target saved as a task and opened, and Delete task asking first and closing the tab. Screenshots `34a`, `34d`.
 
+**Copy link** in the menu of a saved task or script, and of their tabs, gives a `quiver://` link to it ([links](../../../../docs/links.md)). Opening one never starts it.
+
 ## Agents
 
 Allowed: `runner.task.list`, `runner.task.get`, `runner.task.discover` (it only reads the project's files), `runner.script.list`, `runner.script.get`, `runner.proc.list`, `runner.proc.output` and `runner.proc.wait`.

@@ -1,7 +1,9 @@
 import { inject, untracked } from '@angular/core';
-import { AppState, defineModuleUI } from '@quiver/ui';
+import type { McpServerSummary } from '@quiver/core';
+import { AppState, HostBridge, defineModuleUI, linkTarget, tabId } from '@quiver/ui';
 import { Plug } from 'lucide';
-import { McpActions } from './mcp-actions';
+import { z } from 'zod';
+import { McpActions, SERVER_VIEWS } from './mcp-actions';
 import { McpRecording, RECORDER_TAB } from './mcp-recording';
 
 export const mcpModuleUI = defineModuleUI({
@@ -37,5 +39,19 @@ export const mcpModuleUI = defineModuleUI({
         },
       },
     ];
+  },
+  links: () => {
+    const mcp = inject(McpActions);
+    const host = inject(HostBridge);
+    return {
+      // The server as saved: a link never connects to it, which for a command server would start the command.
+      'mcp.server': linkTarget({
+        item: true,
+        params: z.object({ view: z.enum(SERVER_VIEWS).optional() }),
+        find: (id) => host.invoke<McpServerSummary>('mcp.server.get', { id }),
+        open: (server, { view }) => mcp.openServerTab(server, view),
+        ofTab: tabId,
+      }),
+    };
   },
 });

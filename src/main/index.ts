@@ -3,12 +3,13 @@ import { promises as fs, mkdtempSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BrowserWindow, Notification, app, clipboard, dialog, safeStorage, shell } from 'electron';
-import { QuiverError, guardSecrets, launchedHidden, quitsWhenMainWindowCloses, trayVisible, type PendingApproval, type SecretsApi } from '@quiver/core';
+import { QuiverError, deepLinkInArgs, guardSecrets, launchedHidden, quitsWhenMainWindowCloses, trayVisible, type PendingApproval, type SecretsApi } from '@quiver/core';
 import { hardenProgramSearch } from '@quiver/core/node';
 import { LoginItems, electronLoginItemDriver } from './background';
 import { checkedClipboard } from './clipboard';
 import { Host } from './host';
 import { registerIpc } from './ipc';
+import { registerLinkScheme } from './link-scheme';
 import { Updater } from './updater';
 import { ElectronWebSessions } from './web-sessions';
 import { BackgroundTray } from './tray';
@@ -104,6 +105,17 @@ function broadcast(message: { event: string; payload: unknown }): void {
   // The tray shows the MCP server and the approvals waiting, and comes and goes with Keep running.
   if (message.event === 'config.changed') syncTray();
   else if (message.event === 'mcp.status' || message.event === 'mcp.activity') tray?.refresh();
+}
+
+/** A link that came before there was a host to give it to. */
+let earlyLink: string | null = null;
+
+/** The system opened a `quiver://` link: bring the window up and let it show what the link names. */
+function receiveLink(url: string): void {
+  if (host) host.openLink(url);
+  else earlyLink = url;
+  if (ready) showMainWindow();
+  else windowAsked = true;
 }
 
 /** The app window (sign-in windows are BrowserWindows too, so it is tracked rather than looked up). */
@@ -224,6 +236,7 @@ async function main(): Promise<void> {
     background: loginItems,
   });
   registerIpc(host);
+  if (earlyLink) host.openLink(earlyLink);
   // The window opens as soon as the settings are read, and loads its page while the host reopens the workspaces.
   const started = host.start();
   await Promise.race([host.configLoaded, started]);
@@ -241,6 +254,8 @@ async function main(): Promise<void> {
     app.exit(code);
     return;
   }
+
+  registerLinkScheme();
 
   tray = new BackgroundTray({
     icon: iconPath,
@@ -314,11 +329,20 @@ if (!singleInstance) {
   app.quit();
 } else {
   app.on('second-instance', (_event, argv) => {
+    const link = deepLinkInArgs(argv);
+    if (link) return receiveLink(link);
     // A second login item (two autostart entries) starting Quiver hidden again asks for nothing.
     if (launchedHidden({ argv })) return;
     if (ready) showMainWindow();
     else windowAsked = true;
   });
+  // macOS hands links over as an event, also the one that started Quiver; elsewhere they are in the command line.
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    receiveLink(url);
+  });
+  const link = process.env.QUIVER_SMOKE ? null : deepLinkInArgs(process.argv);
+  if (link) receiveLink(link);
   void main().catch((err) => {
     console.error('[quiver] fatal', err);
     app.exit(1);

@@ -1,4 +1,4 @@
-import { isUnmerged, shortRelativeTime, type GitBlame, type GitBlameCommit, type GitBranch, type GitBranchSyncItem, type GitCommit, type GitDiffFile, type GitFileChange, type GitPrCheckState, type GitPullRequest, type GitStash, type GitStatus, type GitTag } from '@quiver/core';
+import { QuiverError, isUnmerged, shortRelativeTime, type GitBlame, type GitBlameCommit, type GitBranch, type GitBranchSyncItem, type GitCommit, type GitDiffFile, type GitFileChange, type GitPrCheckState, type GitPullRequest, type GitStash, type GitStatus, type GitTag } from '@quiver/core';
 import type { CodeLanguage, LineMarker } from '@quiver/ui';
 
 // What the Git panel shows, worked out from what the host commands give back. No Angular here.
@@ -36,6 +36,21 @@ export type DiffSource =
   | { kind: 'compare'; from: string; to: string; path?: string }
   /** A stash by its index, with its hash so a tab whose stash has gone (or moved up) says so. */
   | { kind: 'stash'; index: number; hash: string; path?: string };
+
+/** A diff as a link names it. Null for one only this machine has: local changes and stashes. */
+export function diffLink(source: DiffSource | undefined): { commit?: string; from?: string; to?: string; path?: string } | null {
+  if (source?.kind === 'commit') return { commit: source.ref, path: source.path };
+  if (source?.kind === 'compare') return { from: source.from, to: source.to, path: source.path };
+  return null;
+}
+
+/** The diff a link names: one commit, or two refs compared. */
+export function diffOfLink({ commit, from, to, path }: { commit?: string; from?: string; to?: string; path?: string }): DiffSource {
+  const at = path ? { path } : {};
+  if (commit && !from && !to) return { kind: 'commit', ref: commit, ...at };
+  if (from && to && !commit) return { kind: 'compare', from, to, ...at };
+  throw new QuiverError('INVALID_INPUT', 'A link to a diff names a commit, or two refs to compare (from and to)');
+}
 
 /** Where the old side of a diff's files is read from, so the merge view can show whole files: a ref, or the index. */
 export type DiffBase = { ref: string } | { index: true };
@@ -356,7 +371,8 @@ export function remotesOf(branches: GitBranch[]): string[] {
 
 // ---- Pull requests ----
 
-export type PrFilter = 'all' | 'mine' | 'review-requested';
+export const PR_FILTERS = ['all', 'mine', 'review-requested'] as const;
+export type PrFilter = (typeof PR_FILTERS)[number];
 
 export function checkClass(state: GitPrCheckState | 'none'): string {
   switch (state) {

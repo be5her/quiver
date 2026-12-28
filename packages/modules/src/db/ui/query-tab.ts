@@ -194,10 +194,11 @@ export class QueryTab implements TabComponent, OnInit {
       const tab = this.tab();
       if (tab.dirty !== dirty) untracked(() => this.tabs.updateTab(this.scope(), tab.id, { dirty }));
     });
-    // An unsaved query is named after its first line.
+    // A saved query goes by its name, once it is read; an unsaved one is named after its first line.
     effect(() => {
-      if (this.saved()) return;
-      const title = firstLine(this.text(), 32) || 'Query';
+      const saved = this.saved();
+      if (this.queryId && !saved) return;
+      const title = saved ? saved.name : firstLine(this.text(), 32) || 'Query';
       const tab = this.tab();
       if (tab.title !== title) untracked(() => this.tabs.updateTab(this.scope(), tab.id, { title }));
     });

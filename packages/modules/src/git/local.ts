@@ -30,6 +30,7 @@ import {
   parseStatusV2,
   parseTags,
   parseWorktreeList,
+  reposOfRemotes,
   sameWorktreePath,
   splitPatch,
   worktreeRefusal,
@@ -537,6 +538,23 @@ export function inOtherWorktree(err: unknown, what: string): unknown {
 /** The repository root of a workspace folder, for commands that run git themselves. */
 export async function repoRoot(cwd: string): Promise<string> {
   return (await repoDirs(cwd)).root;
+}
+
+/** Reading the remotes is one small file; a folder on a drive that does not answer must not hold a link up. */
+const REMOTES_TIMEOUT_MS = 10_000;
+
+/**
+ * The repositories a folder's git remotes name (`reposOfRemotes`), the one it is shared as first; none outside a
+ * repository, without git, for a folder that is gone or on a network share. Only the repository's own config file is
+ * read, which runs nothing it names, so this needs no trust and also works for a folder that is not open.
+ */
+export async function remoteRepos(cwd: string): Promise<string[]> {
+  try {
+    const { code, stdout } = await rawGit(cwd, ['config', '--local', '--no-includes', '--get-regexp', '^remote\\..*\\.(url|gh-resolved)$'], { allowFailure: true, timeoutMs: REMOTES_TIMEOUT_MS });
+    return code === 0 ? reposOfRemotes(stdout) : [];
+  } catch {
+    return [];
+  }
 }
 
 /**

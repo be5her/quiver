@@ -1,6 +1,6 @@
 import { Component, computed, effect, inject, input, linkedSignal, signal, untracked } from '@angular/core';
 import type { RunnerProcInfo, RunnerTask } from '@quiver/core';
-import { Button, Icon, Segment, Segmented, TabsState, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, Icon, Segment, Segmented, TabsState, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { ExternalLink, Play, RotateCw, Square } from 'lucide';
 import { RunnerOutput } from './output-pane';
 import { RunnerActions, type TaskView } from './runner-actions';
@@ -105,6 +105,7 @@ export class RunnerTaskTab implements TabComponent {
   });
 
   constructor() {
+    injectTabLink(this.tab, () => ({ view: this.view() }));
     injectRunnerChanged((p) => {
       if (p.reason === 'state' && p.taskId === this.taskId()) this.procs.reload();
     });

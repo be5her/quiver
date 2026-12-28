@@ -1,7 +1,9 @@
 import { inject, untracked } from '@angular/core';
-import { AppState, defineModuleUI } from '@quiver/ui';
+import type { RealtimeConnectionSummary } from '@quiver/core';
+import { AppState, HostBridge, defineModuleUI, linkTarget, tabId } from '@quiver/ui';
 import { Radio } from 'lucide';
-import { RealtimeActions } from './realtime-actions';
+import { z } from 'zod';
+import { CONNECTION_VIEWS, RealtimeActions } from './realtime-actions';
 
 export const realtimeModuleUI = defineModuleUI({
   id: 'realtime',
@@ -21,5 +23,18 @@ export const realtimeModuleUI = defineModuleUI({
       { id: 'realtime.websocket.new', title: 'New WebSocket connection', group: 'Realtime', run: () => realtime.createConnection('websocket'), when: hasWorkspace },
       { id: 'realtime.sse.new', title: 'New event stream (SSE)', group: 'Realtime', run: () => realtime.createConnection('sse'), when: hasWorkspace },
     ];
+  },
+  links: () => {
+    const realtime = inject(RealtimeActions);
+    const host = inject(HostBridge);
+    return {
+      'realtime.connection': linkTarget({
+        item: true,
+        params: z.object({ view: z.enum(CONNECTION_VIEWS).optional() }),
+        find: (id) => host.invoke<RealtimeConnectionSummary>('realtime.connection.get', { id }),
+        open: (conn, { view }) => realtime.openConnectionTab(conn, view),
+        ofTab: tabId,
+      }),
+    };
   },
 });

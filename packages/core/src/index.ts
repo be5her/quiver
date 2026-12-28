@@ -61,6 +61,7 @@ export * from './origin';
 export * from './secret-origins';
 export * from './secret-binding';
 export * from './connection-copy';
+export * from './deep-link';
 export * from './external-url';
 export * from './project-path';
 export * from './response-file';

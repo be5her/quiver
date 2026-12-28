@@ -1,7 +1,10 @@
 import { inject, untracked } from '@angular/core';
-import { AppState, defineModuleUI } from '@quiver/ui';
+import { GitArgSchema, QuiverError } from '@quiver/core';
+import { AppState, defineModuleUI, linkTarget } from '@quiver/ui';
 import { GitBranch } from 'lucide';
+import { z } from 'zod';
 import { GitActions } from './git-actions';
+import { PR_FILTERS, diffLink, diffOfLink, type DiffSource } from './git-format';
 import { GitStatusItem } from './git-status-item';
 import { GitWorktreeActions } from './worktree-actions';
 
@@ -50,5 +53,40 @@ export const gitModuleUI = defineModuleUI({
       { id: 'git.ui.blame', title: 'Blame file', group: 'Git', keywords: ['git', 'blame', 'annotate', 'who changed'], run: () => git.blameFromPalette(), when: hasWorkspace },
       { id: 'git.ui.newWorktree', title: 'New worktree', group: 'Git', keywords: ['git', 'worktree', 'branch', 'folder'], run: () => void worktrees.newWorktree(), when: hasWorkspace },
     ];
+  },
+  links: () => {
+    const git = inject(GitActions);
+    return {
+      'git.pr': linkTarget({
+        item: true,
+        // The tab takes the title once it has read the pull request.
+        open: ({ id }) => {
+          if (!/^[1-9]\d{0,8}$/.test(id)) throw new QuiverError('INVALID_INPUT', `${id} is not the number of a pull request`);
+          git.openPullRequest({ number: Number(id), title: '' });
+        },
+        ofTab: (data) => (typeof data['id'] === 'number' ? { id: String(data['id']) } : null),
+      }),
+      'git.prs': linkTarget({
+        item: false,
+        params: z.object({ filter: z.enum(PR_FILTERS).optional() }),
+        open: (_item, { filter }) => git.openPullRequests(filter ? { filter } : { view: 'list' }),
+        ofTab: () => ({}),
+      }),
+      'git.blame': linkTarget({
+        item: false,
+        params: z.object({ path: GitArgSchema, ref: GitArgSchema.optional() }),
+        open: (_item, { path, ref }) => git.openBlame(path, ref),
+        ofTab: ({ path, ref }) => (typeof path === 'string' ? { params: { path, ref: typeof ref === 'string' ? ref : undefined } } : null),
+      }),
+      'git.diff': linkTarget({
+        item: false,
+        params: z.object({ commit: GitArgSchema.optional(), from: GitArgSchema.optional(), to: GitArgSchema.optional(), path: GitArgSchema.optional() }),
+        open: (_item, params) => git.openDiff(diffOfLink(params)),
+        ofTab: ({ source }) => {
+          const params = diffLink(source as DiffSource | undefined);
+          return params && { params };
+        },
+      }),
+    };
   },
 });

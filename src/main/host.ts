@@ -132,6 +132,8 @@ export class Host {
   private recordingTimer: NodeJS.Timeout | null = null;
   private recordingDirty = false;
   private activeWorkspaceId: string | null = null;
+  /** The `quiver://` link opened last, until the window takes it. */
+  private pendingLink: string | null = null;
   /** Agent calls waiting for the user, and the tools allowed per agent until Quiver restarts. */
   readonly approvals = new AgentApprovals({
     onRequest: (pending) => {
@@ -272,6 +274,15 @@ export class Host {
       if (!(err instanceof QuiverError)) console.error(`[quiver] command ${id} failed`, err);
       return { ok: false, error: toErrorPayload(err) };
     }
+  }
+
+  /**
+   * A `quiver://` link the system handed over. It is kept as it came until the window takes it (`link.take`), which may
+   * still be loading; the window finds the project and opens the item. Of several, the last one counts.
+   */
+  openLink(url: string): void {
+    this.pendingLink = url;
+    this.emit('link.opened', {});
   }
 
   // ---------- workspaces ----------
@@ -639,6 +650,19 @@ export class Host {
         handler: async ({ id }) => {
           this.activeWorkspaceId = id;
           return { id };
+        },
+      }),
+      defineCommand({
+        id: 'link.take',
+        title: 'Take the opened link',
+        description: 'The quiver:// link the system opened Quiver with, once; null when none waits.',
+        scope: 'global',
+        hidden: true,
+        input: z.object({}),
+        handler: async () => {
+          const url = this.pendingLink;
+          this.pendingLink = null;
+          return { url };
         },
       }),
       defineCommand({

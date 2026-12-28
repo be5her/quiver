@@ -88,6 +88,8 @@ The naming (with `.` and `..` refused), connection options (plain hosts and IPv6
 
 The smoke's `ui` section (with `--shots`) drives the panel on a memory connection: creating it from the sidebar's dialog and testing it, a password typed in the Kafka form and saved (encrypted under `.quiver/local`, absent from the committed file, the box cleared), a password typed while a change made elsewhere points the connection at other brokers cleared with a note, creating a topic with three partitions, a message sent with a key, a header and a partition, seen in the live tail and in the peek table with the body pretty-printed, Purge's confirmation (Cancel keeps the message, Purge empties the topic), closing the topic's tab stopping its tail, and deleting the connection after its confirmation. Screenshots `30a` to `30f`.
 
+**Copy link** in the menu of a connection, topic or queue, and of their tabs, gives a `quiver://` link to it, a topic's or queue's tab with the view shown ([links](../../../../docs/links.md)). Opening one produces nothing and starts no tail; SQS and RabbitMQ are still only peeked on a click.
+
 ## Agents
 
 The message of `queues.connection.test` and the RabbitMQ management API's errors have the connection's secrets (as they are and in a Basic auth header's base64 form) and URL credentials scrubbed where they are built.

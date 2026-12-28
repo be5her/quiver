@@ -1,7 +1,7 @@
 import { Component, computed, effect, inject, input, linkedSignal, signal, untracked } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import { RealtimeConnectionSchema, newRealtimeConnection, newSavedMessage, type RealtimeConnection, type RealtimeConnectionSummary } from '@quiver/core';
-import { Button, HostBridge, Input, KeyValueEditor, Segment, Segmented, Spinner, TabsState, Toasts, VariableInput, injectHostEvent, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, HostBridge, Input, KeyValueEditor, Segment, Segmented, Spinner, TabsState, Toasts, VariableInput, injectHostEvent, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { Plug, Save, Unplug } from 'lucide';
 import { ApiVariables, AuthEditor } from '../../api/ui';
 import { RealtimeMessagesView } from './messages-view';
@@ -71,6 +71,7 @@ export class RealtimeConnectionTab implements TabComponent {
   protected readonly enabledHeaders = computed(() => this.draft().headers.filter((h) => h.enabled && h.key).length);
 
   constructor() {
+    injectTabLink(this.tab, () => ({ view: this.view() }));
     injectHostEvent('realtime.changed', (p) => p.connectionId === this.connectionId() && p.reason !== 'messages' && this.summary.reload());
 
     effect(() => {

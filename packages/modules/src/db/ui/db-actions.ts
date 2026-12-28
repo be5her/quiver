@@ -1,6 +1,6 @@
 import { Service, inject, untracked } from '@angular/core';
 import { hasSchemaFilter, newId, schemaNoun, type DbConnectionSummary, type DbKind, type SavedQuery } from '@quiver/core';
-import { AppState, CopyConnection, Dialogs, HostBridge, TabsState, Toasts, TreeState, type ContextMenuItem } from '@quiver/ui';
+import { AppState, CopyConnection, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, TreeState, type ContextMenuItem } from '@quiver/ui';
 import { DbConnectionOrder } from './connection-order';
 import { firstLine } from './db-format';
 import { DbSchemaFilterState } from './schema-filter-state';
@@ -28,6 +28,7 @@ export class DbActions {
   private readonly tree = inject(TreeState);
   private readonly dialogs = inject(Dialogs);
   private readonly copier = inject(CopyConnection);
+  private readonly links = inject(DeepLinks);
   private readonly toasts = inject(Toasts);
   private readonly order = inject(DbConnectionOrder);
   private readonly schemaFilters = inject(DbSchemaFilterState);
@@ -113,6 +114,7 @@ export class DbActions {
     }
     items.push('separator', { label: 'Edit connection', select: () => this.openConnectionTab(conn) });
     items.push(this.copier.menuItem({ command: 'db.connection.copy', id: conn.id, name: conn.name }));
+    items.push(this.links.menuItem({ target: 'db.connection', id: conn.id }));
     items.push({ label: 'Disconnect', disabled: !conn.connected, select: () => void this.disconnect(conn) });
     const moves = this.order.moveItems(conn.id);
     if (moves.length) items.push('separator', ...moves);

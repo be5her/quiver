@@ -1,16 +1,16 @@
 import { Component, computed, effect, inject, input, linkedSignal, output, signal, untracked } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import type { GhStatus, GitPrDraft, GitPullRequest, GitStatus } from '@quiver/core';
-import { Badge, Button, Checkbox, Dialogs, EmptyState, HostBridge, Icon, Input, Label, Segment, Segmented, Select, Spinner, TabsState, TextArea, Toasts, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Badge, Button, Checkbox, Dialogs, EmptyState, HostBridge, Icon, Input, Label, Segment, Segmented, Select, Spinner, TabsState, TextArea, Toasts, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { CloudUpload, FilePen, GitPullRequest as GitPullRequestIcon, GitPullRequestCreate, MessageSquare, Plus, RefreshCw } from 'lucide';
 import { GitActions } from './git-actions';
 import { injectGitChanged, injectPrPolling, tabVisible } from './git-events';
-import { REVIEW_LABEL, ago, checkClass, checksSummary, prStateClass, prStateLabel, reviewClass, type PrFilter } from './git-format';
+import { PR_FILTERS, REVIEW_LABEL, ago, checkClass, checksSummary, prStateClass, prStateLabel, reviewClass, type PrFilter } from './git-format';
 
 type PrState = 'open' | 'closed' | 'merged' | 'all';
 /** The fields of the new pull request form that a draft fills. */
 type DraftField = 'title' | 'body' | 'base' | 'labels';
-const FILTERS: PrFilter[] = ['all', 'mine', 'review-requested'];
+const FILTERS = PR_FILTERS;
 
 /** gh missing, signed out, or the folder not on GitHub: what to do instead of a list. */
 @Component({
@@ -298,6 +298,7 @@ export class GitPrsTab implements TabComponent {
 
   constructor() {
     injectPrPolling(tabVisible(this.tab, this.scope));
+    injectTabLink(this.tab, () => ({ filter: this.filter() }));
     injectGitChanged((p) => {
       if (p.reason === 'prs') this.list.reload();
       else if (this.view() === 'new') this.local.reload();

@@ -1,6 +1,6 @@
 import { Service, inject, untracked } from '@angular/core';
 import { QuiverError, scriptRef, scriptTemplate, type RunnerScript, type RunnerScriptLanguage, type RunnerScriptRow, type RunnerScriptUnconfirmed } from '@quiver/core';
-import { AppState, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
+import { AppState, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
 import { RunnerActions, pickByName, type Place } from './runner-actions';
 import { SCRIPT_LANGUAGE, isLive, type TaskState } from './runner-format';
 import { ScriptConfirm } from './script-confirm';
@@ -23,6 +23,7 @@ export class ScriptActions {
   private readonly toasts = inject(Toasts);
   private readonly tasks = inject(RunnerActions);
   private readonly confirmation = inject(ScriptConfirm);
+  private readonly links = inject(DeepLinks);
 
   /** The workspace on screen, taken before anything is awaited (see `RunnerActions.here`). */
   here(): Place {
@@ -153,6 +154,7 @@ export class ScriptActions {
     return [
       live ? { label: 'Stop', select: () => void this.stop(script) } : { label: 'Run', select: () => void this.run(script) },
       { label: 'Open', select: () => this.open(script) },
+      this.links.menuItem({ target: 'runner.script', id: script.id }),
       'separator',
       ...this.fileItems(script, live),
     ];

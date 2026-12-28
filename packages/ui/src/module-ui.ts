@@ -1,5 +1,6 @@
 import type { InputSignal, Type } from '@angular/core';
 import type { IconNode } from './icon/icon';
+import type { LinkTarget } from './links/links';
 import type { UIAction } from './state/ui-actions';
 import type { Tab } from './state/tabs-state';
 
@@ -33,6 +34,11 @@ export interface ModuleUI {
   tabs: Record<string, ComponentLoader<TabComponent>>;
   /** Palette entries. Called once in an injection context, so the actions can inject the module's services. */
   actions?: () => UIAction[];
+  /**
+   * What `quiver://` links open in this module, by target name, which is the type of the tab it opens. Called once in
+   * an injection context like `actions`. Declare each with `linkTarget`; see the rules there on what opening may do.
+   */
+  links?: () => Record<string, LinkTarget>;
   /**
    * Status bar items: components the shell draws in the status bar, after the environment picker, in the activity
    * bar's order. They are drawn while the module is available (a workspace is open, for `workspace` modules) and shown

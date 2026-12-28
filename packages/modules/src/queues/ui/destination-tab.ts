@@ -1,18 +1,18 @@
 import { Component, DestroyRef, computed, inject, input, linkedSignal, signal, untracked } from '@angular/core';
 import type { QueueDestination, QueueMessage } from '@quiver/core';
-import { Button, HostBridge, Icon, Segment, Segmented, Spinner, TabsState, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, HostBridge, Icon, Segment, Segmented, Spinner, TabsState, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { Eraser, Inbox, RefreshCw, Trash2 } from 'lucide';
 import { QueuesGroupLag } from './group-lag';
 import { QueuesLiveTail } from './live-tail';
 import { QueuesPeekView } from './peek-view';
 import { QueuesProducer, type ProducerPreset } from './producer';
-import { QueuesActions } from './queues-actions';
+import { DESTINATION_VIEWS, QueuesActions } from './queues-actions';
 import { concernsDestination, injectQueuesChanged } from './queues-events';
 import { KIND_BADGE, destinationWord, kindClass, type QueueConnectionSummary } from './queues-format';
 import { QueuesTails } from './queues-tails';
 
-type View = 'messages' | 'produce' | 'tail' | 'groups';
-const VIEWS: View[] = ['messages', 'produce', 'tail', 'groups'];
+const VIEWS = DESTINATION_VIEWS;
+type View = (typeof VIEWS)[number];
 
 /** A topic or queue: its messages (peeked), a producer, a live tail and, on Kafka, the lag of the groups reading it. */
 @Component({
@@ -139,6 +139,7 @@ export class QueuesDestinationTab implements TabComponent {
   });
 
   constructor() {
+    injectTabLink(this.tab, () => ({ view: this.view() }));
     injectQueuesChanged((p) => {
       if (p.reason !== 'consumer' && concernsDestination(p, this.connectionId(), this.destination())) this.info.reload();
     });

@@ -494,6 +494,8 @@ export interface HostEvents {
   'tools.netscan.progress': { scanId: string; done: number; total: number; host?: NetScanHost };
   /** Tools: an agent had a random string generated into the user's clipboard. Its length and strength, never the value. */
   'tools.random.copied': { agent: string; length: number; strengthBits: number };
+  /** A `quiver://` link was opened and waits to be shown: the window takes it with `link.take`. */
+  'link.opened': Record<string, never>;
   /** The in-app updater moved: checking, a version found, download progress, downloaded, or an error. */
   'app.update': UpdateState;
 }

@@ -17,7 +17,7 @@ import {
   type HistoryEntry,
   type ImportFormat,
 } from '@quiver/core';
-import { AppState, ContextMenu, Dialogs, HostBridge, TabsState, Toasts, TreeState, type ContextMenuItem } from '@quiver/ui';
+import { AppState, ContextMenu, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, TreeState, type ContextMenuItem } from '@quiver/ui';
 
 /** What an `api.import.*` command reports. */
 interface ImportSummary {
@@ -40,6 +40,7 @@ export class ApiActions {
   private readonly toasts = inject(Toasts);
   private readonly contextMenu = inject(ContextMenu);
   private readonly tree = inject(TreeState);
+  private readonly links = inject(DeepLinks);
 
   openRequestTab(request: Pick<ApiRequest, 'id' | 'name'>, draft?: ApiRequest): void {
     this.tabs.openTab(
@@ -356,6 +357,7 @@ export class ApiActions {
       { label: 'Rename…', select: () => this.run(this.renameRequest(request)), testId: 'api-menu-rename' },
       { label: 'Duplicate', select: () => this.run(this.duplicateRequest(request)) },
       { label: 'Copy as curl (bash)', select: () => this.run(this.copyCurl(request)) },
+      this.links.menuItem({ target: 'api.request', id: request.id }),
       { label: 'Move to…', select: () => this.run(this.moveMenu(at, request.collectionId ?? null, (target) => this.moveRequest(request, target))), testId: 'api-menu-move' },
       'separator',
       { label: 'Delete', danger: true, select: () => this.run(this.deleteRequest(request)) },
@@ -379,6 +381,7 @@ export class ApiActions {
         label: 'Move to…',
         select: () => this.run(this.moveMenu(at, collection.parentId ?? null, (target) => this.moveCollection(collection, target), collection.id)),
       },
+      this.links.menuItem({ target: 'api.collection', id: collection.id }),
       'separator',
       { label: 'Delete', danger: true, select: () => this.run(this.deleteCollection(collection)) },
     ]);

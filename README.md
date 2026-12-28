@@ -36,7 +36,7 @@ Each feature is a module with its own README that goes into the details: what it
 | Tools | JSON format, JWT decode and signature check, base64, URL encode, hash, UUID, random strings (an agent can have a secret put in your clipboard without seeing it), timestamp, QR code, DNS lookup, network scanner. | [packages/modules/src/tools](packages/modules/src/tools/README.md) |
 | Command line | `quiver`: any command from a terminal or CI, connected to the running app or headless without it, with typed `--field` flags, exit codes and a JUnit reporter for collection runs. | [docs/cli.md](docs/cli.md) |
 
-Around the modules, the shell gives you a workspace model (several folders open at once, per-workspace tabs restored on return and after a restart, tabs, workspaces and the activity bar arranged by dragging), a command palette (`Ctrl+K`), light and dark themes in six brand palettes, and the MCP server below. [src/renderer/README.md](src/renderer/README.md) describes the shell, [packages/core/README.md](packages/core/README.md) the engine and where everything is stored.
+Around the modules, the shell gives you a workspace model (several folders open at once, per-workspace tabs restored on return and after a restart, tabs, workspaces and the activity bar arranged by dragging), a command palette (`Ctrl+K`), `quiver://` links that open an item for anyone who has the project ([docs/links.md](docs/links.md)), light and dark themes in six brand palettes, and the MCP server below. [src/renderer/README.md](src/renderer/README.md) describes the shell, [packages/core/README.md](packages/core/README.md) the engine and where everything is stored.
 
 The first planned scope is complete. Ideas for later: gRPC, Docker, S3, a plugin loader for module manifests.
 
