@@ -67,6 +67,11 @@ export class SearchTab implements TabComponent {
 
   protected typed(event: Event): void {
     this.query.set((event.target as HTMLInputElement).value);
+  }
+
+  /** Enter does what Load does; otherwise the search follows the typing by itself. */
+  protected entered(): void {
+    this.debounced.set(this.query());
     if (this.held()) this.tabs.updateTab(this.scope(), this.tab().id, { held: false });
   }
 

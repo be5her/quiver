@@ -111,6 +111,7 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     const dialogButton = (label: string) => `[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(label)})`;
     const message = `document.querySelector('[data-testid=dialog-message]')?.textContent`;
     const tabs = () => js(`[...document.querySelectorAll('[data-testid=tab]')].map((e) => e.getAttribute('data-title'))`) as Promise<string[]>;
+    const showTab = (title: string) => js(`document.querySelector('[data-testid=tab][data-title=${JSON.stringify(title)}]').click()`);
     const shown = (type: string) => `!!document.querySelector('[data-tab-type="${type}"]:not(.hidden)')`;
 
     // A link that can never open says so before it asks for the project.
@@ -236,7 +237,7 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     for (const [type, title, rest] of kinds) {
       const [item, query] = rest.split('?');
       // What belongs to the app and not to a project has a link without one.
-      const own = /^(tools|shell)\./.test(type) ? '' : `repo=${REPO}`;
+      const own = /^(tools|shell)\.|^mcp\.recorder$/.test(type) ? '' : `repo=${REPO}`;
       const url = `quiver://open/${type}${item ? `/${item}` : ''}?${[own, query].filter(Boolean).join('&')}`.replace(/\?$/, '');
       const selected = `document.querySelector('[data-testid=tab][aria-selected=true]')?.getAttribute('data-drag-id')`;
       const from = await js(selected);
@@ -264,9 +265,47 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     };
     check('ui: a link of every kind to the project on screen opens the item on the view it names, Copy link of the tab gives the same link, and nothing was started or connected to', !wrong.length && !running.mock && running.mcp === 'disconnected' && running.socket === 'disconnected' && running.procs === 0 && running.reached === 0, { wrong, running });
 
+    // The controls around a waiting tab wait with it, and a name from a link is a name in the query, whatever is in it.
+    const pane = linkedPane;
+    host.openLink(link(`db.table/${items.db}?table=${encodeURIComponent('orders;DROP TABLE x;--')}&where=id%3D1&sort=id&order=desc`));
+    const says = await see(`['id=1', 'id, descending'].every((part) => ${pane('db.table')}?.querySelector('[data-testid=held-notice]')?.textContent.replace(/\\s+/g, ' ').replace(' ,', ',').includes(part))`);
+    await js(`[...${pane('db.table')}.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Query').click()`);
+    const queryWaits = await see(`!!${pane('db.query')}?.querySelector('[data-testid=held-load]') && ${pane('db.query')}.querySelector('.cm-content')?.textContent.includes('FROM "orders;DROP TABLE x;--" LIMIT')`);
+    host.openLink(link('db.search?query=email'));
+    const searchInput = `${pane('db.search')}?.querySelector('[data-testid=db-search-input]')`;
+    await see(`!!${searchInput}`);
+    await js(`(() => { const i = ${searchInput}; i.value = 'emails'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await u.wait(400);
+    const searchWaits = Boolean(await js(`!!${pane('db.search')}?.querySelector('[data-testid=held-load]')`));
+    host.openLink(link(`logs.connection/${items.logs}?query=payment`));
+    const settingsWait = await see(`${pane('logs.connection')}?.querySelector('[data-testid=held-load]') && ${pane('logs.connection')}.querySelector('[data-testid=logs-settings]')?.disabled === true`);
+    check('ui: a tab a link opened says all it was given, and its Query button, typing in its search and its settings contact nothing before Load', says && queryWaits && searchWaits && settingsWait && reached === 0, { says, queryWaits, searchWaits, settingsWait, reached });
+
+    // A link that spells out what a tab starts with is the same link.
+    const twice: [plain: string, spelled: string][] = [
+      [`db.redis/${items.grafana}?key=a`, `db.redis/${items.grafana}?key=a&pattern=*`],
+      [`db.table/${items.db}?table=twice&sort=id`, `db.table/${items.db}?table=twice&sort=id&order=asc&view=data`],
+      ['tools.tool/base64-encode?input=twice', 'tools.tool/base64-encode?input=twice&options=urlSafe%3Dfalse'],
+      ['tools.tool/netscan?input=192.168.78.0/30&options=ports%3D', 'tools.tool/netscan?input=192.168.78.0/30&options=ports%3D'],
+    ];
+    const extra: string[] = [];
+    for (const [plain, spelled] of twice) {
+      const type = plain.split(/[/?]/)[0]!;
+      const active = `document.querySelector('[data-testid=tab][aria-selected=true]')?.getAttribute('data-drag-id')`;
+      const before = await js(active);
+      host.openLink(link(plain));
+      await see(`${active} !== ${JSON.stringify(before)} && ${shown(type)} && !${pane(type)}.querySelector('[data-testid=view-loading]')`);
+      const first = await js(active);
+      await showTab('link mock');
+      await see(shown('mock.server'));
+      host.openLink(link(spelled));
+      await see(`${active} !== null && !${shown('mock.server')}`);
+      if ((await js(active)) !== first) extra.push(spelled);
+    }
+    const pingOnly = await js(`[...${pane('tools.tool')}.querySelectorAll('input')].some((i) => i.value.includes('443'))`);
+    check('ui: a link that spells out what is there anyway finds the tab of the plain one, and an emptied list of ports stays empty', !extra.length && !pingOnly, { extra, pingOnly });
+
     // Load is the user's click: the query's tab connects, and the queue's reads its messages. A rename shows on the open tab.
-    const showTab = (title: string) => js(`document.querySelector('[data-testid=tab][data-title=${JSON.stringify(title)}]').click()`);
-    const pane = (type: string) => `document.querySelector('[data-tab-type="${type}"]:not(.hidden)')`;
     const load = async (type: string) => {
       const waits = await see(`!!${pane(type)}?.querySelector('[data-testid=held-load]')`);
       if (type === 'db.query') await shot('28d-link-held-dark');
@@ -344,7 +383,12 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
       [`db.query?connection=${items.db}&sql=delete%20from%20orders`, 'may only read'],
       [`db.query?connection=${items.db}&sql=select%20%27%7B%7Btoken%7D%7D%27`, '{{variables}}'],
       [`db.table/${items.db}?table=orders&where=1%3D1%3B%20drop%20table%20orders`, 'filter of this link'],
+      [`db.table/${items.db}?table=orders&where=purge(5)`, 'calls purge()'],
+      [`db.table/${items.db}?table=%7B%7Btoken%7D%7D`, '{{variables}}'],
+      [`db.query?connection=${items.db}&sql=USE%20other`, 'for every tab'],
       [`metabase.query/${items.metabase}?sql=update%20orders%20set%20a%3D1`, 'may only read'],
+      [`metabase.query/${items.metabase}?sql=select%201%20drop%20table%20orders`, 'drop'],
+      ['tools.tool/dns?options=types%3DBOGUS', 'bogus'],
       ['api.request?url=https%3A%2F%2Fexample.com&method=POST', 'get or head'],
       ['api.request?url=https%3A%2F%2Fexample.com%2F%7B%7Btoken%7D%7D', '{{variables}}'],
       ['env.file?path=../outside/.env', 'no env file'],

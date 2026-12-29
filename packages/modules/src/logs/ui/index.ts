@@ -4,7 +4,7 @@ import { AppState, DeepLinks, HostBridge, defineModuleUI, linkJson, linkTarget, 
 import { Logs } from 'lucide';
 import { z } from 'zod';
 import { LogsActions } from './logs-actions';
-import { LOGS_DEFAULTS, LOGS_LIMITS, type LogsTabState } from './logs-format';
+import { LOGS_LIMITS, logsLinkParams, type LogsTabState } from './logs-format';
 
 export const logsModuleUI = defineModuleUI({
   id: 'logs',
@@ -38,16 +38,7 @@ export const logsModuleUI = defineModuleUI({
         }),
         find: (id, workspaceId) => host.invoke<LogsConnectionSummary>('logs.connection.get', { id }, workspaceId),
         open: (conn, state) => links.openTab({ type: 'logs.connection', title: conn.name, held: true, data: { id: conn.id, state } }),
-        ofTab: (data) => {
-          const { query, filters, range, limit } = (data['state'] ?? {}) as Partial<LogsTabState>;
-          const params = {
-            query: query === LOGS_DEFAULTS.query ? undefined : linkText(query),
-            filters: filters?.length ? JSON.stringify(filters.map(({ field, value, exclude }) => ({ field, value, ...(exclude ? { exclude } : {}) }))) : undefined,
-            range: range === LOGS_DEFAULTS.range ? undefined : linkText(range),
-            limit: limit === LOGS_DEFAULTS.limit ? undefined : linkText(limit),
-          };
-          return linkText(data['id']) ? { id: linkText(data['id']), params } : null;
-        },
+        ofTab: (data) => (linkText(data['id']) ? { id: linkText(data['id']), params: logsLinkParams((data['state'] ?? {}) as Partial<LogsTabState>) } : null),
       }),
     };
   },

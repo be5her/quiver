@@ -42,7 +42,7 @@ export const metabaseModuleUI = defineModuleUI({
         params: z.object({ question: LinkNumberSchema, values: LinkValuesSchema.optional() }),
         find,
         open: (conn, { question, values }) =>
-          links.openTab({ type: 'metabase.question', title: `Question ${question}`, held: true, data: { id: `${conn.id}:${question}`, connectionId: conn.id, cardId: question, state: { parameters: values ?? {} } } }),
+          links.openTab({ type: 'metabase.question', title: `Question ${question}`, held: true, data: { id: `${conn.id}:${question}`, connectionId: conn.id, cardId: question, given: Object.keys(values ?? {}), state: { parameters: values ?? {} } } }),
         ofTab: (data) => {
           const values = (data['state'] as { parameters?: Record<string, string> } | undefined)?.parameters;
           return linkText(data['connectionId']) ? { id: linkText(data['connectionId']), params: { question: linkText(data['cardId']), values: values && writeLinkValues(values) } } : null;
@@ -87,8 +87,8 @@ export const metabaseModuleUI = defineModuleUI({
         lines: ['sql'],
         find: async (id, workspaceId, { sql }) => {
           const conn = await find(id, workspaceId);
-          // Metabase says which kind of database it is only once it is asked; a read is one for every kind.
-          const problem = linkQueryProblem('mysql', sql);
+          // Metabase says which engine it is only once it is asked, so the query has to be a read for every one.
+          const problem = linkQueryProblem('any', sql);
           if (problem) throw new QuiverError('INVALID_INPUT', `The query of this link ${problem}.`);
           return conn;
         },

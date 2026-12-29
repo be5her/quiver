@@ -1,9 +1,9 @@
 import { inject } from '@angular/core';
-import { KUBE_CLUSTER_NAME, KUBE_OPERATIONS, QuiverError, kubeQueryErrors, writeLinkValues, type KubeOperation, type TeleportStatus } from '@quiver/core';
+import { KUBE_CLUSTER_NAME, KUBE_OPERATIONS, QuiverError, kubeQueryErrors, type KubeOperation, type TeleportStatus } from '@quiver/core';
 import { AppState, DeepLinks, HostBridge, LinkValuesSchema, defineModuleUI, linkTarget, linkText } from '@quiver/ui';
 import { ShieldCheck } from 'lucide';
 import { z } from 'zod';
-import { toQuery, valuesOfLink, valuesToLink, type KubeValues } from './kube-query-model';
+import { FIRST_VALUES, kubeLinkParams, toQuery, valuesOfLink, type KubeValues } from './kube-query-model';
 import { TeleportActions } from './teleport-actions';
 import { TeleportRenewalStatusItem } from './teleport-renewal-status-item';
 
@@ -61,18 +61,17 @@ export const teleportModuleUI = defineModuleUI({
           return { id: '' };
         },
         open: (_item, { proxy, cluster, operation, values }) => {
-          const filled = values ? { values: valuesOfLink(operation ?? 'list', values) } : {};
-          links.openTab({ type: 'teleport.kube', title: cluster, held: true, data: { id: `${proxy}|${cluster}`, proxy, cluster, operation, ...filled } });
+          // Always with values, so that the tab does not fill in the namespace last used here, which the link does not name.
+          links.openTab({ type: 'teleport.kube', title: cluster, held: true, data: { id: `${proxy}|${cluster}`, proxy, cluster, operation, values: valuesOfLink(operation ?? 'list', values ?? {}) } });
         },
         ofTab: (data) => {
-          const operation = linkText(data['operation']);
-          const values = data['values'] as KubeValues | undefined;
+          const operation = (linkText(data['operation']) ?? 'list') as KubeOperation;
+          const values = (data['values'] ?? FIRST_VALUES) as KubeValues;
           return {
             params: {
               proxy: linkText(data['proxy']),
               cluster: linkText(data['cluster']),
-              operation: operation === 'list' ? undefined : operation,
-              values: values && writeLinkValues(valuesToLink((operation ?? 'list') as KubeOperation, values)),
+              ...kubeLinkParams(operation, values),
             },
           };
         },

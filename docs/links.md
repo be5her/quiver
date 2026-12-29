@@ -45,7 +45,7 @@ An item that was not committed or pulled yet is "not found" for others, like the
 | `mock.server` | the server | `view` (`routes`, `requests`, `settings`), `route` (a route's id), `filter` (of the requests) |
 | `realtime.connection` | the connection | `view` (`messages`, `headers`, `auth`, `saved`, `settings`), `filter` (of the messages) |
 | `mcp.server` | the server | `view` (`tools`, `resources`, `prompts`, `log`, `info`, `settings`) |
-| `mcp.recorder` | | `filter`, `agent`, `failed=1` |
+| `mcp.recorder` \* | | `filter`, `agent`, `failed=1` |
 | `runner.task` | the task | `view` (`output`, `settings`) |
 | `runner.script` | the script | |
 | `git.pr` | the number | `view` (`conversation`, `checks`, `files`) |
@@ -73,7 +73,7 @@ A tab that already shows exactly what the link says comes to the front. When the
 
 Any web page can fire a link, so opening one only shows something, and what it brings along may only read. It never sends a request, runs a query, starts a task or a server, saves anything, or connects to a database, a broker, a socket or an MCP server: that takes a click in Quiver.
 
-Tables, queries, keys, logs, Metabase, topics, queues and Kubernetes clusters connect when you open them yourself, to show rows or complete names. Opened by a link they say so and wait for **Load** (running the query, or opening the item from the sidebar, does the same); they still wait after a restart. A tab you had loaded already comes up as it is. The Access section of a database connection's settings, which asks Grafana or Teleport what there is, stays folded until you open it. For the same reason these links leave the sidebar where it is: its expanded connections would connect.
+Tables, queries, keys, logs, Metabase, topics, queues and Kubernetes clusters connect when you open them yourself, to show rows or complete names. Opened by a link they say so and wait for **Load** (running the query, or opening the item from the sidebar, does the same); they still wait after a restart. Typing in a waiting tab, changing its view or opening the query of a waiting table does not load it either. A tab you had loaded already comes up as it is. The Access section of a database connection's settings, which asks Grafana or Teleport what there is, stays folded until you open it. For the same reason these links leave the sidebar where it is: its expanded connections would connect.
 
 Going to another project takes your answer to a question, because it does more than show the item: the tabs and the sidebar you left open there load, a table's rows included, and agents that follow the window work in that project from then on.
 
@@ -81,13 +81,18 @@ What still happens without a click: the Git tabs read with git, and pull request
 
 The text a link carries is held to the rules agents have, so a write is never one click away either:
 
-- SQL and Redis commands have to be reads, and a table's filter one condition. `UPDATE`, `DELETE`, DDL, `FLUSHALL`, a second statement behind a filter and SQLite's `ATTACH` are refused.
+- SQL and Redis commands have to be reads, and a table's filter one condition. `UPDATE`, `DELETE`, DDL, `FLUSHALL`, a second statement behind a filter and SQLite's `ATTACH` are refused, and so are functions known to do more than read: those that reach another server, open files or schedule something.
+- `USE` and Redis' `SELECT` and `HELLO` are refused too: every tab of the connection shares it, so they would change where the others read and write.
+- Metabase does not say which engine a database runs on, so its SQL has to be a read to every one of them, SQL Server included, where `select 1 drop table t` is two statements.
+- A table's filter runs as soon as the tab loads, so it may only call the usual functions that work something out (`lower`, `date_trunc`, `json_extract`); any other is refused by name.
 - A request that is not saved has to be a `GET` or a `HEAD`, to an http or https address, without headers, a body or credentials. A saved request of any method can be linked to, since the link holds only its id and Send is yours to press.
 - A Kubernetes query has to be one of the operations that read, on a cluster you have added.
 - `{{variables}}` are refused: they would fill a text someone else wrote with your values, secrets included.
 - An env file has to be one of the project's, and its secrets are masked until you show them. The JWT tool takes no token from a link.
 
-The waiting tab shows the filter, the search or the query before you press Load. Copy link applies the same rules, so it never gives a link that would be refused: it says what is in the way, for instance that a request has headers, or that a query writes.
+**A query can still call a function your database defines itself**, and nothing in the text tells whether that one only reads. Read a query someone sent before you run it, as you would one pasted from a chat. Only a database user with read-only rights is a guarantee.
+
+The waiting tab shows what Load asks for: the filter and the order, the search, the query, the values, how many messages or entries. Copy link applies the same rules, so it never gives a link that would be refused: it says what is in the way, for instance that a request has headers, settings or notes the link would lose, or that a query writes. A link longer than Quiver opens is not copied either.
 
 Links open one after another. One that comes while Quiver asks or says something about another waits for that; of several waiting, the last one opens.
 
@@ -101,10 +106,10 @@ An installed Quiver registers the scheme: on Windows for your user when it start
 
 - `packages/core/src/deep-link.ts` knows only what all links share: the shape, the length, the project and the names of remotes.
 - Each module declares what its links open in `links` of its `defineModuleUI`, with `linkTarget` from `packages/ui/src/links/links.ts`: a zod schema for its parameters (and `id` for one `find` does not look up), `find` to read the item from a workspace that is not on screen yet and to refuse parameters only it can judge, `open` to show it, and `ofTab` to write the link of an open tab. The name of a target is the type of the tab it opens. A tab adds what it shows with `injectTabLink`, and `DeepLinks.menuItem` is Copy link for a sidebar's menu. The names `repo` and `workspace` are taken. `global` marks a target that belongs to the app instead of a project.
-- `packages/core/src/link-text.ts` holds what a link may bring to run: `linkQueryProblem`, `linkFilterProblem` and `linkUrlProblem`. A target that takes such a text must ask one of them in `params` or `find`; Copy link runs both too. When what is on screen has no link, the function given to `injectTabLink` returns `{ cannot: 'why' }`.
+- `packages/core/src/link-text.ts` holds what a link may bring to run: `linkQueryProblem`, `linkFilterProblem` (with `KNOWN_FUNCTIONS`, what a filter may call) and `linkUrlProblem`. A target that takes such a text must ask one of them in `params` or `find`; Copy link runs both too. When what is on screen has no link, the function given to `injectTabLink` returns `{ cannot: 'why' }`.
 - A tab with a filter or a query opens through `DeepLinks.openTab`, which finds the one that shows the same or opens another, and reads its data with `tabSignal`. A tab with edits in it stays one per item and takes its view from `askedSignal`.
 - `src/renderer/src/app/link-opener.ts` does the rest: it parses, checks the id and the parameters, starts loading the code of the view, finds the workspace, reads the item, asks before it switches, restores the workspace's tabs, switches and calls the module.
 - The main process gets the link from the command line, a second launch or macOS's `open-url`, keeps it in the host (`Host.openLink`) and shows the window, which takes it with `link.take`. One pasted into the command palette goes to `LinkOpener.openUrl`, which gives it its turn among those.
 - On Windows and Linux every click starts a second Quiver, which hands its command line to the first and quits. `src/main/index.ts` therefore holds nothing but that lock; the rest of the main process is in `src/main/boot.ts`, loaded only by the first. Keep imports out of `index.ts`: each is paid on every click.
-- A target whose tab or sidebar reaches a server by being shown says `connects`, and its `open` sets `held` on the tab. The tab then disables what it would load (`enabled` of its resources) and shows `HeldNotice`, whose Load clears it; opening the tab again without `held` clears it too.
+- A target whose tab or sidebar reaches a server by being shown says `connects`, and its `open` sets `held` on the tab. The tab then disables what it would load (`enabled` of its resources) and shows `HeldNotice`, whose Load clears it. The notice says everything Load would ask with, and no other control of the tab may load while it is held, nor open another tab that does; opening the tab again without `held` clears it too.
 - A new target must keep to [what a link may do](#what-a-link-may-do). Add it to the table above and to the list in `src/main/smoke/link-checks.ts`, which opens every one and copies it back.

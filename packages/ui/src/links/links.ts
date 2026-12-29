@@ -1,5 +1,5 @@
 import { DestroyRef, Service, inject, signal, untracked, type Signal } from '@angular/core';
-import { DEEP_LINK_MAX_LENGTH, DEEP_LINK_RESERVED, QuiverError, brokenLinkParam, formatDeepLink, newId, readLinkValues, toErrorPayload } from '@quiver/core';
+import { DEEP_LINK_MAX_LENGTH, DEEP_LINK_RESERVED, QuiverError, brokenLinkParam, formatDeepLink, newId, parseDeepLink, readLinkValues, toErrorPayload } from '@quiver/core';
 import { z } from 'zod';
 import type { ContextMenuItem } from '../context-menu/context-menu';
 import { HostBridge } from '../host/host-bridge';
@@ -212,6 +212,8 @@ export class DeepLinks {
       if (reserved) throw new QuiverError('INTERNAL', `The link target ${target} uses ${reserved}, which every link has`);
       const link = formatDeepLink({ target, id, params, ...(global ? {} : repo ? { repo } : { workspace }) });
       if (link.length > DEEP_LINK_MAX_LENGTH) throw new QuiverError('INVALID_INPUT', 'This is too long for a link');
+      // Read back as it will be when it is opened, which also finds what only the link as a whole can have wrong.
+      await this.linkable(() => parseDeepLink(link));
       this.toasts.copy(link, repo || global ? 'Link copied' : 'Link copied. It only works on this machine: the project has no git remote');
     } catch (err) {
       this.toasts.error(err);
@@ -222,9 +224,12 @@ export class DeepLinks {
   private async check({ target: name, id, params }: LinkSource, workspaceId: string): Promise<void> {
     const target = this.target(name);
     if (!target) return;
+    await this.linkable(async () => target.find?.(id ?? '', workspaceId, readLinkParams(target, params ?? {})));
+  }
+
+  private async linkable(check: () => unknown): Promise<void> {
     try {
-      const read = readLinkParams(target, params ?? {});
-      await target.find?.(id ?? '', workspaceId, read);
+      await check();
     } catch (err) {
       throw new QuiverError('INVALID_INPUT', `This cannot be a link. ${toErrorPayload(err).message}`);
     }

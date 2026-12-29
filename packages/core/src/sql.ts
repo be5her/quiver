@@ -276,6 +276,8 @@ export interface SqlLexing {
   brackets: boolean;
   /** Dollar-quoted strings, nested block comments, and backslash escapes in E'…'. */
   postgres: boolean;
+  /** SQL Server: block comments nest, as PostgreSQL's do. */
+  nestedComments?: boolean;
   /** MySQL: `--` starts a comment only before whitespace or the end. */
   mysql: boolean;
   /**
@@ -298,6 +300,9 @@ export const LEXINGS: readonly SqlLexing[] = [
 
 /** The lexings the server of each kind may read a statement with (its settings decide which). */
 export const ENGINE_LEXINGS: Record<SqlKind, readonly SqlLexing[]> = { mysql: [LEXINGS[0], LEXINGS[1], LEXINGS[5], LEXINGS[6]], postgres: [LEXINGS[2], LEXINGS[3]], sqlite: [LEXINGS[4]] };
+
+/** How SQL Server reads a text. Quiver has no connections to one, but a Metabase may. */
+export const SQL_SERVER_LEXING: SqlLexing = { hashComments: false, backslashEscapes: false, backticks: false, brackets: true, postgres: false, nestedComments: true, mysql: false };
 
 /** How each server reads a statement out of the box: MySQL with backslash escapes, PostgreSQL with standard-conforming strings. */
 export const DEFAULT_LEXING: Record<SqlKind, SqlLexing> = { mysql: LEXINGS[0], postgres: LEXINGS[2], sqlite: LEXINGS[4] };
@@ -421,7 +426,7 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
         if (sql[j] === '*' && sql[j + 1] === '/') {
           nested--;
           j += 2;
-        } else if (lex.postgres && sql[j] === '/' && sql[j + 1] === '*') {
+        } else if ((lex.postgres || lex.nestedComments) && sql[j] === '/' && sql[j + 1] === '*') {
           nested++;
           j += 2;
         } else j++;
@@ -482,6 +487,17 @@ export function tokenStatements(tokens: SqlToken[]): SqlToken[][] {
     else out[out.length - 1].push(t);
   }
   return out.filter((s) => s.length > 0);
+}
+
+/** Every statement of a script as each of `lexings` reads it: of the whole text, and of each piece the drivers send. */
+export function readStatements(sql: string, lexings: readonly SqlLexing[] = LEXINGS): SqlToken[][] {
+  const texts = new Set([sql, ...splitStatements(sql)]);
+  return lexings.flatMap((lex) => [...texts].flatMap((text) => tokenStatements(tokenizeSql(text, lex))));
+}
+
+/** Whether a script has a `USE`, however it is written: the connection, which every tab shares, is on another database after it. */
+export function switchesDatabase(sql: string, lexings: readonly SqlLexing[] = LEXINGS): boolean {
+  return readStatements(sql, lexings).some((statement) => topLevel(statement)[0]?.text === 'USE');
 }
 
 function topLevel(tokens: SqlToken[]): SqlToken[] {

@@ -1,7 +1,7 @@
 import { Component, computed, effect, inject, input, linkedSignal, signal, untracked } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import { RealtimeConnectionSchema, newRealtimeConnection, newSavedMessage, type RealtimeConnection, type RealtimeConnectionSummary } from '@quiver/core';
-import { Button, HostBridge, Input, KeyValueEditor, Segment, Segmented, Spinner, TabsState, Toasts, VariableInput, injectHostEvent, askedSignal, injectTabLink, invokeResource, linkText, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, HostBridge, Input, KeyValueEditor, Segment, Segmented, Spinner, TabsState, Toasts, VariableInput, injectHostEvent, askedSignal, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { Plug, Save, Unplug } from 'lucide';
 import { ApiVariables, AuthEditor } from '../../api/ui';
 import { RealtimeMessagesView } from './messages-view';
@@ -60,7 +60,7 @@ export class RealtimeConnectionTab implements TabComponent {
     computation: (_nonce, previous) => untracked(() => (this.tab().data?.['view'] as ConnectionView | undefined)) ?? previous?.value ?? 'messages',
   });
   /** What the list is filtered by; a link can ask for it. */
-  protected readonly filter = askedSignal(this.tab, (data) => linkText(data['filter']), '');
+  protected readonly filter = askedSignal(this.tab, (data) => (typeof data['filter'] === 'string' ? data['filter'] : undefined), '');
   protected readonly busy = signal(false);
   protected readonly isWs = computed(() => this.draft().kind === 'websocket');
   protected readonly urlPlaceholder = computed(() => (this.isWs() ? 'wss://{{host}}/socket' : 'https://{{host}}/events'));

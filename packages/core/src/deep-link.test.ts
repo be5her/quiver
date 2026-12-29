@@ -33,6 +33,8 @@ describe('parseDeepLink', () => {
     ['quiver://open/api.request/a%00b', 'id'],
     ['quiver://open/git.blame?path=a&path=b', 'path twice'],
     ['quiver://open/git.blame?path=a%1Bb', 'control character'],
+    ['quiver://open/git.blame?path=a%E2%80%AEb', 'another order'],
+    ['quiver://open/git.pr/1%E2%80%AE2', 'id'],
     ['quiver://open/git.prs?repo=github.com/o%0A/r', 'its project'],
     ['quiver://open/git.blame?__proto__=1', 'proper name'],
     ['quiver://open/API.Request/1', 'what to open'],

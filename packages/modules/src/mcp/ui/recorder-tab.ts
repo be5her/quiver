@@ -49,7 +49,8 @@ export class McpRecorderTab implements TabComponent {
 
   protected readonly status = computed(() => this.recording.value()?.status ?? IDLE);
   protected readonly calls = computed(() => this.recording.value()?.calls ?? []);
-  protected readonly agents = computed(() => [...new Set(this.calls().map((c) => c.agent.name))].sort());
+  /** Those that called, and the one filtered by, which may not have. */
+  protected readonly agents = computed(() => [...new Set([...this.calls().map((c) => c.agent.name), ...(this.agent() ? [this.agent()] : [])])].sort());
   protected readonly filtered = computed(() => {
     const needle = this.filter().trim().toLowerCase();
     const agent = this.agent();

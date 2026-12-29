@@ -8,7 +8,7 @@ import { QueuesPeekView } from './peek-view';
 import { QueuesProducer, type ProducerPreset } from './producer';
 import { DESTINATION_VIEWS, QueuesActions } from './queues-actions';
 import { concernsDestination, injectQueuesChanged } from './queues-events';
-import { KIND_BADGE, PEEK_LIMIT, PEEK_LIMITS, destinationWord, kindClass, type QueueConnectionSummary } from './queues-format';
+import { KIND_BADGE, PEEK_LIMIT, PEEK_LIMITS, destinationWord, kindClass, peeksFreely, type QueueConnectionSummary } from './queues-format';
 import { QueuesTails } from './queues-tails';
 
 const VIEWS = DESTINATION_VIEWS;
@@ -43,7 +43,12 @@ type View = (typeof VIEWS)[number];
           }
         </q-segmented>
         @if (held()) {
-          <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Quiver has not contacted {{ c.name }} yet.</q-held-notice>
+          <q-held-notice [tab]="tab()" [scope]="scope()">
+            Opened from a link. Quiver has not contacted {{ c.name }} yet.
+            @if (view() === 'messages') {
+              {{ free() ? 'Load reads' : 'Load leaves reading to Peek:' }} the {{ peekFrom() === 'earliest' ? 'oldest' : 'newest' }} {{ peekLimit() }} messages{{ peekPartition() === undefined ? '' : ' of partition ' + peekPartition() }}.
+            }
+          </q-held-notice>
         } @else {
           <div class="flex-1 min-h-0 flex flex-col">
             @switch (view()) {
@@ -122,6 +127,8 @@ export class QueuesDestinationTab implements TabComponent {
   protected readonly producerVisited = linkedSignal<View, boolean>({ source: this.view, computation: (view, previous) => (previous?.value ?? false) || view === 'produce' });
   protected readonly tailRunning = signal(false);
   protected readonly preset = signal<ProducerPreset | null>(null);
+  /** Reading the messages leaves no mark on them, so it needs no click of its own. */
+  protected readonly free = computed(() => peeksFreely(this.connection.value()?.kind ?? 'kafka'));
   protected readonly badge = computed(() => {
     const c = this.connection.value();
     return c ? KIND_BADGE[c.kind] : '';
@@ -149,7 +156,16 @@ export class QueuesDestinationTab implements TabComponent {
   });
 
   constructor() {
-    injectTabLink(this.tab, () => ({ view: this.view(), ...(this.view() === 'messages' ? { from: this.peekFrom() === 'earliest' ? 'earliest' : undefined, limit: this.peekLimit() === PEEK_LIMIT ? undefined : String(this.peekLimit()), partition: linkText(this.peekPartition()) } : {}) }));
+    // The other views have none of how messages are read, also when the tab was opened with it.
+    injectTabLink(this.tab, () => {
+      const messages = this.view() === 'messages';
+      return {
+        view: this.view(),
+        from: messages && this.peekFrom() === 'earliest' ? 'earliest' : undefined,
+        limit: messages && this.peekLimit() !== PEEK_LIMIT ? String(this.peekLimit()) : undefined,
+        partition: messages ? linkText(this.peekPartition()) : undefined,
+      };
+    });
     injectQueuesChanged((p) => {
       if (p.reason !== 'consumer' && concernsDestination(p, this.connectionId(), this.destination())) this.info.reload();
     });

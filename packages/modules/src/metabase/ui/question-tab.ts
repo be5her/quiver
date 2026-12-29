@@ -107,12 +107,14 @@ export class MetabaseQuestionTab implements TabComponent {
   });
 
   constructor() {
-    // The values that differ from the question's own, so whoever opens the link sees the same rows.
+    // The values that differ from the question's own, so whoever opens the link sees the same rows, and those the link
+    // that opened this tab gave, so that it finds the tab again.
     injectTabLink(this.tab, () => {
       const c = this.card.value();
       if (!c) return {};
       const values = this.values();
-      const changed = c.parameters.filter((p) => (values[p.slug] ?? '').trim() !== parameterDefault(p).trim());
+      const given = (this.tab().data?.['given'] ?? []) as string[];
+      const changed = c.parameters.filter((p) => given.includes(p.slug) || (values[p.slug] ?? '').trim() !== parameterDefault(p).trim());
       return { values: writeLinkValues(Object.fromEntries(changed.map((p) => [p.slug, (values[p.slug] ?? '').trim()]))) };
     });
 

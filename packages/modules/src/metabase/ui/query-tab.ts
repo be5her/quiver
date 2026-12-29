@@ -1,6 +1,6 @@
 import { Component, computed, effect, inject, input, linkedSignal, signal, untracked, viewChild } from '@angular/core';
 import { toErrorPayload, type DbQueryResult, type ErrorPayload, type MetabaseConnectionSummary, type MetabaseDatabase, type MetabaseTable, type SqlKind } from '@quiver/core';
-import { Button, CodeEditor, HeldNotice, HostBridge, Icon, Select, Spinner, TabsState, invokeResource, type SQLNamespace, type SqlDialect, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, CodeEditor, HeldNotice, HostBridge, Icon, Select, Spinner, TabsState, injectTabLink, invokeResource, linkText, type SQLNamespace, type SqlDialect, type Tab, type TabComponent } from '@quiver/ui';
 import { ChartColumnBig, Play } from 'lucide';
 import type { MetabaseExportSource } from './export-menu';
 import { MetabaseError } from './metabase-error';
@@ -34,7 +34,7 @@ function sqlKindOf(engine: string | undefined): SqlKind | null {
       <svg [qIcon]="icons.ChartColumnBig" class="size-4 text-accent shrink-0"></svg>
       <span class="text-sm font-medium truncate max-w-48">{{ connection.value()?.name ?? 'Metabase' }}</span>
       <select qSelect class="h-7 text-xs max-w-64" aria-label="Database" data-testid="mb-database" [disabled]="!databases.value()?.length" (change)="pickDatabase($event)">
-        @if (held() && databaseId() !== null) {
+        @if (unlisted()) {
           <option [value]="databaseId()" selected>Database {{ databaseId() }}</option>
         }
         @if (databaseId() === null) {
@@ -122,6 +122,8 @@ export class MetabaseQueryTab implements TabComponent {
   protected readonly tables = invokeResource<MetabaseTable[]>('metabase.tables', () => ({ connectionId: this.connectionId(), databaseId: this.databaseId() }), {
     enabled: () => !this.held() && this.databaseId() !== null,
   });
+  /** A database is picked that the list does not have (yet), so the picker still says where the query runs. */
+  protected readonly unlisted = computed(() => this.databaseId() !== null && !this.databases.value()?.some((d) => d.id === this.databaseId()));
   private readonly database = computed(() => this.databases.value()?.find((d) => d.id === this.databaseId()) ?? null);
   protected readonly sqlKind = computed(() => sqlKindOf(this.database()?.engine));
   protected readonly dialect = computed<SqlDialect>(() => this.sqlKind() ?? 'standard');
@@ -130,6 +132,8 @@ export class MetabaseQueryTab implements TabComponent {
   protected readonly exportSource = computed<MetabaseExportSource | null>(() => this.ran());
 
   constructor() {
+    // As it is now: the tab's data follows a moment later.
+    injectTabLink(this.tab, () => ({ database: linkText(this.databaseId()), sql: this.sql().trim() }));
     // A tab opened without a database takes the first one Metabase lists.
     effect(() => {
       const first = this.databases.value()?.[0];

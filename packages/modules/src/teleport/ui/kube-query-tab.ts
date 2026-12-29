@@ -13,7 +13,6 @@ import {
   kubeQueryErrors,
   newId,
   toErrorPayload,
-  writeLinkValues,
   type ErrorPayload,
   type KubeAction,
   type KubeActionField,
@@ -38,7 +37,7 @@ import { KubeForwardsPanel } from './kube-forwards-panel';
 import { KubeHistoryPanel } from './kube-history-panel';
 import { kubeLookups } from './kube-lookups';
 import { KubeOutputPanel } from './kube-output-panel';
-import { FIRST_VALUES, toAction, toQuery, valuesToLink, type KubeValues } from './kube-query-model';
+import { FIRST_VALUES, kubeLinkParams, summarizeQuery, toAction, toQuery, type KubeValues } from './kube-query-model';
 
 /** Lines kept in the output panel while following logs; older ones scroll away. */
 const FOLLOW_BUFFER = 5000;
@@ -142,6 +141,11 @@ export class KubeQueryTab implements TabComponent {
     const resolved = action.action === 'cronjob-trigger' && !action.params.jobName ? this.actionPreviewed.value()?.action : action;
     return resolved ? formatCommandLine(['kubectl', ...buildKubeActionArgs(resolved.action, resolved.params)]) : null;
   });
+  /** What is filled in while there is no command to show yet, for a link that leaves out something it takes. */
+  protected readonly asked = computed(() => {
+    const query = this.query();
+    return query ? summarizeQuery(query) : '';
+  });
   protected readonly infoTitle = computed(() =>
     [
       this.isAction()
@@ -180,12 +184,10 @@ export class KubeQueryTab implements TabComponent {
     // An action goes in too, and is refused: a link only carries operations that read.
     injectTabLink(this.tab, () => {
       const operation = this.operation();
-      const values = isKubeActionId(operation) ? {} : valuesToLink(operation, this.values());
-      const untouched = operation === 'list' && Object.keys(values).length === 1 && values['resource'] === FIRST_VALUES['resource'];
-      return { operation: operation === 'list' ? undefined : operation, values: untouched ? undefined : writeLinkValues(values) };
+      return isKubeActionId(operation) ? { operation, values: undefined } : { operation: undefined, values: undefined, ...kubeLinkParams(operation, this.values()) };
     });
 
-    // The namespace last used on this cluster comes back from its history, once; a link says which it means, or none.
+    // The namespace last used on this cluster comes back from its history, once; a link means its own, or none.
     let seeded = false;
     effect(() => {
       const data = this.history.value();

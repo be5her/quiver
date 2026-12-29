@@ -1,11 +1,11 @@
 import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
-import { DEFAULT_DNS_TYPES, DEFAULT_SCAN_PORTS, DNS_RECORD_TYPES, toErrorPayload, writeLinkValues, type DnsRecordType } from '@quiver/core';
+import { DEFAULT_DNS_TYPES, DNS_RECORD_TYPES, toErrorPayload, writeLinkValues, type DnsRecordType } from '@quiver/core';
 import { Button, Checkbox, CodeEditor, HostBridge, Select, injectTabLink, linkText, tabSignal, tabText, type LinkParams, type Tab, type TabComponent } from '@quiver/ui';
 import { DnsLookup } from './dns-lookup';
 import { NetScan } from './net-scan';
 import { QrOutput, type QrResult } from './qr-output';
 import { RandomString } from './random-string';
-import { TOOLS, changedOptions, coerce, type ToolOption, type ToolSummary } from './tools';
+import { SCAN_PORTS_TEXT, TOOLS, changedForm, changedOptions, coerce, type ToolOption, type ToolSummary } from './tools';
 
 type OptionValue = string | boolean | number;
 
@@ -32,10 +32,15 @@ export class ToolTab implements TabComponent {
   /** The forms of the tools that have a view of their own. */
   protected readonly dns = tabSignal(this.tab, (data) => ({ name: linkText(data['input']) ?? '', server: linkText(this.given(data)['server']) ?? '' }));
   protected readonly dnsTypes = tabSignal<DnsRecordType[]>(this.tab, (data) => {
-    const asked = linkText(this.given(data)['types'])?.split(',');
-    return asked ? DNS_RECORD_TYPES.filter((t) => asked.includes(t)) : [...DEFAULT_DNS_TYPES];
+    // Empty is a choice: none of them.
+    const asked = this.given(data)['types'];
+    return typeof asked === 'string' ? DNS_RECORD_TYPES.filter((t) => asked.split(',').includes(t)) : [...DEFAULT_DNS_TYPES];
   });
-  protected readonly scan = tabSignal(this.tab, (data) => ({ target: linkText(data['input']) ?? '', ports: linkText(this.given(data)['ports']) ?? DEFAULT_SCAN_PORTS.join(', ') }));
+  /** An empty box of ports is a choice too: only ping. */
+  protected readonly scan = tabSignal(this.tab, (data) => {
+    const ports = this.given(data)['ports'];
+    return { target: linkText(data['input']) ?? '', ports: typeof ports === 'string' ? ports : SCAN_PORTS_TEXT };
+  });
   protected readonly output = signal('');
   protected readonly error = signal<string | null>(null);
   protected readonly summary = signal<ToolSummary | null>(null);
@@ -69,12 +74,11 @@ export class ToolTab implements TabComponent {
     const tool = this.tool();
     if (tool?.render === 'dns') {
       const { name, server } = this.dns();
-      const types = this.dnsTypes().join(',');
-      return { input: name.trim(), options: writeLinkValues({ ...(server.trim() ? { server: server.trim() } : {}), ...(types === DEFAULT_DNS_TYPES.join(',') ? {} : { types }) }) };
+      return { input: name.trim(), options: writeLinkValues(changedForm({ server, types: DNS_RECORD_TYPES.filter((t) => this.dnsTypes().includes(t)).join(',') })) };
     }
     if (tool?.render === 'netscan') {
       const { target, ports } = this.scan();
-      return { input: target.trim(), options: ports.trim() === DEFAULT_SCAN_PORTS.join(', ') ? undefined : writeLinkValues({ ports: ports.trim() }) };
+      return { input: target.trim(), options: writeLinkValues(changedForm({ ports })) };
     }
     return tool ? { input: tool.inputKey && tool.inputKey !== 'token' ? this.input() : undefined, options: writeLinkValues(changedOptions(tool, this.options())) } : {};
   }

@@ -12,7 +12,7 @@
   @if (hasSchemas()) {
     <select qSelect class="h-7 text-xs max-w-48" [title]="kind() === 'postgres' ? 'Schema' : 'Database'" (change)="pickDatabase($event)">
       <option value="" [selected]="!database()">{{ connection()?.database && kind() === 'mysql' ? connection()!.database + ' (default)' : kind() === 'postgres' ? 'public (default)' : 'Pick a database' }}</option>
-      @if (held() && database(); as db) {
+      @if (unlisted(); as db) {
         <option [value]="db" selected>{{ db }}</option>
       }
       @for (db of databases.value() ?? []; track db) {

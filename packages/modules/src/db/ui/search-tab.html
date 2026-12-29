@@ -1,16 +1,16 @@
 <div class="flex items-center gap-2 px-3 py-2 border-b border-edge shrink-0">
   <div class="relative flex-1 max-w-lg">
     <svg [qIcon]="icons.Search" class="size-3.5 text-muted absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none"></svg>
-    <input qInput class="h-8 pl-7" placeholder="Table or column name, across every connection" aria-label="Search tables and columns" data-testid="db-search-input" [value]="query()" (input)="typed($event)" qAutofocus />
+    <input qInput class="h-8 pl-7" placeholder="Table or column name, across every connection" aria-label="Search tables and columns" data-testid="db-search-input" [value]="query()" (input)="typed($event)" (keydown.enter)="entered()" qAutofocus />
   </div>
   @if (results.isLoading()) {
     <svg qSpinner class="size-3.5"></svg>
-  } @else if (query().trim()) {
+  } @else if (query().trim() && !held()) {
     <span class="text-xs text-muted">{{ total() }} match{{ total() === 1 ? '' : 'es' }}</span>
   }
 </div>
 @if (held()) {
-  <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Load searches every SQL connection of this project, which connects to them.</q-held-notice>
+  <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Load connects to every SQL connection of this project and searches them for <span class="font-mono text-fg break-all">{{ query() }}</span></q-held-notice>
 }
 <div class="flex-1 min-h-0 overflow-auto text-sm">
   @if (results.error(); as error) {

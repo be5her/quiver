@@ -79,7 +79,8 @@ export class TableTab implements TabComponent {
     // The filter and the order as applied; the structure shows without them.
     injectTabLink(this.tab, () => {
       const rows = this.rows();
-      if (!rows) return this.view() === 'structure' ? { view: 'structure', where: undefined, sort: undefined, order: undefined } : {};
+      if (this.view() === 'structure') return { view: 'structure', where: undefined, sort: undefined, order: undefined };
+      if (!rows) return { view: undefined };
       const sort = rows.sort();
       return { view: undefined, where: rows.applied(), sort: sort?.column, order: sort?.direction === 'desc' ? 'desc' : undefined };
     });
@@ -88,9 +89,10 @@ export class TableTab implements TabComponent {
   protected openQuery(): void {
     const table = this.table();
     const database = this.database();
-    // A SQLite script has no default database: a table of another one than main is named with it.
+    // A SQLite script has no default database: a table of another one than main is named with it. The name may come from
+    // a link, so it is always quoted, and the query waits for the user as long as this tab does.
     const attached = this.kind() === 'sqlite' && database;
-    this.db.openQueryTab({ connectionId: this.connectionId(), database: attached ? null : database, text: `SELECT * FROM ${attached ? qualifiedName('sqlite', table, database) : table} LIMIT 100;`, title: table });
+    this.db.openQueryTab({ connectionId: this.connectionId(), database: attached ? null : database, text: `SELECT * FROM ${qualifiedName(this.kind(), table, attached ? database : null)} LIMIT 100;`, title: table, held: this.held() });
   }
 
   /** Open the table on the other side of a key. */

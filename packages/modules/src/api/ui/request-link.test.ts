@@ -16,5 +16,9 @@ describe('unsavedRequestLink', () => {
     expect(cannot({ method: 'DELETE' })).toContain('Save this DELETE request');
     expect(cannot({ headers: [row('X-A', '1')], auth: { type: 'bearer', token: 't' } })).toContain('headers and authentication would be lost');
     expect(cannot({ body: { type: 'json', content: '{}' } as never })).toContain('body');
+    expect(cannot({ options: { insecure: true }, checks: [{}] as never, capture: [{}] as never, description: 'why' })).toContain('settings and captures and checks and notes would be lost');
+    expect(cannot({ options: { followRedirects: true }, checks: [], capture: [], description: ' ' })).toBeUndefined();
+    expect(cannot({ params: [row('user', '{{user}}')] })).toContain('{{variables}}');
+    expect(cannot({ params: [row('user', '{{user}}', false)] })).toBeUndefined();
   });
 });

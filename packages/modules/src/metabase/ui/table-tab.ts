@@ -65,7 +65,15 @@ function isNumeric(field: MetabaseField | undefined): boolean {
       <button qIconButton label="Refresh" size="sm" data-testid="mb-table-reload" (click)="reload()"><svg [qIcon]="icons.RefreshCw" class="size-3.5"></svg></button>
     </div>
     @if (held()) {
-      <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Quiver has not asked {{ connection.value()?.name ?? 'Metabase' }} for this table yet.</q-held-notice>
+      <q-held-notice [tab]="tab()" [scope]="scope()">
+        Opened from a link. Load asks {{ connection.value()?.name ?? 'Metabase' }} for page {{ page() }} of table {{ tableId() }} in database {{ databaseId() }}
+        @if (orderBy(); as order) {
+          , ordered by field {{ order.fieldId }}{{ order.direction === 'desc' ? ', descending' : '' }}
+        }
+        @if (filters().length) {
+          , with the filters below
+        }
+      </q-held-notice>
     }
     <div class="flex items-center gap-2 px-3 py-1.5 border-b border-edge shrink-0 flex-wrap text-xs" data-testid="mb-filters">
       <select qSelect class="h-7 text-xs max-w-48" aria-label="Filter field" data-testid="mb-filter-field" [disabled]="!fields().length" (change)="pickField($event)">
@@ -158,8 +166,8 @@ export class MetabaseTableTab implements TabComponent {
 
   private readonly restored = computed(() => this.tab().id);
   protected readonly connectionId = computed(() => String(this.tab().data?.['connectionId'] ?? ''));
-  private readonly databaseId = computed(() => Number(this.tab().data?.['databaseId']));
-  private readonly tableId = computed(() => Number(this.tab().data?.['tableId']));
+  protected readonly databaseId = computed(() => Number(this.tab().data?.['databaseId']));
+  protected readonly tableId = computed(() => Number(this.tab().data?.['tableId']));
   protected readonly name = computed(() => String(this.tab().data?.['name'] ?? this.tab().title ?? 'table'));
 
   protected readonly filters = linkedSignal<string, MetabaseTableFilter[]>({ source: this.restored, computation: () => this.stored().filters ?? [] });

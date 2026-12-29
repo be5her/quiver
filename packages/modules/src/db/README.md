@@ -101,7 +101,7 @@ The key browser scans by pattern a page at a time and shows the server's vitals 
 
 A line under the console shows the syntax and summary of the command being typed (or the subcommands of `CLIENT `, `CONFIG `…).
 
-**Copy link** in a connection's menu, and of every tab, gives a `quiver://` link ([links](../../../../docs/links.md)): a saved query, a query with its SQL, a table with its filter, order or structure, keys by pattern, a schema search, the history as filtered. SQL and filters go into a link, and open from one, only when they read, by the rules agents have (`linkQueryProblem`, `linkFilterProblem` in `packages/core`). Opening one neither connects nor runs: the tab says what it would ask for and waits for **Load** (a query for Run), and the Access section of a connection's settings stays folded, since it asks Grafana or Teleport.
+**Copy link** in a connection's menu, and of every tab, gives a `quiver://` link ([links](../../../../docs/links.md)): a saved query, a query with its SQL, a table with its filter, order or structure, keys by pattern, a schema search, the history as filtered. SQL and filters go into a link, and open from one, only when they read, by the rules agents have and a few more (`linkQueryProblem`, `linkFilterProblem` in `packages/core`): a filter only calls the usual functions, and `USE` or Redis' `SELECT` is refused, since the tabs of a connection share it. Opening one neither connects nor runs: the tab says what it would ask for and waits for **Load** (a query for Run), and the Access section of a connection's settings stays folded, since it asks Grafana or Teleport.
 
 ## Storage
 

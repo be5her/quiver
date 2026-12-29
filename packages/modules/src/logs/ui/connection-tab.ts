@@ -17,12 +17,12 @@ import {
   type LogsHits,
   type LogsQueryResult,
 } from '@quiver/core';
-import { Button, CodeEditor, HeldNotice, HostBridge, Icon, IconButton, Select, Spinner, TabsState, Toasts, injectHostEvent, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, CodeEditor, HeldNotice, HostBridge, Icon, IconButton, Select, Spinner, TabsState, Toasts, injectHostEvent, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { Copy, LogIn, Logs, Pause, Play, Radio, Settings2, X } from 'lucide';
 import { LogsActions } from './logs-actions';
 import { LogsEntryDetail } from './logs-entry-detail';
 import { type LogsScope, LogsFilterPicker } from './logs-filter-picker';
-import { LOGS_DEFAULTS, LOGS_LIMITS, clockTime, connectionStateLabel, dayTime, levelDot, levelText, oneLine, sessionDot, type LogsTabState } from './logs-format';
+import { LOGS_DEFAULTS, LOGS_LIMITS, clockTime, connectionStateLabel, dayTime, levelDot, levelText, logsLinkParams, oneLine, sessionDot, type LogsTabState } from './logs-format';
 import { LogsHistogram } from './logs-histogram';
 import { LogsSetup } from './logs-setup';
 
@@ -132,6 +132,8 @@ export class LogsConnectionTab implements TabComponent {
   private polling = false;
 
   constructor() {
+    // As typed, whether it ran or not.
+    injectTabLink(this.tab, () => logsLinkParams({ query: this.query(), filters: this.filters(), range: this.range(), limit: this.limit() }));
     injectHostEvent('logs.changed', (p) => p.reason === 'session' && this.summary.reload());
 
     // Ask Grafana once whether this machine is signed in (or a direct server whether it answers); the answer comes back as a session event.

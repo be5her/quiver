@@ -56,6 +56,7 @@ export const mcpModuleUI = defineModuleUI({
       // The calls agents made to this Quiver, as filtered: whoever opens it sees their own.
       [RECORDER_TAB]: linkTarget({
         item: false,
+        global: true,
         params: z.object({ filter: z.string().optional(), agent: z.string().optional(), failed: z.literal('1').optional() }),
         open: (_item, shown) => links.openTab({ type: RECORDER_TAB, title: 'Call recorder', data: { key: 'recorder', ...shown } }),
         ofTab: (data) => ({ params: { filter: linkText(data['filter']), agent: linkText(data['agent']), failed: linkText(data['failed']) } }),

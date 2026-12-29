@@ -4,7 +4,7 @@ import { DeepLinks, LinkValuesSchema, defineModuleUI, linkTarget, linkText } fro
 import { Wrench } from 'lucide';
 import { z } from 'zod';
 import { ToolTabs } from './tool-tabs';
-import { TOOLS, readToolLink } from './tools';
+import { TOOLS, changedForm, changedOptions, readToolLink } from './tools';
 
 export const toolsModuleUI = defineModuleUI({
   id: 'tools',
@@ -41,8 +41,9 @@ export const toolsModuleUI = defineModuleUI({
           else links.openTab({ type: 'tools.tool', title: tool.title, data: { id, input, options: values } });
         },
         ofTab: ({ id, input, options }) => {
-          const values = Object.entries((options ?? {}) as Record<string, unknown>).map(([name, value]) => [name, String(value)]);
-          return linkText(id) ? { id: linkText(id), params: { input: linkText(input), options: writeLinkValues(Object.fromEntries(values)) } } : null;
+          const tool = TOOLS.find((t) => t.id === id);
+          const values = (options ?? {}) as Record<string, string | boolean | number>;
+          return tool ? { id: tool.id, params: { input: linkText(input), options: writeLinkValues(tool.options ? changedOptions(tool, values) : changedForm(values)) } } : null;
         },
       }),
     };

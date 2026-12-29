@@ -20,8 +20,14 @@
 @if (held()) {
   <q-held-notice [tab]="tab()" [scope]="scope()">
     Opened from a link. Quiver has not connected to {{ connection()?.name ?? 'the database' }} yet.
-    @if (view() === 'data' && where()) {
-      Load shows the rows where <span class="font-mono text-fg break-all">{{ where() }}</span>
+    @if (where() || sort()) {
+      Load shows the rows{{ where() ? ' where' : '' }}
+      @if (where(); as filter) {
+        <span class="font-mono text-fg break-all">{{ filter }}</span>
+      }
+      @if (sort(); as order) {
+        ordered by <span class="font-mono text-fg break-all">{{ order.column }}</span>{{ order.direction === 'desc' ? ', descending' : '' }}
+      }
     }
   </q-held-notice>
 }

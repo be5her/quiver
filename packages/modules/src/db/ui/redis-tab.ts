@@ -4,7 +4,7 @@ import { Button, Dialogs, HeldNotice, HostBridge, Icon, IconButton, Input, Spinn
 import { Plus, RefreshCw, Search } from 'lucide';
 import { DbError } from './db-error';
 import { AccessBadge } from './kind-icon';
-import { formatCount, formatTtl, formatUptime } from './db-format';
+import { formatCount, formatTtl, formatUptime, redisPatternLink } from './db-format';
 import { RedisKeyDetail } from './redis-key-detail';
 import { RedisTypeBadge } from './redis-type-badge';
 
@@ -78,7 +78,7 @@ export class RedisTab implements TabComponent {
   });
 
   constructor() {
-    injectTabLink(this.tab, () => ({ pattern: this.pattern().trim() === '*' ? undefined : this.pattern().trim(), key: this.selected() ?? undefined }));
+    injectTabLink(this.tab, () => ({ pattern: redisPatternLink(this.pattern()), key: this.selected() ?? undefined }));
     effect(() => {
       this.connectionId();
       if (this.held()) return;

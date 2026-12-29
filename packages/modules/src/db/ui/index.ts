@@ -1,10 +1,10 @@
 import { inject, untracked } from '@angular/core';
-import { QuiverError, newId, linkFilterProblem, linkQueryProblem, type DbConnectionSummary, type SavedQuery } from '@quiver/core';
+import { QuiverError, findVariableSpans, newId, linkFilterProblem, linkQueryProblem, type DbConnectionSummary, type SavedQuery } from '@quiver/core';
 import { AppState, DeepLinks, HostBridge, LinkItemIdSchema, defineModuleUI, linkTarget, linkText, tabId } from '@quiver/ui';
 import { Database } from 'lucide';
 import { z } from 'zod';
 import { DbActions } from './db-actions';
-import { HISTORY_OUTCOMES, TABLE_VIEWS, firstLine } from './db-format';
+import { HISTORY_OUTCOMES, TABLE_VIEWS, firstLine, redisPatternLink } from './db-format';
 
 export { DbActions } from './db-actions';
 export { DbError } from './db-error';
@@ -89,17 +89,24 @@ export const dbModuleUI = defineModuleUI({
           order: z.enum(['asc', 'desc']).optional(),
           view: z.enum(TABLE_VIEWS).optional(),
         }),
-        find: async (id, workspaceId, { where }) => {
+        find: async (id, workspaceId, { table, database, where }) => {
           const conn = await connection(id, workspaceId);
+          // They go into the text of a query with the Query button, where they would be filled in.
+          if (findVariableSpans(`${database ?? ''} ${table}`).length) throw new QuiverError('INVALID_INPUT', 'The table of this link holds {{variables}}, which a link cannot carry.');
           if (conn.kind === 'redis') throw new QuiverError('INVALID_INPUT', `${conn.name} is a Redis connection, which has no tables.`);
           if (where) refuse('The filter of this link', linkFilterProblem(conn.kind, where));
           return conn;
         },
-        open: (conn, { table, database, ...shown }) => links.openTab({ type: 'db.table', title: table, held: true, data: { ...db.tableData(conn.id, table, database ?? null), ...shown } }),
-        ofTab: (data) =>
-          linkText(data['connectionId']) && linkText(data['table'])
-            ? { id: linkText(data['connectionId']), params: { database: linkText(data['database']), table: linkText(data['table']), where: linkText(data['where']), sort: linkText(data['sort']), order: linkText(data['order']), view: linkText(data['view']) } }
-            : null,
+        // The structure shows without a filter or an order, so they are not kept for a look at the rows later.
+        open: (conn, { table, database, view, ...rows }) =>
+          links.openTab({ type: 'db.table', title: table, held: true, data: { ...db.tableData(conn.id, table, database ?? null), view, ...(view === 'structure' ? {} : rows) } }),
+        ofTab: (data) => {
+          const params = { database: linkText(data['database']), table: linkText(data['table']) };
+          if (!linkText(data['connectionId']) || !params.table) return null;
+          if (data['view'] === 'structure') return { id: linkText(data['connectionId']), params: { ...params, view: 'structure' } };
+          const sort = linkText(data['sort']);
+          return { id: linkText(data['connectionId']), params: { ...params, where: linkText(data['where'])?.trim(), sort, order: sort && data['order'] === 'desc' ? 'desc' : undefined } };
+        },
       }),
       // The keys of a Redis connection that match a pattern, and one of them.
       'db.redis': linkTarget({
@@ -112,7 +119,7 @@ export const dbModuleUI = defineModuleUI({
           return conn;
         },
         open: (conn, { pattern, key }) => links.openTab({ type: 'db.redis', title: `${conn.name} keys`, held: true, data: { id: conn.id, connectionId: conn.id, pattern, key } }),
-        ofTab: (data) => (linkText(data['connectionId']) ? { id: linkText(data['connectionId']), params: { pattern: linkText(data['pattern']), key: linkText(data['key']) } } : null),
+        ofTab: (data) => (linkText(data['connectionId']) ? { id: linkText(data['connectionId']), params: { pattern: redisPatternLink(linkText(data['pattern'])), key: linkText(data['key']) } } : null),
       }),
       // Asks every SQL connection of the project, so it waits too.
       'db.search': linkTarget({
@@ -127,6 +134,10 @@ export const dbModuleUI = defineModuleUI({
         item: false,
         connects: true,
         params: z.object({ search: z.string().optional(), connection: LinkItemIdSchema.optional(), outcome: z.enum(HISTORY_OUTCOMES).optional() }),
+        find: async (_id, workspaceId, { connection: id }) => {
+          if (id) await connection(id, workspaceId);
+          return { id: '' };
+        },
         open: (_item, shown) => links.openTab({ type: 'db.history', title: 'Query history', data: { id: 'history', ...shown } }),
         ofTab: (data) => ({ params: { search: linkText(data['search']), connection: linkText(data['connection']), outcome: linkText(data['outcome']) } }),
       }),

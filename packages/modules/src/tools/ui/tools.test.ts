@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { TOOLS, changedOptions, readToolLink } from './tools';
+import { DEFAULT_DNS_TYPES, readLinkValues, writeLinkValues } from '@quiver/core';
+import { SCAN_PORTS_TEXT, TOOLS, changedForm, changedOptions, readToolLink } from './tools';
 
 const tool = (id: string) => TOOLS.find((t) => t.id === id)!;
 
@@ -12,6 +13,13 @@ describe('readToolLink', () => {
     expect(readToolLink(tool('dns'), { input: 'example.com', options: { server: '1.1.1.1' } })).toEqual({ values: { server: '1.1.1.1' } });
   });
 
+  it('keeps a form that was left empty, which is not how it opens', () => {
+    const ports = readLinkValues(writeLinkValues(changedForm({ ports: ' ' })) ?? '')!;
+    expect(readToolLink(tool('netscan'), { input: '192.168.1.0/24', options: ports })).toEqual({ values: { ports: '' } });
+    expect(readToolLink(tool('dns'), { options: { types: '' } })).toEqual({ values: { types: '' } });
+    expect(changedForm({ server: '', types: DEFAULT_DNS_TYPES.join(','), ports: SCAN_PORTS_TEXT })).toEqual({});
+  });
+
   it.each([
     ['jwt', { input: 'eyJ' }, 'token'],
     ['uuid', { input: 'x' }, 'takes no input'],
@@ -19,6 +27,12 @@ describe('readToolLink', () => {
     ['json-format', { options: { indent: '3' } }, 'cannot be 3'],
     ['uuid', { options: { count: '-1' } }, 'cannot be -1'],
     ['dns', { options: { ports: '1' } }, 'no option ports'],
+    ['dns', { options: { types: 'MX,BOGUS' } }, 'type BOGUS'],
+    ['dns', { options: { server: 'dns.example.com' } }, 'must be an IP address'],
+    ['netscan', { options: { ports: '22, x' } }, 'not a TCP port'],
+    ['netscan', { input: '8.8.8.8/30' }, 'private'],
+    ['uuid', { options: { count: '101' } }, 'cannot be 101'],
+    ['qr', { input: 'x', options: { margin: '999999' } }, 'cannot be 999999'],
   ])('refuses %s with %j', (id, link, why) => {
     expect((readToolLink(tool(id), link) as { problem?: string }).problem).toContain(why);
   });

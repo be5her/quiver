@@ -32,7 +32,7 @@ export const mockModuleUI = defineModuleUI({
         item: true,
         params: z.object({ view: z.enum(SERVER_VIEWS).optional(), route: z.string().optional(), filter: z.string().optional() }),
         find: (id, workspaceId) => host.invoke<MockServerSummary>('mock.server.get', { id }, workspaceId),
-        open: (server, { view, route, filter }) => mock.openServerTab(server, view ?? (route ? 'routes' : filter ? 'requests' : undefined), route, filter),
+        open: (server, { view, route, filter }) => mock.openServerTab(server, view ?? (route ? 'routes' : filter ? 'requests' : undefined), route, filter ?? (view === 'requests' ? '' : undefined)),
         ofTab: tabId,
       }),
     };

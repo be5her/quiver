@@ -1,4 +1,4 @@
-import { relativeTime } from '@quiver/core';
+import { DEFAULT_DNS_TYPES, DEFAULT_SCAN_PORTS, DNS_RECORD_TYPES, parseDnsServer, parsePorts, parseScanTarget, relativeTime, toErrorPayload } from '@quiver/core';
 import type { CodeLanguage } from '@quiver/ui';
 
 export interface ToolOption {
@@ -7,6 +7,8 @@ export interface ToolOption {
   type: 'select' | 'boolean' | 'number' | 'text';
   choices?: { value: string; label: string }[];
   default: string | boolean | number;
+  /** Number only: what the command takes. */
+  range?: [min: number, max: number];
   /** Text only: shown while empty. An empty text option is left out of the call. */
   placeholder?: string;
 }
@@ -58,6 +60,24 @@ export interface ToolLink {
 /** The tools whose view of its own has a form that a link can fill in: the option names it knows. */
 const FORM_OPTIONS: Partial<Record<NonNullable<ToolDescriptor['render']>, readonly string[]>> = { dns: ['server', 'types'], netscan: ['ports'] };
 
+/** The ports the network scanner starts with, as its box has them. */
+export const SCAN_PORTS_TEXT = DEFAULT_SCAN_PORTS.join(', ');
+
+/** What is wrong with the form a link fills in; an empty box of ports or types is a choice too. */
+function formProblem(tool: ToolDescriptor, { input, options = {} }: ToolLink): string | null {
+  const types = options['types']?.split(',').filter(Boolean) ?? [];
+  const unknown = types.find((type) => !DNS_RECORD_TYPES.some((t) => t === type));
+  if (unknown) return `there are no DNS records of type ${unknown}`;
+  try {
+    if (options['server']) parseDnsServer(options['server']);
+    if (options['ports']) parsePorts(options['ports']);
+    if (tool.render === 'netscan' && input?.trim()) parseScanTarget(input);
+  } catch (err) {
+    return toErrorPayload(err).message;
+  }
+  return null;
+}
+
 /** The options of a link as the tool's controls hold them, or what is wrong with the link. */
 export function readToolLink(tool: ToolDescriptor, { input, options = {} }: ToolLink): { values: Record<string, string | boolean | number> } | { problem: string } {
   if (input && tool.inputKey === 'token') return { problem: 'it brings a token, which does not belong in a link' };
@@ -76,7 +96,8 @@ export function readToolLink(tool: ToolDescriptor, { input, options = {} }: Tool
     if (value === null) return { problem: `${option.label} cannot be ${text}` };
     values[name] = value;
   }
-  return { values };
+  const problem = form && formProblem(tool, { input, options });
+  return problem ? { problem } : { values };
 }
 
 function optionOf(option: ToolOption, text: string): string | boolean | number | null {
@@ -84,7 +105,7 @@ function optionOf(option: ToolOption, text: string): string | boolean | number |
     case 'boolean':
       return text === 'true' ? true : text === 'false' ? false : null;
     case 'number':
-      return /^\d{1,6}$/.test(text) ? Number(text) : null;
+      return /^\d{1,6}$/.test(text) && (!option.range || (Number(text) >= option.range[0] && Number(text) <= option.range[1])) ? Number(text) : null;
     case 'select':
       return option.choices?.some((c) => c.value === text) ? text : null;
     default:
@@ -92,9 +113,16 @@ function optionOf(option: ToolOption, text: string): string | boolean | number |
   }
 }
 
+/** What of a form's options its link has: a box or a list left empty is not as the tool opens, so it is named. */
+export function changedForm({ server, types, ports }: Record<string, unknown>): Record<string, string> {
+  const text = (value: unknown) => (typeof value === 'string' ? value.trim() : undefined);
+  const kept = { server: text(server) || undefined, types: text(types) === DEFAULT_DNS_TYPES.join(',') ? undefined : text(types), ports: text(ports) === SCAN_PORTS_TEXT ? undefined : text(ports) };
+  return Object.fromEntries(Object.entries(kept).flatMap(([name, value]) => (value === undefined ? [] : [[name, value]])));
+}
+
 /** The options that are not as the tool opens, for its link. */
 export function changedOptions(tool: ToolDescriptor, values: Record<string, string | boolean | number>): Record<string, string> {
-  return Object.fromEntries((tool.options ?? []).filter((o) => values[o.key] !== o.default && String(values[o.key]) !== '').map((o) => [o.key, String(values[o.key])]));
+  return Object.fromEntries((tool.options ?? []).filter((o) => values[o.key] !== undefined && values[o.key] !== o.default && String(values[o.key]) !== '').map((o) => [o.key, String(values[o.key])]));
 }
 
 /** The JWT tab's verdict once a key is given: valid and when it expires, or what is wrong. */
@@ -140,7 +168,7 @@ export const TOOLS: ToolDescriptor[] = [
     },
     options: [
       { key: 'base64Secret', label: 'Secret is base64', type: 'boolean', default: false },
-      { key: 'clockSkewSeconds', label: 'Clock skew (s)', type: 'number', default: 0 },
+      { key: 'clockSkewSeconds', label: 'Clock skew (s)', type: 'number', default: 0, range: [0, 86_400] },
       { key: 'issuer', label: 'Issuer', type: 'text', default: '', placeholder: 'any' },
       { key: 'audience', label: 'Audience', type: 'text', default: '', placeholder: 'any' },
     ],
@@ -190,7 +218,7 @@ export const TOOLS: ToolDescriptor[] = [
     description: 'Generate v4 UUIDs.',
     commandId: 'tools.uuid.generate',
     options: [
-      { key: 'count', label: 'Count', type: 'number', default: 1 },
+      { key: 'count', label: 'Count', type: 'number', default: 1, range: [1, 100] },
       { key: 'uppercase', label: 'Uppercase', type: 'boolean', default: false },
     ],
   },
@@ -211,8 +239,8 @@ export const TOOLS: ToolDescriptor[] = [
         default: 'M',
         choices: [{ value: 'L', label: 'L (7%)' }, { value: 'M', label: 'M (15%)' }, { value: 'Q', label: 'Q (25%)' }, { value: 'H', label: 'H (30%)' }],
       },
-      { key: 'margin', label: 'Margin', type: 'number', default: 4 },
-      { key: 'moduleSize', label: 'Module px', type: 'number', default: 8 },
+      { key: 'margin', label: 'Margin', type: 'number', default: 4, range: [0, 8] },
+      { key: 'moduleSize', label: 'Module px', type: 'number', default: 8, range: [1, 32] },
     ],
     render: 'qr',
     live: true,

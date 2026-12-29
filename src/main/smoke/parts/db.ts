@@ -712,7 +712,7 @@ export default definePart({
         const ran = await see(`${visible('q-query-tab [role=gridcell]')}.some((c) => c.textContent.trim() === 'Linus T')`);
         await shot('06-query-light');
         await click(first('[data-testid=db-history-open]'));
-        const listed = await see(`${first('[data-testid=db-history-entry]')}?.title === 'SELECT * FROM users LIMIT 100;'`);
+        const listed = await see(`${first('[data-testid=db-history-entry]')}?.title === 'SELECT * FROM "users" LIMIT 100;'`);
         await shot('05f-history-tab-light');
         // The history, then the query beside it, so later parts don't meet a second "Query" tab.
         await closeTab();

@@ -4,13 +4,13 @@ import { TabsState, type Tab } from '../state/tabs-state';
 
 /**
  * The line of a tab that a link opened and that reaches a server when it loads (`Tab.held`): what has not been contacted
- * yet, as its content, and the button that does it. The tab shows it while `held` is set and loads nothing meanwhile.
+ * yet and all of what the link brought for it, as its content, and the button that does it. The tab shows it while `held` is set and loads nothing meanwhile.
  */
 @Component({
   selector: 'q-held-notice',
   imports: [Button],
   template: `
-    <span class="min-w-0"><ng-content /></span>
+    <span class="min-w-0 max-h-40 overflow-y-auto" tabindex="-1"><ng-content /></span>
     <button qButton size="sm" variant="secondary" class="shrink-0" data-testid="held-load" (click)="load()">Load</button>
   `,
   host: { class: 'flex items-center gap-3 px-3 py-1.5 text-xs text-muted border-b border-edge shrink-0', 'data-testid': 'held-notice' },

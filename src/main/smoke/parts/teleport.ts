@@ -699,7 +699,19 @@ async function window(t: SmokeContext, u: UiContext): Promise<void> {
   await shot('11g-kube-from-link');
   const notRun = (await js(`${pane}?.querySelector('[data-testid=kube-output]')?.textContent.includes('api-7d9f-abc12') ?? false`)) === false;
   const refused = await refusedLinks(t, u, [{ target: 'teleport.kube', params: { ...target, operation: 'scale', values: 'name=api&replicas=0' } }]);
-  check('ui: a link to a query of a Kubernetes cluster waits for Load, which fills it in and leaves Run to the user; one with an action is refused', loadedLink && previewed && notRun && refused[0]!.includes('operations that read'), { loadedLink, previewed, notRun, refused });
+  // One that names no namespace does not take the one last used on this machine: the sender saw something else.
+  const loadedBare = await loadLinked(t, u, 'teleport.kube', undefined, { ...target, values: 'resource=services' });
+  const bare = await see(`${pane}?.querySelector('[data-testid=kube-preview]')?.textContent.includes('kubectl get services')`);
+  await wait(300);
+  const preview = String(await js(`${pane}?.querySelector('[data-testid=kube-preview]')?.textContent.trim()`));
+  const noNamespace = loadedBare && bare && !preview.includes('payments');
+  await js(`document.querySelector('[role=tab][aria-selected=true] [aria-label="Close tab"]')?.click()`);
+  await wait(200);
+  check(
+    'ui: a link to a query of a Kubernetes cluster waits for Load, which fills in what it names and leaves Run to the user; one with an action is refused',
+    loadedLink && previewed && notRun && noNamespace && refused[0]!.includes('operations that read'),
+    { loadedLink, previewed, notRun, preview, refused },
+  );
   await js(`document.querySelector('[role=tab][aria-selected=true] [aria-label="Close tab"]')?.click()`);
   await wait(200);
 }
