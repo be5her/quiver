@@ -53,7 +53,7 @@
       <button qButton size="sm" variant="primary" [icon]="icons.Check" data-testid="db-commit" (click)="transaction('commit')">Commit</button>
       <button qButton size="sm" variant="ghost" [icon]="icons.Undo2" data-testid="db-rollback" (click)="transaction('rollback')">Rollback</button>
     } @else {
-      <button qButton size="sm" variant="ghost" [icon]="icons.GitBranch" title="Start a transaction on this connection; commit or roll it back from here" data-testid="db-begin" (click)="transaction('begin')">Transaction</button>
+      <button qButton size="sm" variant="ghost" [icon]="icons.GitBranch" title="Start a transaction on this connection; commit or roll it back from here" data-testid="db-begin" [disabled]="held()" (click)="transaction('begin')">Transaction</button>
     }
   }
   <div class="flex-1"></div>

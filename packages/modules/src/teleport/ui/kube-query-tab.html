@@ -19,6 +19,7 @@
       [icon]="icons.Terminal"
       title="Runs tsh kube login: changes the current kubectl context in your terminals"
       data-testid="kube-terminal-context"
+      [disabled]="held()"
       (click)="setTerminalContext()"
     >Set as kubectl context for my terminal</button>
   </div>

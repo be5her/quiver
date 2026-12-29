@@ -44,13 +44,17 @@ export const queuesModuleUI = defineModuleUI({
           partition: z.string().regex(/^\d{1,6}$/, 'it is not the number of a partition').transform(Number).optional(),
         }),
         find,
-        open: (conn, { destination, view, ...peek }) =>
+        // How messages are read counts for their view only, and only Kafka and the memory broker have partitions.
+        open: (conn, { destination, view: asked, from, limit, partition }) => {
+          const view = asked === 'groups' && conn.kind !== 'kafka' ? undefined : asked;
+          const peek = (view ?? 'messages') === 'messages' ? { from, limit, partition: conn.kind === 'kafka' || conn.kind === 'memory' ? partition : undefined } : {};
           links.openTab({
             type: 'queues.destination',
             title: destination,
             held: true,
-            data: { id: `${conn.id}:${destination}`, connectionId: conn.id, destination, view: view === 'groups' && conn.kind !== 'kafka' ? undefined : view, ...peek, nonce: Date.now() },
-          }),
+            data: { id: `${conn.id}:${destination}`, connectionId: conn.id, destination, view, ...peek, nonce: Date.now() },
+          });
+        },
         ofTab: (data) => {
           const view = linkText(data['view']) ?? 'messages';
           const peek = { from: data['from'] === 'earliest' ? 'earliest' : undefined, limit: data['limit'] === PEEK_LIMIT ? undefined : linkText(data['limit']), partition: linkText(data['partition']) };

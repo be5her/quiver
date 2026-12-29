@@ -62,14 +62,16 @@ export const dbModuleUI = defineModuleUI({
         params: z.object({ connection: LinkItemIdSchema.optional(), database: z.string().optional(), sql: z.string().optional() }),
         lines: ['sql'],
         find: async (id, workspaceId, { connection: connectionId, sql }) => {
-          if (id) return { id, saved: await host.invoke<SavedQuery>('db.query.get', { id }, workspaceId) };
+          if (id) return { id, saved: await host.invoke<SavedQuery>('db.query.get', { id }, workspaceId), schemas: true };
           if (!connectionId || !sql) throw new QuiverError('INVALID_INPUT', 'The link names neither a saved query nor a query and its connection.');
-          refuse('The query of this link', linkQueryProblem((await connection(connectionId, workspaceId)).kind, sql));
-          return { id: '', saved: null };
+          const { kind } = await connection(connectionId, workspaceId);
+          refuse('The query of this link', linkQueryProblem(kind, sql));
+          return { id: '', saved: null, schemas: kind === 'mysql' || kind === 'postgres' };
         },
-        open: ({ saved: query }, { connection: connectionId, database, sql }) => {
+        // SQLite and Redis have no database to pick, so one in the link would neither show nor count.
+        open: ({ saved: query, schemas }, { connection: connectionId, database, sql }) => {
           if (query) db.openQueryTab({ queryId: query.id, connectionId: query.connectionId, database: query.database, text: query.text, title: query.name, held: true });
-          else links.openTab({ type: 'db.query', title: firstLine(sql ?? '', 32), held: true, data: { id: newId(), connectionId, database: database ?? null, text: sql } });
+          else links.openTab({ type: 'db.query', title: firstLine(sql ?? '', 32), held: true, data: { id: newId(), connectionId, database: (schemas && database) || null, text: sql } });
         },
         ofTab: (data) => {
           if (linkText(data['queryId'])) return { id: linkText(data['queryId']) };

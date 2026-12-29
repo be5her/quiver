@@ -31,8 +31,8 @@ type View = (typeof VIEWS)[number];
           <span class="text-xs text-muted truncate min-w-0" data-testid="queues-destination-info">{{ infoText() }}</span>
           <span class="flex-1 min-w-4"></span>
           <button qButton size="sm" variant="ghost" [icon]="icons.RefreshCw" [loading]="info.isLoading()" [disabled]="held()" (click)="info.reload()">Refresh</button>
-          <button qButton size="sm" variant="ghost" [icon]="icons.Eraser" [disabled]="missing()" data-testid="queues-purge" (click)="actions.purge(c, destination())">Purge</button>
-          <button qButton size="sm" variant="danger" [icon]="icons.Trash2" [disabled]="missing()" data-testid="queues-delete-destination" (click)="actions.deleteDestination(c, destination())">Delete</button>
+          <button qButton size="sm" variant="ghost" [icon]="icons.Eraser" [disabled]="missing() || held()" data-testid="queues-purge" (click)="actions.purge(c, destination())">Purge</button>
+          <button qButton size="sm" variant="danger" [icon]="icons.Trash2" [disabled]="missing() || held()" data-testid="queues-delete-destination" (click)="actions.deleteDestination(c, destination())">Delete</button>
         </div>
         <q-segmented [(value)]="view" class="shrink-0 px-1">
           <button qSegment="messages" data-testid="queues-view-messages">Messages</button>

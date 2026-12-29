@@ -279,7 +279,18 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     const searchWaits = Boolean(await js(`!!${pane('db.search')}?.querySelector('[data-testid=held-load]')`));
     host.openLink(link(`logs.connection/${items.logs}?query=payment`));
     const settingsWait = await see(`${pane('logs.connection')}?.querySelector('[data-testid=held-load]') && ${pane('logs.connection')}.querySelector('[data-testid=logs-settings]')?.disabled === true`);
-    check('ui: a tab a link opened says all it was given, and its Query button, typing in its search and its settings contact nothing before Load', says && queryWaits && searchWaits && settingsWait && reached === 0, { says, queryWaits, searchWaits, settingsWait, reached });
+    const off = (type: string, id: string) => `${pane(type)}?.querySelector('[data-testid=${id}]')?.disabled === true`;
+    const buttonsWait: string[] = [];
+    for (const [rest, ids] of [
+      [`db.query?connection=${items.db}&sql=select%202`, ['db-begin']],
+      [`queues.destination/${items.queues}?destination=waiting&view=produce&partition=3`, ['queues-purge', 'queues-delete-destination']],
+      [`metabase.connection/${items.metabase}`, ['mb-new-query']],
+    ] as const) {
+      host.openLink(link(rest));
+      const type = rest.split(/[/?]/)[0]!;
+      for (const id of ids) if (!(await see(off(type, id)))) buttonsWait.push(id);
+    }
+    check('ui: a tab a link opened says all it was given, and its Query button, typing in its search, its settings and its other buttons contact nothing before Load', says && queryWaits && searchWaits && settingsWait && !buttonsWait.length && reached === 0, { says, queryWaits, searchWaits, settingsWait, buttonsWait, reached });
 
     // A link that spells out what a tab starts with is the same link.
     const twice: [plain: string, spelled: string][] = [
@@ -388,6 +399,7 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
       [`db.query?connection=${items.db}&sql=USE%20other`, 'for every tab'],
       [`metabase.query/${items.metabase}?sql=update%20orders%20set%20a%3D1`, 'may only read'],
       [`metabase.query/${items.metabase}?sql=select%201%20drop%20table%20orders`, 'drop'],
+      [`metabase.query/${items.metabase}?sql=explain%20delete%20from%20orders`, 'has to be a select'],
       ['tools.tool/dns?options=types%3DBOGUS', 'bogus'],
       ['api.request?url=https%3A%2F%2Fexample.com&method=POST', 'get or head'],
       ['api.request?url=https%3A%2F%2Fexample.com%2F%7B%7Btoken%7D%7D', '{{variables}}'],

@@ -116,7 +116,10 @@ function optionOf(option: ToolOption, text: string): string | boolean | number |
 /** What of a form's options its link has: a box or a list left empty is not as the tool opens, so it is named. */
 export function changedForm({ server, types, ports }: Record<string, unknown>): Record<string, string> {
   const text = (value: unknown) => (typeof value === 'string' ? value.trim() : undefined);
-  const kept = { server: text(server) || undefined, types: text(types) === DEFAULT_DNS_TYPES.join(',') ? undefined : text(types), ports: text(ports) === SCAN_PORTS_TEXT ? undefined : text(ports) };
+  const asked = text(types)?.split(',');
+  // In the order the tool lists them, as its tab has them.
+  const listed = asked && DNS_RECORD_TYPES.filter((t) => asked.includes(t)).join(',');
+  const kept = { server: text(server) || undefined, types: listed === DEFAULT_DNS_TYPES.join(',') ? undefined : listed, ports: text(ports)?.split(/[\s,;]+/).join(', ') === SCAN_PORTS_TEXT ? undefined : text(ports) };
   return Object.fromEntries(Object.entries(kept).flatMap(([name, value]) => (value === undefined ? [] : [[name, value]])));
 }
 

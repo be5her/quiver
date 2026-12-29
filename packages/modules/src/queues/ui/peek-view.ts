@@ -29,9 +29,12 @@ interface PeekInput {
           <option [value]="n" [selected]="n === limit()">{{ n }}</option>
         }
       </select></div>
-      @if (partitions() > 1) {
+      @if (partitions() > 1 || partition() !== undefined) {
         <div class="w-36 shrink-0"><select qSelect class="h-7 text-xs" aria-label="Partition" data-testid="queues-peek-partition" (change)="partition.set(pickPartition($event))">
           <option value="" [selected]="partition() === undefined">All partitions</option>
+          @if (unlisted(); as p) {
+            <option [value]="p" selected>Partition {{ p }}</option>
+          }
           @for (p of partitionList(); track p) {
             <option [value]="p" [selected]="p === partition()">Partition {{ p }}</option>
           }
@@ -79,6 +82,11 @@ export class QueuesPeekView {
   protected readonly armed = computed(() => this.free() || this.asked() !== null);
   protected readonly partitions = computed(() => this.info()?.partitions ?? 0);
   protected readonly partitionList = computed(() => Array.from({ length: this.partitions() }, (_, i) => i));
+  /** A partition a link asked for that the topic does not have (or has not been counted), so the picker still names it. */
+  protected readonly unlisted = computed(() => {
+    const partition = this.partition();
+    return partition === undefined || partition < this.partitions() ? null : String(partition);
+  });
   private readonly settings = computed<PeekInput>(() => ({
     connectionId: this.connectionId(),
     destination: this.destination(),

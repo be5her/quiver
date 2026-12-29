@@ -83,14 +83,15 @@ The text a link carries is held to the rules agents have, so a write is never on
 
 - SQL and Redis commands have to be reads, and a table's filter one condition. `UPDATE`, `DELETE`, DDL, `FLUSHALL`, a second statement behind a filter and SQLite's `ATTACH` are refused, and so are functions known to do more than read: those that reach another server, open files or schedule something.
 - `USE` and Redis' `SELECT` and `HELLO` are refused too: every tab of the connection shares it, so they would change where the others read and write.
-- Metabase does not say which engine a database runs on, so its SQL has to be a read to every one of them, SQL Server included, where `select 1 drop table t` is two statements.
-- A table's filter runs as soon as the tab loads, so it may only call the usual functions that work something out (`lower`, `date_trunc`, `json_extract`); any other is refused by name.
+- Metabase does not say which engine a database runs on until it is asked, so its SQL has to be a read to every one of them. Only `SELECT` and `WITH` are taken, and what engines read differently is refused rather than worked out: a word that starts a statement on SQL Server (`select 1 drop table t` is two there), three quotes in a row, `//` outside a string, a file or an address in place of a table. A few harmless queries have no link for it; Copy link says why.
+- Spaces and characters that are not what they look like are refused in SQL: after `--` and a no-break space, MySQL runs what looks like a comment.
+- A table's filter runs as soon as the tab loads, so it may only call the usual functions that work something out (`lower`, `date_trunc`, `json_extract`); any other is refused by name. The list is per engine, since a function MySQL has can be one of your own on PostgreSQL.
 - A request that is not saved has to be a `GET` or a `HEAD`, to an http or https address, without headers, a body or credentials. A saved request of any method can be linked to, since the link holds only its id and Send is yours to press.
 - A Kubernetes query has to be one of the operations that read, on a cluster you have added.
 - `{{variables}}` are refused: they would fill a text someone else wrote with your values, secrets included.
 - An env file has to be one of the project's, and its secrets are masked until you show them. The JWT tool takes no token from a link.
 
-**A query can still call a function your database defines itself**, and nothing in the text tells whether that one only reads. Read a query someone sent before you run it, as you would one pasted from a chat. Only a database user with read-only rights is a guarantee.
+**A query can still call a function your database defines itself**, and nothing in the text tells whether that one only reads. (A filter can too in one way: PostgreSQL calls a function of a whole row written as a column, `orders.total`.) Read a query someone sent before you run it, as you would one pasted from a chat. Only a database user with read-only rights is a guarantee.
 
 The waiting tab shows what Load asks for: the filter and the order, the search, the query, the values, how many messages or entries. Copy link applies the same rules, so it never gives a link that would be refused: it says what is in the way, for instance that a request has headers, settings or notes the link would lose, or that a query writes. A link longer than Quiver opens is not copied either.
 

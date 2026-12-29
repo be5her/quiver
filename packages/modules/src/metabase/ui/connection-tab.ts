@@ -31,7 +31,7 @@ import { connectionSessionText, mbSessionDot } from './metabase-format';
           <span class="font-medium text-sm shrink-0 truncate max-w-64">{{ c.name }}</span>
           <span class="text-xs text-muted truncate min-w-0" [title]="c.url">{{ where() }}</span>
           <span class="flex-1 min-w-4"></span>
-          <button qButton size="sm" variant="ghost" [icon]="icons.SquareTerminal" [disabled]="!c.url" (click)="metabase.openQuery(c)">New query</button>
+          <button qButton size="sm" variant="ghost" [icon]="icons.SquareTerminal" [disabled]="!c.url || tab().held === true" data-testid="mb-new-query" (click)="metabase.openQuery(c)">New query</button>
         </div>
         @if (tab().held) {
           <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Quiver has not asked {{ c.name }} whether you are signed in yet.</q-held-notice>
@@ -183,7 +183,7 @@ export class MetabaseConnectionTab implements TabComponent {
 
   protected pickAuth(auth: string): void {
     const parsed = MetabaseAuthSchema.safeParse(auth);
-    if (parsed.success) void this.save({ auth: parsed.data }).then(() => this.checkSession(this.connectionId()));
+    if (parsed.success) void this.save({ auth: parsed.data }).then(() => (this.tab().held ? undefined : this.checkSession(this.connectionId())));
   }
 
   protected async save(patch: MetabaseConnectionDraft): Promise<void> {

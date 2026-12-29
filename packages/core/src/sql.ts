@@ -413,8 +413,9 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
       i += sql[i + 2] === '!' ? 3 : 4;
       while (i < n && /[0-9]/.test(sql[i])) i++;
       executable = true;
-    } else if ((ch === '-' && next === '-' && (!lex.mysql || i + 2 >= n || /[\s\x00-\x1f]/.test(sql[i + 2]))) || (lex.hashComments && ch === '#')) {
-      // MySQL takes `--` for a comment only before whitespace (or a control character) or the end: `1--1` is arithmetic.
+    } else if ((ch === '-' && next === '-' && (!lex.mysql || i + 2 >= n || /[\x00-\x20]/.test(sql[i + 2]))) || (lex.hashComments && ch === '#')) {
+      // MySQL takes `--` for a comment only before a space, a control character or the end: `1--1` is arithmetic, and
+      // after a no-break space the rest of the line runs.
       if (notes) notes.comments++;
       const end = sql.indexOf('\n', i);
       i = end < 0 ? n : end + 1;

@@ -6,7 +6,7 @@
       <span class="text-muted/60">/</span>
     </span>
   }
-  <span class="text-sm font-medium truncate">@if (database()) {<span class="text-muted">{{ database() }}.</span>}{{ table() }}</span>
+  <span class="text-sm font-medium truncate" [title]="(database() ? database() + '.' : '') + table()">@if (database()) {<span class="text-muted">{{ database() }}.</span>}{{ table() }}</span>
   @if (connection()?.production) {
     <span qBadge class="text-danger border-danger/40" title="Production connection: writes are confirmed first">PROD</span>
   }
@@ -20,10 +20,10 @@
 @if (held()) {
   <q-held-notice [tab]="tab()" [scope]="scope()">
     Opened from a link. Quiver has not connected to {{ connection()?.name ?? 'the database' }} yet.
-    @if (where() || sort()) {
-      Load shows the rows{{ where() ? ' where' : '' }}
+    Load shows the {{ view() === 'structure' ? 'structure' : 'rows' }} of <span class="font-mono text-fg break-all">{{ table() }}</span>
+    @if (view() !== 'structure') {
       @if (where(); as filter) {
-        <span class="font-mono text-fg break-all">{{ filter }}</span>
+        where <span class="font-mono text-fg break-all">{{ filter }}</span>
       }
       @if (sort(); as order) {
         ordered by <span class="font-mono text-fg break-all">{{ order.column }}</span>{{ order.direction === 'desc' ? ', descending' : '' }}

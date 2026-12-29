@@ -121,7 +121,8 @@ export class LinkOpener {
     if (workspaceId && !(await this.persistence.ensureTabsHydrated(workspaceId))) return;
     if (untracked(this.app.activeWorkspaceId) !== workspaceId) return;
     const mod = moduleById(link.target.split('.')[0]);
-    if (mod && !target.connects) this.app.setActiveModule(mod.id);
+    // Without a project, the sidebar of a module that needs one would only say so.
+    if (mod && !target.connects && (workspaceId || mod.availability === 'always')) this.app.setActiveModule(mod.id);
     target.open(item, params);
   }
 

@@ -18,6 +18,9 @@ describe('readToolLink', () => {
     expect(readToolLink(tool('netscan'), { input: '192.168.1.0/24', options: ports })).toEqual({ values: { ports: '' } });
     expect(readToolLink(tool('dns'), { options: { types: '' } })).toEqual({ values: { types: '' } });
     expect(changedForm({ server: '', types: DEFAULT_DNS_TYPES.join(','), ports: SCAN_PORTS_TEXT })).toEqual({});
+    // Written otherwise, it is still what the tool starts with, or the same choice.
+    expect(changedForm({ types: [...DEFAULT_DNS_TYPES].reverse().join(','), ports: SCAN_PORTS_TEXT.replaceAll(' ', '') })).toEqual({});
+    expect(changedForm({ types: 'AAAA,A' })).toEqual({ types: 'A,AAAA' });
   });
 
   it.each([

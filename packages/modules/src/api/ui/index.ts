@@ -92,7 +92,8 @@ export const apiModuleUI = defineModuleUI({
         item: true,
         params: z.object({ view: z.enum(SCHEMA_VIEWS).optional(), type: z.string().optional(), search: z.string().optional() }),
         find: request,
-        open: (found, { view, type, search }) => links.openTab({ type: 'api.graphql.schema', title: `Schema: ${found.name}`, data: { id: found.id, view: view === 'explore' ? undefined : view, type, search } }),
+        // The text of the schema shows without a type or a search.
+        open: (found, { view, type, search }) => links.openTab({ type: 'api.graphql.schema', title: `Schema: ${found.name}`, data: { id: found.id, ...(view === 'sdl' ? { view } : { type, search }) } }),
         ofTab: (data) => tabId(data) && { id: linkText(data['id']), params: { view: linkText(data['view']), type: linkText(data['type']), search: linkText(data['search']) } },
       }),
       'api.history': linkTarget({

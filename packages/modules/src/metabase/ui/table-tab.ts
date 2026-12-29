@@ -62,17 +62,11 @@ function isNumeric(field: MetabaseField | undefined): boolean {
       >
         SQL
       </button>
-      <button qIconButton label="Refresh" size="sm" data-testid="mb-table-reload" (click)="reload()"><svg [qIcon]="icons.RefreshCw" class="size-3.5"></svg></button>
+      <button qIconButton label="Refresh" size="sm" data-testid="mb-table-reload" [disabled]="held()" (click)="reload()"><svg [qIcon]="icons.RefreshCw" class="size-3.5"></svg></button>
     </div>
     @if (held()) {
       <q-held-notice [tab]="tab()" [scope]="scope()">
-        Opened from a link. Load asks {{ connection.value()?.name ?? 'Metabase' }} for page {{ page() }} of table {{ tableId() }} in database {{ databaseId() }}
-        @if (orderBy(); as order) {
-          , ordered by field {{ order.fieldId }}{{ order.direction === 'desc' ? ', descending' : '' }}
-        }
-        @if (filters().length) {
-          , with the filters below
-        }
+        Opened from a link. {{ asked() }}
       </q-held-notice>
     }
     <div class="flex items-center gap-2 px-3 py-1.5 border-b border-edge shrink-0 flex-wrap text-xs" data-testid="mb-filters">
@@ -183,6 +177,17 @@ export class MetabaseTableTab implements TabComponent {
 
   /** Opened by a link and not loaded yet: Metabase is asked nothing. */
   protected readonly held = computed(() => this.tab().held === true);
+  /** What Load asks for, for a tab a link opened. */
+  protected readonly asked = computed(() => {
+    const order = this.orderBy();
+    const parts = [
+      `Load asks ${this.connection.value()?.name ?? 'Metabase'} for page ${this.page()} of table ${this.tableId()} in database ${this.databaseId()}`,
+      `${this.limit()} rows a page`,
+      ...(order ? [`ordered by field ${order.fieldId}${order.direction === 'desc' ? ' descending' : ''}`] : []),
+      ...(this.filters().length ? ['with the filters below'] : []),
+    ];
+    return `${parts.join(', ')}.`;
+  });
   protected readonly connection = invokeResource<MetabaseConnectionSummary>('metabase.connection.get', () => ({ id: this.connectionId() }), { refreshOn: ['metabase-connections'] });
   private readonly databases = invokeResource<MetabaseDatabase[]>('metabase.databases', () => ({ connectionId: this.connectionId() }), { enabled: () => !this.held() });
   private readonly tables = invokeResource<MetabaseTable[]>('metabase.tables', () => ({ connectionId: this.connectionId(), databaseId: this.databaseId() }), {
