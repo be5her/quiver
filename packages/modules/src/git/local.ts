@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, readFileSync, realpathSync, watch, type FSWatcher } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   GIT_BASE_ARGS,
@@ -539,28 +540,61 @@ export async function repoRoot(cwd: string): Promise<string> {
   return (await repoDirs(cwd)).root;
 }
 
-/** Reading the remotes is one small file; a folder on a drive that does not answer must not hold a link up. */
-const REMOTES_TIMEOUT_MS = 2_000;
+/** Reading the remotes is one small file; this is for a drive that has to wake up first. */
+const REMOTES_TIMEOUT_MS = 5_000;
+
+/**
+ * The drive a folder is on, as far as its path tells: the server of a network path, a Windows drive, elsewhere the
+ * first two folders (`/Volumes/disk`, `/mnt/disk`). Null for the one the user's home is on, which is there.
+ */
+export function driveOf(folder: string, home = os.homedir(), p: Pick<typeof path, 'resolve' | 'parse' | 'sep'> = path): string | null {
+  const drive = (at: string) => {
+    const full = p.resolve(at);
+    const { root } = p.parse(full);
+    if (isUncPath(root)) return root.split(/[\\/]+/)[1].toLowerCase();
+    return p.sep === '\\' ? root.toLowerCase() : full.split('/').slice(0, 3).join('/');
+  };
+  const own = drive(folder);
+  return own === drive(home) ? null : own;
+}
+
+/** The last read of each drive but the home one (`driveOf`): the next waits for it. */
+const driveReads = new Map<string, Promise<unknown>>();
 
 /**
  * The repositories a folder's git remotes name (`reposOfRemotes`), the one it is shared as first; none outside a
- * repository or for a folder that is gone. Read straight from the repository's own config file without starting git or
- * following includes, so this needs no trust and also works for a folder that is not open.
+ * repository or for a folder that is gone, null when its drive did not answer in time. Read straight from the
+ * repository's own config file without starting git or following includes, so this needs no trust and also works for a
+ * folder that is not open. Node reads files on four threads, and a drive that is gone holds one for every folder asked
+ * for, many seconds long, so each drive is asked for one folder at a time: the folders of the others still get read.
  */
-export async function remoteRepos(cwd: string): Promise<string[]> {
+export async function remoteRepos(cwd: string, read: (cwd: string) => Promise<string[]> = readRemoteRepos, timeoutMs = REMOTES_TIMEOUT_MS): Promise<string[] | null> {
+  const drive = driveOf(cwd);
+  let late = false;
+  const before = drive === null ? undefined : driveReads.get(drive);
+  const reading: Promise<string[] | null> = before ? before.then(() => (late ? null : read(cwd))) : read(cwd);
+  if (drive !== null) {
+    const done = reading
+      .catch(() => {})
+      .then(() => {
+        if (driveReads.get(drive) === done) driveReads.delete(drive);
+      });
+    driveReads.set(drive, done);
+  }
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      readRemoteRepos(cwd),
-      new Promise<string[]>((resolve) => {
-        timer = setTimeout(() => resolve([]), REMOTES_TIMEOUT_MS);
+      reading,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          late = true;
+          resolve(null);
+        }, timeoutMs);
         timer.unref();
       }),
     ]);
-  } catch {
-    return [];
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
 

@@ -175,17 +175,21 @@ export function reposOfRemotes(entries: readonly { key: string; value: string | 
  * The first item of `items` for which `matches` resolves true, checking all of them at once. Resolves as soon as every
  * item before a match has resolved false (slower items after it never hold up the answer); if an earlier item still
  * hangs past `slowGraceMs` once a later one matched, the later match wins instead of waiting for an unreachable folder.
+ * With `giveUpMs`, null once that long has passed without an answer.
  */
-export function firstMatching<T>(items: readonly T[], matches: (item: T) => Promise<boolean>, slowGraceMs = 300): Promise<T | null> {
+export function firstMatching<T>(items: readonly T[], matches: (item: T) => Promise<boolean>, slowGraceMs = 300, giveUpMs?: number): Promise<T | null> {
   if (items.length === 0) return Promise.resolve(null);
   return new Promise((resolve) => {
     const outcomes: (boolean | undefined)[] = new Array(items.length);
     let done = false;
     let grace: ReturnType<typeof setTimeout> | undefined;
+    // A match that is in its grace by then is given, not dropped.
+    const giveUp = giveUpMs === undefined ? undefined : setTimeout(() => finish(items[earliestMatch()] ?? null), giveUpMs);
     const finish = (found: T | null) => {
       if (done) return;
       done = true;
       if (grace) clearTimeout(grace);
+      if (giveUp) clearTimeout(giveUp);
       resolve(found);
     };
     const earliestMatch = () => outcomes.findIndex((o) => o === true);

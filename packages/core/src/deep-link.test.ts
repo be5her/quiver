@@ -155,6 +155,12 @@ describe('firstMatching', () => {
     expect(performance.now() - started).toBeLessThan(300);
   });
 
+  it('gives up after the time given, but not on a match it has', async () => {
+    const never = new Promise<boolean>(() => {});
+    expect(await firstMatching(['a'], () => never, 300, 10)).toBeNull();
+    expect(await firstMatching(['a', 'b'], (item) => (item === 'b' ? Promise.resolve(true) : never), 5000, 10)).toBe('b');
+  });
+
   it('returns null when nothing matches or checks reject', async () => {
     expect(await firstMatching([], async () => true)).toBeNull();
     expect(

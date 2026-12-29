@@ -1,5 +1,5 @@
 import { DestroyRef, Service, effect, inject, untracked } from '@angular/core';
-import { restorableTabs } from '@quiver/core';
+import { QuiverError, restorableTabs } from '@quiver/core';
 import { AppState, HostBridge, TabsState, TreeState, type Tab } from '@quiver/ui';
 
 interface PersistedTabs {
@@ -17,6 +17,9 @@ function stripDraft(data: Record<string, unknown>): Record<string, unknown> {
   return rest;
 }
 
+/** The host has the workspace closed already; the window hears of it only when closing is done. */
+const isClosed = (err: unknown) => err instanceof QuiverError && err.code === 'NOT_FOUND';
+
 /**
  * Each workspace's tabs and open sidebar nodes, kept per machine under `.quiver/local`: restored when
  * the workspace is shown for the first time, and written back (debounced) whenever they change.
@@ -29,7 +32,7 @@ export class ShellPersistence {
   private readonly tabs = inject(TabsState);
   private readonly tree = inject(TreeState);
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly hydratingTabs = new Map<string, Promise<void>>();
+  private readonly hydratingTabs = new Map<string, Promise<boolean>>();
 
   constructor() {
     inject(DestroyRef).onDestroy(() => this.timers.forEach((t) => clearTimeout(t)));
@@ -41,11 +44,12 @@ export class ShellPersistence {
 
   /**
    * Restore a workspace's tabs unless they are; shares one read with the effect that does it for the workspace on
-   * screen. One closed meanwhile is left alone: its tabs would count as restored, and as none, when it opens again.
+   * screen. One closed meanwhile, or closing, is left alone: its tabs would count as restored, and as none, when it
+   * opens again, and the next change would save that. Resolves false then.
    */
-  ensureTabsHydrated(id: string): Promise<void> {
+  ensureTabsHydrated(id: string): Promise<boolean> {
     const wanted = () => !this.tabs.scope(id).hydrated && this.app.workspaces().some((w) => w.id === id);
-    if (untracked(() => this.tabs.scope(id)).hydrated) return Promise.resolve();
+    if (untracked(() => this.tabs.scope(id)).hydrated) return Promise.resolve(true);
     let pending = this.hydratingTabs.get(id);
     if (!pending) {
       pending = this.host
@@ -56,9 +60,10 @@ export class ShellPersistence {
           const { tabs, activeTabId } = restorableTabs(value?.tabs ?? [], value?.activeTabId ?? null);
           this.tabs.hydrate(id, tabs, activeTabId);
         })
-        .catch(() => {
-          if (untracked(wanted)) this.tabs.hydrate(id, [], null);
+        .catch((err: unknown) => {
+          if (!isClosed(err) && untracked(wanted)) this.tabs.hydrate(id, [], null);
         })
+        .then(() => untracked(() => this.tabs.scope(id)).hydrated)
         .finally(() => {
           if (this.hydratingTabs.get(id) === pending) this.hydratingTabs.delete(id);
         });
@@ -104,7 +109,9 @@ export class ShellPersistence {
         .then(({ value }) => {
           if (!cancelled) this.tree.hydrate(id, value && typeof value === 'object' ? value : {});
         })
-        .catch(() => this.tree.hydrate(id, {}));
+        .catch((err: unknown) => {
+          if (!isClosed(err)) this.tree.hydrate(id, {});
+        });
     });
   }
 

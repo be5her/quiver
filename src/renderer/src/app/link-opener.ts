@@ -9,6 +9,8 @@ import { ShellPersistence } from './persistence';
 interface RepoFolders {
   open: WorkspaceInfo[];
   recent: RecentWorkspace[];
+  /** When none has it: the paths of those that did not answer, so nobody knows. */
+  unanswered?: string[];
 }
 
 /** The user said no, or went elsewhere meanwhile: the link is dropped without a word. */
@@ -99,9 +101,9 @@ export class LinkOpener {
       if (!agreed) await this.askToSwitch(workspaceId);
       // Hydrate the workspace's tabs before switching to it so the previous active tab is never mounted for a frame.
       const beforeSwitch = untracked(this.app.activeWorkspaceId);
-      await (hydrating ?? this.persistence.ensureTabsHydrated(workspaceId));
-      // Closed, or the user switched somewhere else while tabs were restoring.
-      if (!untracked(this.app.workspaces).some((w) => w.id === workspaceId)) return;
+      const restored = await (hydrating ?? this.persistence.ensureTabsHydrated(workspaceId));
+      // Closed or closing, or the user switched somewhere else while tabs were restoring.
+      if (!restored || !untracked(this.app.workspaces).some((w) => w.id === workspaceId)) return;
       if (untracked(this.app.activeWorkspaceId) !== beforeSwitch && untracked(this.app.activeWorkspaceId) !== workspaceId) return;
       this.app.activeWorkspaceId.set(workspaceId);
       // At once, so a project shown for the first time does not bring up another module's sidebar meanwhile.
@@ -123,7 +125,10 @@ export class LinkOpener {
     let missing: string;
     if (link.repo) {
       folders = await this.host.invoke<RepoFolders>('git.repo.find', { repo: link.repo, prefer: untracked(this.app.activeWorkspaceId) }, null);
-      missing = `It is for ${link.repo}, and no folder opened in Quiver is a clone of it. Open the project's folder, then the link again.`;
+      const silent = folders.unanswered ?? [];
+      missing = silent.length
+        ? `It is for ${link.repo}. Quiver could not tell whether you have it, because this did not answer:\n${silent.slice(0, 3).join('\n')}${silent.length > 3 ? `\nand ${silent.length - 3} more` : ''}\nCheck that the drive is connected, then open the link again.`
+        : `It is for ${link.repo}, and no folder opened in Quiver is a clone of it. Open the project's folder, then the link again.`;
     } else if (link.workspace) {
       const is = (w: WorkspaceInfo) => w.id === link.workspace;
       folders = { open: untracked(this.app.workspaces).filter(is), recent: (await this.host.invoke<RecentWorkspace[]>('workspace.recent', {}, null)).filter(is) };

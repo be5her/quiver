@@ -259,8 +259,14 @@ export class MockRuntime {
     return this.summary(ws, definition);
   }
 
+  /** A server's state once it has finished starting, if it was: what stops or changes it must not come in between. */
+  private async settled(workspaceId: string, serverId: string): Promise<ServerState | undefined> {
+    await this.peek(workspaceId, serverId)?.starting?.catch(() => undefined);
+    return this.peek(workspaceId, serverId);
+  }
+
   async stop(ws: WorkspaceApi, serverId: string): Promise<boolean> {
-    const s = this.peek(ws.id, serverId);
+    const s = await this.settled(ws.id, serverId);
     if (!s?.http) return false;
     const server = s.http;
     s.http = null;
@@ -271,7 +277,7 @@ export class MockRuntime {
 
   /** Take a saved definition into account: routes change live, a new port or host restarts the listener. */
   async apply(ws: WorkspaceApi, host: HostApi, definition: MockServer): Promise<void> {
-    const s = this.peek(ws.id, definition.id);
+    const s = await this.settled(ws.id, definition.id);
     if (!s) return;
     s.host = host;
     const rebind = Boolean(s.http) && (s.definition.port !== definition.port || s.definition.host !== definition.host);

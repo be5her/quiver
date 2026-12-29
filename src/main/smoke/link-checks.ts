@@ -219,6 +219,36 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     const after = await see(shown('runner.script'));
     check('ui: a dialog opened over that of a link takes its place, and the next link still opens', replaced && after, { replaced, after });
 
+    // Shown for the first time while it is being closed: its tabs cannot be read any more, and must not count as none.
+    const closing = await scratchProject(t, 'closing');
+    try {
+      const { id } = await closing.reopen();
+      await run('workspace.state.set', { key: 'ui.tabs', value: { tabs: [{ id: 'kept', type: 'api.cookies', title: 'Cookie jar', data: {} }], activeTabId: 'kept' } }, id);
+      const session = host.workspaces.get(id)!;
+      const dispose = session.dispose.bind(session);
+      let release = () => {};
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      session.dispose = () => gate.then(dispose);
+      const show = async () => {
+        await see(`!!document.querySelector('[data-testid=workspace-tab][data-drag-id="${id}"]')`);
+        await js(`document.querySelector('[data-testid=workspace-tab][data-drag-id="${id}"]').click()`);
+        return see(onScreen(id));
+      };
+      const closed = run('workspace.close', { id }, null);
+      const whileClosing = host.workspaces.get(id) === undefined && (await show());
+      await u.pause(200);
+      release();
+      await closed;
+      const gone = await see(`!document.querySelector('[data-testid=workspace-tab][data-drag-id="${id}"]')`);
+      await closing.reopen();
+      const back = (await show()) && (await until(async () => JSON.stringify(await tabs()) === JSON.stringify(['Cookie jar'])));
+      check('ui: a project shown while it is being closed has its saved tabs when it opens again', whileClosing && gone && back, { whileClosing, gone, back, tabs: await tabs() });
+      await js(`document.querySelector('[data-testid=workspace-tab][data-drag-id="${opened.id}"]').click()`);
+      await see(onScreen(opened.id));
+    } finally {
+      await closing.dispose();
+    }
+
     // What cannot be opened says why, and opens nothing.
     const before = await tabs();
     const answers: string[] = [];

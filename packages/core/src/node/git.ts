@@ -1,5 +1,5 @@
 import { lstatSync, readFileSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { reposOfRemotes } from '../deep-link';
@@ -477,27 +477,32 @@ export function localFileStamp(file: string, trustRoot: string): string {
 /**
  * The repositories the remotes of the repository `cwd` is in name (`reposOfRemotes`), from its config file as it is
  * now, without git and without what the file includes; none outside a repository or when anything on the way cannot be
- * read or leads to a network share (`LocalFs`). Only the first look at the folder may wait for a drive to answer, and
- * it holds nothing else up.
+ * read or leads to a network share (`LocalFs`). Looked for from the folder's real path up, as git does: a link to a
+ * subfolder of a repository is in that repository. Only the first look at the folder may wait for a drive to answer,
+ * and it holds nothing else up.
  */
 export async function readRemoteRepos(cwd: string): Promise<string[]> {
-  const start = path.resolve(cwd);
+  const given = path.resolve(cwd);
   try {
-    if (!(await stat(start)).isDirectory()) return [];
+    if (!(await stat(given)).isDirectory()) return [];
+    // Some volumes (a RAM disk's, say) have no real path to give.
+    const start = await realpath(given).catch(() => given);
     const local = new LocalFs(start);
+    /** A project on a share may name its git dir there; `LocalFs` refuses any other share. */
+    const elsewhere = (p: string) => isUncPath(p) && !isUncPath(start);
     /** The folder with the config: another one for a linked worktree. */
     const commonOf = (gitDir: string): string | null => {
       const got = local.read(path.join(gitDir, 'commondir'));
       const common = got?.text.replace(/[\r\n]+$/, '');
       if (!got || !common) return gitDir;
-      return isUncPath(common.trim()) ? null : path.resolve(path.dirname(got.real), common);
+      return elsewhere(common.trim()) ? null : path.resolve(path.dirname(got.real), common);
     };
     for (let dir = start; ; dir = path.dirname(dir)) {
       const dotGit = local.resolve(path.join(dir, '.git'));
       let common: string | null = null;
       if (dotGit?.st.isFile()) {
         const pointer = parseGitdirFile(local.read(dotGit.real)?.text ?? '');
-        common = pointer && !isUncPath(pointer) ? commonOf(path.resolve(path.dirname(dotGit.real), pointer)) : null;
+        common = pointer && !elsewhere(pointer) ? commonOf(path.resolve(path.dirname(dotGit.real), pointer)) : null;
         if (!common) return [];
       } else if (dotGit?.st.isDirectory()) {
         common = commonOf(dotGit.real);

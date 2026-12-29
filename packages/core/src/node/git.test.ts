@@ -272,12 +272,24 @@ describe('readRemoteRepos', () => {
 
     const sym = makeRepo('');
     rmSync(path.join(sym, '.git', 'config'));
+    let linked = true;
     try {
       symlinkSync('//evil.invalid/share/config', path.join(sym, '.git', 'config'), 'file');
-      expect(await readRemoteRepos(sym)).toEqual([]);
     } catch {
       // Symlinks may be unavailable on this Windows configuration.
+      linked = false;
     }
+    if (linked) expect(await readRemoteRepos(sym)).toEqual([]);
+  });
+
+  it('finds the repository of a folder opened through a link to a subfolder of it, as git does', async () => {
+    const repo = makeRepo('[remote "origin"]\n\turl = https://github.com/org/linked.git\n');
+    mkdirSync(path.join(repo, 'apps', 'web'), { recursive: true });
+    // The link lies in another repository, which is not the one git would take.
+    const other = makeRepo('[remote "origin"]\n\turl = https://github.com/org/other.git\n');
+    const link = path.join(other, 'web');
+    symlinkSync(path.join(repo, 'apps', 'web'), link, 'junction');
+    expect(await readRemoteRepos(link)).toEqual(['github.com/org/linked']);
   });
 
   it('matches real git config --local --no-includes in a repo and its linked worktree', async (ctx) => {
