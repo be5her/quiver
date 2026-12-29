@@ -1,6 +1,6 @@
 import { inject, untracked } from '@angular/core';
 import type { McpServerSummary } from '@quiver/core';
-import { AppState, HostBridge, defineModuleUI, linkTarget, tabId } from '@quiver/ui';
+import { AppState, DeepLinks, HostBridge, defineModuleUI, linkTarget, linkText, tabId } from '@quiver/ui';
 import { Plug } from 'lucide';
 import { z } from 'zod';
 import { McpActions, SERVER_VIEWS } from './mcp-actions';
@@ -42,6 +42,7 @@ export const mcpModuleUI = defineModuleUI({
   },
   links: () => {
     const mcp = inject(McpActions);
+    const links = inject(DeepLinks);
     const host = inject(HostBridge);
     return {
       // The server as saved: a link never connects to it, which for a command server would start the command.
@@ -51,6 +52,13 @@ export const mcpModuleUI = defineModuleUI({
         find: (id, workspaceId) => host.invoke<McpServerSummary>('mcp.server.get', { id }, workspaceId),
         open: (server, { view }) => mcp.openServerTab(server, view),
         ofTab: tabId,
+      }),
+      // The calls agents made to this Quiver, as filtered: whoever opens it sees their own.
+      [RECORDER_TAB]: linkTarget({
+        item: false,
+        params: z.object({ filter: z.string().optional(), agent: z.string().optional(), failed: z.literal('1').optional() }),
+        open: (_item, shown) => links.openTab({ type: RECORDER_TAB, title: 'Call recorder', data: { key: 'recorder', ...shown } }),
+        ofTab: (data) => ({ params: { filter: linkText(data['filter']), agent: linkText(data['agent']), failed: linkText(data['failed']) } }),
       }),
     };
   },

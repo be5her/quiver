@@ -131,7 +131,7 @@ A command that cannot be imported exactly is refused and nothing is saved, with 
 
 A GraphQL request is an ordinary request whose body type is `graphql`: a query document, variables as JSON text (with `{{variables}}` inside) and an optional operation name. Over POST it goes out as `{"query","variables","operationName"}` JSON; over GET the same three become query parameters. `api.graphql.introspect` runs the standard introspection query against the request's URL with its headers and auth, and caches the result as SDL under `.quiver/local`, keyed by endpoint; the editor uses it for autocompletion and lint, the Docs tab explores it (search and an SDL view), and `api.graphql.schema` hands it to agents. Documents with several operations get an operation picker; prettify reformats the document.
 
-**Copy link** in the menu of a request or a collection, and of a request's, collection's or environment's tab, gives a `quiver://` link that opens it for everyone with the project ([links](../../../../docs/links.md)). A quick request has none until it is saved.
+**Copy link** in the menu of a request or a collection, and of every tab, gives a `quiver://` link that opens it for everyone with the project ([links](../../../../docs/links.md)): a request on the section shown, the history and the cookie jar as filtered, a schema on the type picked, a collection's last run, a response comparison. A request that is not saved has a link too when it is a GET or a HEAD of nothing but an address, with its parameters in it; with headers, a body, credentials or `{{variables}}` Copy link says why not. Opening a link never sends: it fills in the request and leaves Send to the user.
 
 ## Agents
 

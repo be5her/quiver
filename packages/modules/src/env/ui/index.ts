@@ -1,7 +1,9 @@
 import { inject, untracked } from '@angular/core';
-import { AppState, defineModuleUI } from '@quiver/ui';
+import { QuiverError, type EnvFileSummary, type EnvSecretSet } from '@quiver/core';
+import { AppState, HostBridge, defineModuleUI, linkTarget, linkText, tabId } from '@quiver/ui';
 import { FileKey } from 'lucide';
-import { EnvActions } from './env-actions';
+import { z } from 'zod';
+import { EnvActions, FILE_VIEWS } from './env-actions';
 import { EnvSecretsActions } from './secrets-actions';
 
 export const envModuleUI = defineModuleUI({
@@ -25,5 +27,25 @@ export const envModuleUI = defineModuleUI({
       { id: 'env.environment.export', title: 'Export environment to an env file', group: 'Env files', run: () => env.exportEnvironment(), when: hasWorkspace },
       { id: 'env.secrets.new', title: 'New secret set', group: 'Env files', run: () => secrets.createSet(), when: hasWorkspace },
     ];
+  },
+  links: () => {
+    const env = inject(EnvActions);
+    const secrets = inject(EnvSecretsActions);
+    const host = inject(HostBridge);
+    return {
+      // Only a file the sidebar lists, never another one of the disk. Its secrets stay masked until the user shows them.
+      'env.file': linkTarget({
+        item: false,
+        params: z.object({ path: z.string().min(1), view: z.enum(FILE_VIEWS).optional() }),
+        find: async (_id, workspaceId, { path }) => {
+          const file = (await host.invoke<EnvFileSummary[]>('env.file.list', {}, workspaceId)).find((f) => f.path === path);
+          if (!file) throw new QuiverError('NOT_FOUND', `This project has no env file ${path}`);
+          return { id: file.path, name: file.name };
+        },
+        open: ({ id, name }, { view }) => env.openFileTab({ path: id, name }, view),
+        ofTab: ({ path }) => (linkText(path) ? { params: { path: linkText(path) } } : null),
+      }),
+      'env.secrets': linkTarget({ item: true, find: (id, workspaceId) => host.invoke<EnvSecretSet>('env.secrets.get', { id }, workspaceId), open: (set) => secrets.openSet(set), ofTab: tabId }),
+    };
   },
 });

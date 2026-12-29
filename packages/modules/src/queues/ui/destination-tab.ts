@@ -1,6 +1,6 @@
 import { Component, DestroyRef, computed, inject, input, linkedSignal, signal, untracked } from '@angular/core';
 import type { QueueDestination, QueueMessage } from '@quiver/core';
-import { Button, HeldNotice, HostBridge, Icon, Segment, Segmented, Spinner, TabsState, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, HeldNotice, HostBridge, Icon, Segment, Segmented, Spinner, TabsState, injectTabLink, invokeResource, linkText, tabChoice, tabSignal, type Tab, type TabComponent } from '@quiver/ui';
 import { Eraser, Inbox, RefreshCw, Trash2 } from 'lucide';
 import { QueuesGroupLag } from './group-lag';
 import { QueuesLiveTail } from './live-tail';
@@ -8,7 +8,7 @@ import { QueuesPeekView } from './peek-view';
 import { QueuesProducer, type ProducerPreset } from './producer';
 import { DESTINATION_VIEWS, QueuesActions } from './queues-actions';
 import { concernsDestination, injectQueuesChanged } from './queues-events';
-import { KIND_BADGE, destinationWord, kindClass, type QueueConnectionSummary } from './queues-format';
+import { KIND_BADGE, PEEK_LIMIT, PEEK_LIMITS, destinationWord, kindClass, type QueueConnectionSummary } from './queues-format';
 import { QueuesTails } from './queues-tails';
 
 const VIEWS = DESTINATION_VIEWS;
@@ -48,7 +48,7 @@ type View = (typeof VIEWS)[number];
           <div class="flex-1 min-h-0 flex flex-col">
             @switch (view()) {
               @case ('messages') {
-                <q-queues-peek-view [connectionId]="c.id" [destination]="destination()" [kind]="c.kind" [info]="info.value()" (produceAgain)="produceAgain($event)" />
+                <q-queues-peek-view [(limit)]="peekLimit" [(from)]="peekFrom" [(partition)]="peekPartition" [connectionId]="c.id" [destination]="destination()" [kind]="c.kind" [info]="info.value()" (produceAgain)="produceAgain($event)" />
               }
               @case ('groups') {
                 @if (c.kind === 'kafka') {
@@ -106,6 +106,10 @@ export class QueuesDestinationTab implements TabComponent {
       return VIEWS.find((v) => v === asked) ?? previous?.value ?? 'messages';
     },
   });
+  /** How the messages are read; a link can ask for it. */
+  protected readonly peekLimit = tabSignal(this.tab, (data) => PEEK_LIMITS.find((n) => n === data['limit']) ?? PEEK_LIMIT);
+  protected readonly peekFrom = tabSignal(this.tab, tabChoice('from', ['latest', 'earliest'], 'latest'));
+  protected readonly peekPartition = tabSignal<number | undefined>(this.tab, (data) => (typeof data['partition'] === 'number' ? data['partition'] : undefined));
   /**
    * The tail is created the first time it is shown and then kept, so it runs while another view is on screen; a tail
    * held while the workspace was off screen brings it back at once.
@@ -145,7 +149,7 @@ export class QueuesDestinationTab implements TabComponent {
   });
 
   constructor() {
-    injectTabLink(this.tab, () => ({ view: this.view() }));
+    injectTabLink(this.tab, () => ({ view: this.view(), ...(this.view() === 'messages' ? { from: this.peekFrom() === 'earliest' ? 'earliest' : undefined, limit: this.peekLimit() === PEEK_LIMIT ? undefined : String(this.peekLimit()), partition: linkText(this.peekPartition()) } : {}) }));
     injectQueuesChanged((p) => {
       if (p.reason !== 'consumer' && concernsDestination(p, this.connectionId(), this.destination())) this.info.reload();
     });

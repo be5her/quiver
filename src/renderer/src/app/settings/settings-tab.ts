@@ -1,5 +1,5 @@
 import { NgTemplateOutlet } from '@angular/common';
-import { Component, ElementRef, computed, inject, input, linkedSignal, signal, untracked, viewChild } from '@angular/core';
+import { Component, ElementRef, Injector, afterNextRender, computed, effect, inject, input, linkedSignal, signal, untracked, viewChild } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import { PALETTES, isAutoRenewOn, type BackgroundConfig, type BackgroundStatus, isInAppSignInOn, resolvePalette, workspaceRulesFor, type AgentPermissionMode, type AgentPermissionRule, type GlobalConfig, type TeleportStatus, type Variable } from '@quiver/core';
 import {
@@ -13,6 +13,7 @@ import {
   Select,
   Theme,
   Toasts,
+  injectTabLink,
   invokeResource,
   type Tab,
   type TabComponent,
@@ -21,6 +22,7 @@ import { Copy, X } from 'lucide';
 import { AgentRulesEditor, type AgentRuleChange } from '../agents/rules-editor';
 import { AboutPanel } from './about-panel';
 import { CliPanel } from './cli-panel';
+import { SETTINGS_SECTIONS, type SettingsSection } from './sections';
 
 type ThemePreference = GlobalConfig['theme'];
 
@@ -34,19 +36,6 @@ interface NetworkView {
   /** A password is stored but cannot be read on this machine: requests through the proxy fail until it is entered again or cleared. */
   passwordUnreadable?: boolean;
 }
-
-/** The page's sections, in order; the navigation on the left lists them. */
-const SECTIONS = [
-  { key: 'appearance', title: 'Appearance' },
-  { key: 'background', title: 'Startup & background' },
-  { key: 'agents', title: 'Agents & MCP' },
-  { key: 'cli', title: 'Command line' },
-  { key: 'network', title: 'Network' },
-  { key: 'teleport', title: 'Teleport' },
-  { key: 'variables', title: 'Global variables' },
-  { key: 'about', title: 'Updates & about' },
-] as const;
-type SectionKey = (typeof SECTIONS)[number]['key'];
 
 /**
  * Settings, one page of sections with a navigation beside it: appearance, startup and background, the MCP server and
@@ -69,9 +58,9 @@ export class SettingsTab implements TabComponent {
   readonly scope = input.required<string>();
 
   protected readonly icons = { Copy, X };
-  protected readonly sections = SECTIONS;
+  protected readonly sections = SETTINGS_SECTIONS;
   /** The section at the top of the page, marked in the navigation. */
-  protected readonly activeSection = signal<SectionKey>('appearance');
+  protected readonly activeSection = signal<SettingsSection>('appearance');
   private readonly scroller = viewChild<ElementRef<HTMLElement>>('scroller');
   protected readonly background = invokeResource<BackgroundStatus>('app.background.status', () => ({}), { workspaceId: null, refreshOnEvents: ['config.changed'] });
   protected readonly palettes = PALETTES;
@@ -118,7 +107,19 @@ export class SettingsTab implements TabComponent {
     return status ? 'tsh not found' : '';
   });
 
-  protected scrollToSection(key: SectionKey): void {
+  constructor() {
+    injectTabLink(this.tab, () => ({ section: this.activeSection() === 'appearance' ? undefined : this.activeSection() }));
+    // A link asks for a section through the tab's data; `nonce` asks for it again.
+    const injector = inject(Injector);
+    const asked = computed(() => this.tab().data?.['nonce']);
+    effect(() => {
+      if (!asked()) return;
+      const section = untracked(() => SETTINGS_SECTIONS.find((s) => s.key === this.tab().data?.['section']));
+      if (section) afterNextRender(() => this.scrollToSection(section.key), { injector });
+    });
+  }
+
+  protected scrollToSection(key: SettingsSection): void {
     this.scroller()?.nativeElement.querySelector(`[data-settings-section="${key}"]`)?.scrollIntoView({ block: 'start' });
     this.activeSection.set(key);
   }
@@ -132,7 +133,7 @@ export class SettingsTab implements TabComponent {
     let active = nodes[0]?.dataset['settingsSection'];
     for (const node of nodes) if (node.getBoundingClientRect().top - top <= 32) active = node.dataset['settingsSection'];
     if (el.scrollTop + el.clientHeight >= el.scrollHeight - 4) active = nodes.at(-1)?.dataset['settingsSection'];
-    if (active) this.activeSection.set(active as SectionKey);
+    if (active) this.activeSection.set(active as SettingsSection);
   }
 
   protected setBackground(patch: Partial<BackgroundConfig>, event: Event): void {

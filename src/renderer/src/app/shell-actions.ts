@@ -3,6 +3,7 @@ import type { WorkspaceInfo } from '@quiver/core';
 import { AppState, Dialogs, HostBridge, TabsState, Theme, Toasts, UiActions, type UIAction } from '@quiver/ui';
 import { AgentsState } from './agents/agents-state';
 import { modules } from './modules';
+import type { SettingsSection } from './settings/sections';
 import { Updates } from './updates';
 
 /** What the shell itself can do: workspaces, tabs, settings and theme, plus the palette and keyboard wiring. */
@@ -69,8 +70,11 @@ export class ShellActions {
     return () => offs.forEach((off) => off());
   }
 
-  openSettings(): void {
-    this.tabs.openTab(untracked(this.app.scope), { type: 'shell.settings', title: 'Settings', data: { key: 'settings' } }, { singletonKey: 'shell.settings:settings' });
+  /** Settings, scrolled to `section` when one is given. */
+  openSettings(section?: SettingsSection): void {
+    const scope = untracked(this.app.scope);
+    const tab = this.tabs.openTab(scope, { type: 'shell.settings', title: 'Settings', data: { key: 'settings' } }, { singletonKey: 'shell.settings:settings' });
+    if (section) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, section, nonce: Date.now() } });
   }
 
   async openWorkspace(path?: string): Promise<void> {

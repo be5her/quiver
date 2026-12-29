@@ -19,10 +19,10 @@ export class MockActions {
   lastReplayTarget = 'http://localhost:3000';
 
   /** Open (or focus) the tab of a server; `view` and `routeId` steer it to a section. */
-  openServerTab(server: { id: string; name: string }, view?: ServerView, routeId?: string): void {
+  openServerTab(server: { id: string; name: string }, view?: ServerView, routeId?: string, filter?: string): void {
     const scope = untracked(this.app.scope);
-    const tab = this.tabs.openTab(scope, { type: 'mock.server', title: server.name, data: { id: server.id, view, routeId } }, { singletonKey: `mock.server:${server.id}` });
-    if (view || routeId) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, id: server.id, view, routeId, nonce: Date.now() } });
+    const tab = this.tabs.openTab(scope, { type: 'mock.server', title: server.name, data: { id: server.id, view, routeId, filter } }, { singletonKey: `mock.server:${server.id}` });
+    if (view || routeId) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, id: server.id, view, routeId, filter, nonce: Date.now() } });
   }
 
   /** A webhook receiver is a server with no routes that answers 200 to everything. */

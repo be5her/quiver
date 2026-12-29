@@ -17,28 +17,20 @@ import {
   type LogsHits,
   type LogsQueryResult,
 } from '@quiver/core';
-import { Button, CodeEditor, HostBridge, Icon, IconButton, Select, Spinner, TabsState, Toasts, injectHostEvent, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, CodeEditor, HeldNotice, HostBridge, Icon, IconButton, Select, Spinner, TabsState, Toasts, injectHostEvent, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { Copy, LogIn, Logs, Pause, Play, Radio, Settings2, X } from 'lucide';
 import { LogsActions } from './logs-actions';
 import { LogsEntryDetail } from './logs-entry-detail';
 import { type LogsScope, LogsFilterPicker } from './logs-filter-picker';
-import { clockTime, connectionStateLabel, dayTime, levelDot, levelText, oneLine, sessionDot } from './logs-format';
+import { LOGS_DEFAULTS, LOGS_LIMITS, clockTime, connectionStateLabel, dayTime, levelDot, levelText, oneLine, sessionDot, type LogsTabState } from './logs-format';
 import { LogsHistogram } from './logs-histogram';
 import { LogsSetup } from './logs-setup';
 
-const LIMITS = [100, 500, 1000, 5000];
 /** How often a followed view asks for new entries. */
 const FOLLOW_MS = 5000;
 /** Entries a followed view keeps; older ones drop off the bottom. */
 const FOLLOW_KEEP = 5000;
 const LEVEL_FIELD = 'level';
-
-interface TabState {
-  query: string;
-  filters: LogsFilter[];
-  range: string;
-  limit: number;
-}
 
 function sameJson(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
@@ -51,7 +43,7 @@ function sameJson(a: unknown, b: unknown): boolean {
  */
 @Component({
   selector: 'q-logs-connection-tab',
-  imports: [Button, CodeEditor, Icon, IconButton, LogsEntryDetail, LogsFilterPicker, LogsHistogram, LogsSetup, Select, Spinner],
+  imports: [Button, CodeEditor, HeldNotice, Icon, IconButton, LogsEntryDetail, LogsFilterPicker, LogsHistogram, LogsSetup, Select, Spinner],
   templateUrl: './connection-tab.html',
   host: { class: 'contents' },
 })
@@ -66,7 +58,7 @@ export class LogsConnectionTab implements TabComponent {
 
   protected readonly icons = { Copy, LogIn, Logs, Pause, Play, Radio, Settings2, X };
   protected readonly ranges = LOGS_RANGES;
-  protected readonly limits = LIMITS;
+  protected readonly limits = LOGS_LIMITS;
   protected readonly clockTime = clockTime;
   protected readonly dayTime = dayTime;
   protected readonly levelText = levelText;
@@ -82,6 +74,8 @@ export class LogsConnectionTab implements TabComponent {
   });
   /** A VictoriaLogs server queried directly: no sign-in, so no Sign in buttons. */
   protected readonly direct = computed(() => this.summary.value()?.kind === 'victorialogs');
+  /** Opened by a link and not loaded yet: nothing is asked of the server. */
+  protected readonly held = computed(() => this.tab().held === true);
   protected readonly settingsOpen = signal(false);
   protected readonly showSetup = computed(() => this.settingsOpen() || (this.summary.value() !== undefined && !this.configured()));
   protected readonly where = computed(() => describeLogsConnection(this.summary.value() ?? { grafanaUrl: '', datasourceName: '' }));
@@ -96,10 +90,10 @@ export class LogsConnectionTab implements TabComponent {
 
   // What the controls hold, restored from the tab once it is known.
   private readonly restored = computed(() => this.tab().id);
-  protected readonly query = linkedSignal({ source: this.restored, computation: () => this.stored().query ?? '*' });
+  protected readonly query = linkedSignal({ source: this.restored, computation: () => this.stored().query ?? LOGS_DEFAULTS.query });
   protected readonly filters = linkedSignal<string, LogsFilter[]>({ source: this.restored, computation: () => this.stored().filters ?? [] });
-  protected readonly range = linkedSignal({ source: this.restored, computation: () => this.stored().range ?? '15m' });
-  protected readonly limit = linkedSignal({ source: this.restored, computation: () => this.stored().limit ?? 500 });
+  protected readonly range = linkedSignal({ source: this.restored, computation: () => this.stored().range ?? LOGS_DEFAULTS.range });
+  protected readonly limit = linkedSignal({ source: this.restored, computation: () => this.stored().limit ?? LOGS_DEFAULTS.limit });
 
   /** The query the results, the histogram and the pickers belong to: the last one that ran. */
   protected readonly applied = signal<LogsScope | null>(null);
@@ -111,6 +105,7 @@ export class LogsConnectionTab implements TabComponent {
   protected readonly selectedId = signal<string | null>(null);
   protected readonly selected = computed(() => this.entries().find((e) => e.id === this.selectedId()) ?? null);
   protected readonly composed = computed(() => composeLogsQuery(this.query(), this.filters()));
+  protected readonly rangeLabel = computed(() => (LOGS_RANGES.find((r) => r.id === this.range())?.label ?? this.range()).toLowerCase());
   protected readonly wide = computed(() => {
     const scope = this.applied();
     return scope ? Number(scope.to) - Number(scope.from) > 86_400_000 : false;
@@ -143,7 +138,7 @@ export class LogsConnectionTab implements TabComponent {
     let checked = false;
     effect(() => {
       const c = this.summary.value();
-      if (checked || !c || !logsConnectionAddress(c)) return;
+      if (checked || !c || this.held() || !logsConnectionAddress(c)) return;
       checked = true;
       untracked(() => void this.host.invoke('logs.session', { id: c.id }).catch(() => {}));
     });
@@ -151,7 +146,7 @@ export class LogsConnectionTab implements TabComponent {
     // A configured connection runs its query when the tab opens.
     effect(() => {
       const c = this.summary.value();
-      if (this.autoRan || !c || !this.configured() || c.session.state === 'signing-in') return;
+      if (this.autoRan || !c || this.held() || !this.configured() || c.session.state === 'signing-in') return;
       this.autoRan = true;
       untracked(() => void this.run());
     });
@@ -172,6 +167,7 @@ export class LogsConnectionTab implements TabComponent {
   protected async run(): Promise<void> {
     const c = this.summary.value();
     if (!c || !this.configured()) return;
+    if (this.held()) return this.tabs.updateTab(this.scope(), this.tab().id, { held: false });
     const span = LOGS_RANGES.find((r) => r.id === this.range()) ?? LOGS_RANGES[1];
     const to = Date.now();
     const from = to - spanMs(span.id);
@@ -264,13 +260,13 @@ export class LogsConnectionTab implements TabComponent {
     void this.run();
   }
 
-  private stored(): Partial<TabState> {
-    return untracked(() => (this.tab().data?.['state'] as Partial<TabState> | undefined) ?? {});
+  private stored(): Partial<LogsTabState> {
+    return untracked(() => (this.tab().data?.['state'] as Partial<LogsTabState> | undefined) ?? {});
   }
 
   private persist(): void {
     const tab = this.tab();
-    const state: TabState = { query: this.query(), filters: this.filters(), range: this.range(), limit: this.limit() };
+    const state: LogsTabState = { query: this.query(), filters: this.filters(), range: this.range(), limit: this.limit() };
     if (!sameJson(tab.data?.['state'], state)) this.tabs.updateTab(this.scope(), tab.id, { data: { ...tab.data, state } });
   }
 

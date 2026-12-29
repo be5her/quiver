@@ -127,3 +127,7 @@ export function positionOf(m: QueueMessage): string {
   if (m.partition !== undefined && m.offset !== undefined) return `${m.partition}:${m.offset}`;
   return m.offset ?? m.id;
 }
+
+/** How many messages a peek can read, and how many it does at first. */
+export const PEEK_LIMITS = [10, 50, 100, 200, 500];
+export const PEEK_LIMIT = 50;

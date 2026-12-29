@@ -23,6 +23,12 @@
     >Set as kubectl context for my terminal</button>
   </div>
 
+  @if (held()) {
+    <q-held-notice [tab]="tab()" [scope]="scope()">
+      Opened from a link. Quiver has not contacted the cluster yet; Load fills in
+      <span class="font-mono text-fg break-all">{{ shortCommand() ?? info().title }}</span>, and Run runs it.
+    </q-held-notice>
+  } @else {
   <div class="px-3 pt-3 pb-2 border-b border-edge shrink-0 flex flex-col gap-2.5 border-l-2" [class]="isAction() ? 'border-l-warning bg-warning/5' : 'border-l-transparent'">
     <div class="flex items-end gap-3 flex-wrap">
       <q-kube-field-box label="Operation">
@@ -94,8 +100,10 @@
     [hasResult]="hasResult()"
     (retry)="go()"
   />
+  }
 </div>
 
+@if (!held()) {
 <div class="w-72 shrink-0 border-l border-edge flex flex-col min-h-0">
   <q-kube-forwards-panel [proxy]="proxy()" [cluster]="cluster()" [namespace]="namespace()" [lookups]="lookups" />
   <aside
@@ -111,6 +119,7 @@
     (reload)="history.reload()"
   ></aside>
 </div>
+}
 
 @if (confirming(); as preview) {
   <q-kube-action-confirm [preview]="preview" [cluster]="cluster()" [proxy]="proxy()" (confirmed)="runAction($event)" (cancelled)="confirming.set(null)" />

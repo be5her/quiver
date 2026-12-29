@@ -27,6 +27,8 @@ For the last two the views offer to open the connection, where the key is set. O
 
 **Copy to workspace…** in a connection's menu (`metabase.connection.copy`) puts a copy with a new id into another workspace open in Quiver, with a number after its name when that is taken there; with no other one open the item is off and says so. Later changes to one do not reach the other, and the history stays behind. The API key goes along only when its box is ticked: the main process encrypts it again for the other workspace and binds it to the Metabase address, and one not bound to where the connection points here is not copied. The preview the dialog shows carries a fingerprint, which the copy gives back: when the connection or its address changed since, nothing is written (`CONFLICT`), and the key is never copied without one. A browser sign-in is not copied: it belongs to the machine and the Metabase address, so the copy uses the same one.
 
+**Copy link** in a connection's menu, and of every tab, gives a `quiver://` link ([links](../../../../docs/links.md)): a question with the values of its parameters, a table with its filters, order and page, a native query with its SQL. The numbers in it are Metabase's own, so it works for everyone whose connection points at the same Metabase. SQL goes into a link only when it reads. Opened by a link, a tab neither signs in nor asks Metabase until **Load**, and a native query runs on Run. A parameter the question does not have is named in a warning.
+
 ## Storage
 
 Connections are committed under `.quiver/metabase-connections/` and hold no secret. API keys are encrypted per machine in `.quiver/local` (`metabase-secrets`) and never committed. A key in that file that was not encrypted on this machine (it came with the project, an archive or another machine) is not used and counts as not stored (`hasApiKey` false), and the connection's session says once that it must be entered again; deleting the connection removes it. The native query history is per machine, under `.quiver/local` (`metabase-history`). Browser sign-ins are Electron session partitions in the app data folder, one per Metabase origin. Views refresh on `metabase.changed` when a session, a key or the history changes.
@@ -86,6 +88,7 @@ In the UI, the checks cover:
 - a question with a parameter, opened from its collection in the tree
 - a table opened from its database in the tree, sorted by a header click and narrowed by a filter
 - the connection tab of an API key connection, which says a key is stored and does not show it
+- a link to a question with a value, which waits for Load and then runs once with it
 
 The smoke checks are in [`src/main/smoke/parts/metabase.ts`](../../../../src/main/smoke/parts/metabase.ts); `npm run smoke -- metabase` runs them alone, with `--shots` for the UI checks. The other filters, the truncated flag and address normalising are unit-tested in `packages/core/src/models/metabase.test.ts`.
 

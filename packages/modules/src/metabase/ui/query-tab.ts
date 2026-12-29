@@ -1,6 +1,6 @@
 import { Component, computed, effect, inject, input, linkedSignal, signal, untracked, viewChild } from '@angular/core';
 import { toErrorPayload, type DbQueryResult, type ErrorPayload, type MetabaseConnectionSummary, type MetabaseDatabase, type MetabaseTable, type SqlKind } from '@quiver/core';
-import { Button, CodeEditor, HostBridge, Icon, Select, Spinner, TabsState, invokeResource, type SQLNamespace, type SqlDialect, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, CodeEditor, HeldNotice, HostBridge, Icon, Select, Spinner, TabsState, invokeResource, type SQLNamespace, type SqlDialect, type Tab, type TabComponent } from '@quiver/ui';
 import { ChartColumnBig, Play } from 'lucide';
 import type { MetabaseExportSource } from './export-menu';
 import { MetabaseError } from './metabase-error';
@@ -28,12 +28,15 @@ function sqlKindOf(engine: string | undefined): SqlKind | null {
  */
 @Component({
   selector: 'q-mb-query-tab',
-  imports: [Button, CodeEditor, Icon, MetabaseError, MetabaseResult, Select, Spinner],
+  imports: [Button, CodeEditor, HeldNotice, Icon, MetabaseError, MetabaseResult, Select, Spinner],
   template: `
     <div class="flex items-center gap-2 px-3 h-10 border-b border-edge shrink-0">
       <svg [qIcon]="icons.ChartColumnBig" class="size-4 text-accent shrink-0"></svg>
       <span class="text-sm font-medium truncate max-w-48">{{ connection.value()?.name ?? 'Metabase' }}</span>
       <select qSelect class="h-7 text-xs max-w-64" aria-label="Database" data-testid="mb-database" [disabled]="!databases.value()?.length" (change)="pickDatabase($event)">
+        @if (held() && databaseId() !== null) {
+          <option [value]="databaseId()" selected>Database {{ databaseId() }}</option>
+        }
         @if (databaseId() === null) {
           <option value="" selected>Pick a database</option>
         }
@@ -59,6 +62,9 @@ function sqlKindOf(engine: string | undefined): SqlKind | null {
       </button>
       <span class="flex-1"></span>
     </div>
+    @if (held()) {
+      <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Quiver has not asked {{ connection.value()?.name ?? 'Metabase' }} anything yet; Load reads its databases, Run runs the query.</q-held-notice>
+    }
     @if (databases.error(); as error) {
       <div class="border-b border-edge shrink-0"><q-mb-error [error]="error" [connectionId]="connectionId()" compact (retry)="databases.reload()" /></div>
     }
@@ -110,9 +116,11 @@ export class MetabaseQueryTab implements TabComponent {
   private readonly ran = signal<{ databaseId: number; sql: string } | null>(null);
 
   protected readonly connection = invokeResource<MetabaseConnectionSummary>('metabase.connection.get', () => ({ id: this.connectionId() }), { refreshOn: ['metabase-connections'] });
-  protected readonly databases = invokeResource<MetabaseDatabase[]>('metabase.databases', () => ({ connectionId: this.connectionId() }));
+  /** Opened by a link and not loaded yet: Metabase is asked nothing. */
+  protected readonly held = computed(() => this.tab().held === true);
+  protected readonly databases = invokeResource<MetabaseDatabase[]>('metabase.databases', () => ({ connectionId: this.connectionId() }), { enabled: () => !this.held() });
   protected readonly tables = invokeResource<MetabaseTable[]>('metabase.tables', () => ({ connectionId: this.connectionId(), databaseId: this.databaseId() }), {
-    enabled: () => this.databaseId() !== null,
+    enabled: () => !this.held() && this.databaseId() !== null,
   });
   private readonly database = computed(() => this.databases.value()?.find((d) => d.id === this.databaseId()) ?? null);
   protected readonly sqlKind = computed(() => sqlKindOf(this.database()?.engine));
@@ -148,6 +156,7 @@ export class MetabaseQueryTab implements TabComponent {
     const databaseId = this.databaseId();
     const sql = (this.editor()?.selectedText() || this.sql()).trim();
     if (databaseId === null || !sql || this.running()) return;
+    if (this.held()) this.tabs.updateTab(this.scope(), this.tab().id, { held: false });
     this.running.set(true);
     this.error.set(null);
     try {

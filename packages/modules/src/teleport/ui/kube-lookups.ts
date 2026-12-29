@@ -17,8 +17,8 @@ export interface KubeLookups {
   loadContainers(namespace: string, pod: string): void;
 }
 
-/** Lookups for one cluster. Call in an injection context; the namespaces load as soon as the cluster is known. */
-export function kubeLookups(proxy: () => string, cluster: () => string): KubeLookups {
+/** Lookups for one cluster. Call in an injection context; the namespaces load as soon as the cluster is known, unless `held`. */
+export function kubeLookups(proxy: () => string, cluster: () => string, held: () => boolean = () => false): KubeLookups {
   const host = inject(HostBridge);
   const namespaces = signal<string[]>([]);
   const names = signal<Record<string, string[]>>({});
@@ -39,6 +39,7 @@ export function kubeLookups(proxy: () => string, cluster: () => string): KubeLoo
   effect(() => {
     proxy();
     cluster();
+    if (held()) return;
     untracked(() => void lookup('namespaces', { operation: 'namespaces', params: {} }, parseKubectlNames, (list) => namespaces.set(list)));
   });
 

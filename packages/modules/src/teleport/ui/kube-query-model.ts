@@ -17,6 +17,21 @@ export function toQuery(operation: KubeOperation, values: KubeValues): KubeQuery
   return { operation, params } as KubeQuery;
 }
 
+/** What the form starts with: the pods. */
+export const FIRST_VALUES: KubeValues = { resource: 'pods' };
+
+/** What the form of a read operation holds, as text for a link: the fields it has, without the empty ones. */
+export function valuesToLink(operation: KubeOperation, values: KubeValues): Record<string, string> {
+  return Object.fromEntries(Object.entries(toQuery(operation, values).params).map(([key, value]) => [key, String(value)]));
+}
+
+/** The form of a read operation from the text of a link. Names the operation has no field for are left out; a list without a type is of pods. */
+export function valuesOfLink(operation: KubeOperation, values: Record<string, string>): KubeValues {
+  const fields = kubeOperationInfo(operation)?.fields ?? [];
+  const given = Object.fromEntries(fields.flatMap(({ key, kind }) => (values[key] === undefined ? [] : [[key, kind === 'flag' || kind === 'allNamespaces' ? values[key] === 'true' : values[key]]])));
+  return operation === 'list' ? { ...FIRST_VALUES, ...given } : given;
+}
+
 /** Number fields of actions: typed as text, sent as integers when they are one. */
 const ACTION_NUMBERS = new Set(['replicas', 'revision', 'grace']);
 

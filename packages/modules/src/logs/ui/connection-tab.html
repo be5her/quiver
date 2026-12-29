@@ -19,7 +19,11 @@
       }
     </div>
 
-    @if (showSetup()) {
+    @if (held()) {
+      <q-held-notice [tab]="tab()" [scope]="scope()">
+        Opened from a link. Load asks {{ c.name }} for <span class="font-mono text-fg break-all">{{ composed() }}</span>, {{ rangeLabel() }}
+      </q-held-notice>
+    } @else if (showSetup()) {
       <q-logs-setup class="flex-1 min-h-0" [conn]="c" (saved)="setupSaved($event)" (done)="closeSetup()" />
     } @else {
       <div class="flex items-center gap-2 px-3 pt-2 pb-1.5 shrink-0">

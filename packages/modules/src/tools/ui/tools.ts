@@ -49,6 +49,54 @@ export interface ToolDescriptor {
   render?: 'qr' | 'random' | 'dns' | 'netscan';
 }
 
+/** What a link says about a tool: its input, and its options by name. */
+export interface ToolLink {
+  input?: string;
+  options?: Record<string, string>;
+}
+
+/** The tools whose view of its own has a form that a link can fill in: the option names it knows. */
+const FORM_OPTIONS: Partial<Record<NonNullable<ToolDescriptor['render']>, readonly string[]>> = { dns: ['server', 'types'], netscan: ['ports'] };
+
+/** The options of a link as the tool's controls hold them, or what is wrong with the link. */
+export function readToolLink(tool: ToolDescriptor, { input, options = {} }: ToolLink): { values: Record<string, string | boolean | number> } | { problem: string } {
+  if (input && tool.inputKey === 'token') return { problem: 'it brings a token, which does not belong in a link' };
+  const form = tool.render && FORM_OPTIONS[tool.render];
+  if (input && !tool.inputKey && !form) return { problem: `${tool.title} takes no input` };
+  const values: Record<string, string | boolean | number> = {};
+  for (const [name, text] of Object.entries(options)) {
+    if (form) {
+      if (!form.includes(name)) return { problem: `${tool.title} has no option ${name}` };
+      values[name] = text;
+      continue;
+    }
+    const option = tool.options?.find((o) => o.key === name);
+    if (!option) return { problem: `${tool.title} has no option ${name}` };
+    const value = optionOf(option, text);
+    if (value === null) return { problem: `${option.label} cannot be ${text}` };
+    values[name] = value;
+  }
+  return { values };
+}
+
+function optionOf(option: ToolOption, text: string): string | boolean | number | null {
+  switch (option.type) {
+    case 'boolean':
+      return text === 'true' ? true : text === 'false' ? false : null;
+    case 'number':
+      return /^\d{1,6}$/.test(text) ? Number(text) : null;
+    case 'select':
+      return option.choices?.some((c) => c.value === text) ? text : null;
+    default:
+      return text;
+  }
+}
+
+/** The options that are not as the tool opens, for its link. */
+export function changedOptions(tool: ToolDescriptor, values: Record<string, string | boolean | number>): Record<string, string> {
+  return Object.fromEntries((tool.options ?? []).filter((o) => values[o.key] !== o.default && String(values[o.key]) !== '').map((o) => [o.key, String(values[o.key])]));
+}
+
 /** The JWT tab's verdict once a key is given: valid and when it expires, or what is wrong. */
 function jwtSummary(result: Record<string, unknown>): ToolSummary | null {
   if (typeof result['valid'] !== 'boolean') return null;

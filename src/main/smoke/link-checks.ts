@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import path from 'node:path';
-import type { MockServerSummary, WorkspaceInfo } from '@quiver/core';
+import { formatDeepLink, parseDeepLink, type MockServerSummary, type WorkspaceInfo } from '@quiver/core';
 import { makeRepo, useGh } from './parts/git/kit';
 import { outcomeOf, scratchProject, until, type SmokeContext, type UiContext } from './part';
 
@@ -10,6 +10,48 @@ import { outcomeOf, scratchProject, until, type SmokeContext, type UiContext } f
 // database, the Grafana and the broker of those items are one server here that counts who connects: a link never may.
 
 const REPO = 'github.com/smoke/links';
+const LOGS_RANGE = '24h';
+
+/** What a link opens, apart from the order of its parameters. */
+function meaning(url: unknown): string {
+  try {
+    const { params, ...rest } = parseDeepLink(String(url));
+    return JSON.stringify([rest, Object.entries(params).sort(([a], [b]) => (a < b ? -1 : 1))]);
+  } catch {
+    return '';
+  }
+}
+
+/** The pane on screen of a kind of tab. */
+export const linkedPane = (type: string) => `document.querySelector('[data-tab-type="${type}"]:not(.hidden)')`;
+
+/**
+ * For the part of a module: open a link in the shared workspace whose tab waits, check that it does, and press Load.
+ * `quiet` answers whether nothing has been asked of a server yet.
+ */
+export async function loadLinked(t: SmokeContext, u: UiContext, target: string, id: string | undefined, params: Record<string, string>, quiet?: () => boolean | Promise<boolean>): Promise<boolean> {
+  t.host.openLink(formatDeepLink({ target, id, params, workspace: t.ws.id }));
+  const load = `${linkedPane(target)}?.querySelector('[data-testid=held-load]')`;
+  const waits = await u.see(`!!${load}`);
+  await u.pause(200);
+  const untouched = quiet ? await quiet() : true;
+  await u.js(`${load}?.click()`);
+  return waits && untouched && (await u.see(`!!${linkedPane(target)} && !${load}`));
+}
+
+/** For the part of a module: what the window says about links it must not open, each closed again. */
+export async function refusedLinks(t: SmokeContext, u: UiContext, links: { target: string; id?: string; params: Record<string, string> }[]): Promise<string[]> {
+  const message = `document.querySelector('[data-testid=dialog-message]')?.textContent`;
+  const answers: string[] = [];
+  for (const link of links) {
+    t.host.openLink(formatDeepLink({ ...link, workspace: t.ws.id }));
+    await u.see(`!!${message}`);
+    answers.push(String(await u.js(message)));
+    await u.js(`document.querySelector('[data-testid=dialog-ok]')?.click()`);
+    await u.see(`${message} === undefined`);
+  }
+  return answers;
+}
 
 /** Commands: the window takes a link once, and agents get neither the link nor the search for a repository's folders. */
 export async function linkHostChecks(t: SmokeContext): Promise<void> {
@@ -36,6 +78,7 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     const repo = await makeRepo(project.folder, { 'src (a)/b.txt': 'one\n' });
     await fs.appendFile(repo.config, `[remote "origin"]\n\turl = git@github.com:Smoke/Links.git\n`);
     const head = await repo.hash('HEAD');
+    await fs.writeFile(path.join(project.folder, '.env'), 'NAME=value\n');
 
     const opened = await project.reopen();
     const save = async (id: string, input: unknown) => (await run<{ id: string }>(id, input, opened.id)).id;
@@ -53,6 +96,9 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
       queues: await save('queues.connection.save', { connection: { name: 'link queue', kind: 'memory' } }),
       kafka: await save('queues.connection.save', { connection: { name: 'link kafka', kind: 'kafka', brokers: [`127.0.0.1:${port}`] } }),
       task: await save('runner.task.save', { task: { name: 'link task', command: 'echo started' } }),
+      metabase: await save('metabase.connection.save', { connection: { name: 'link metabase', url: `http://127.0.0.1:${port}` } }),
+      logs: await save('logs.connection.save', { connection: { name: 'link logs', kind: 'victorialogs', url: `http://127.0.0.1:${port}` } }),
+      secrets: await save('env.secrets.create', { name: 'link secrets' }),
       script: await save('runner.script.save', { script: { name: 'link script', language: 'javascript', code: '1' } }),
     };
     // A tab from last time, which must still be there after the link opened its own.
@@ -150,22 +196,62 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
       ['git.prs', 'Pull requests', '?filter=mine'],
       ['git.blame', `b.txt (blame @ ${head.slice(0, 7)})`, `?path=src%20%28a%29/b.txt&ref=${head}`],
       ['git.diff', 'b.txt', `?commit=${head}&path=src%20%28a%29/b.txt`],
+      // What a tab is narrowed to and filled in with comes along, and none of it is run or sent.
+      ['api.request', 'link request', `${items.request}?section=headers`],
+      ['api.request', 'Quick request', `?url=${encodeURIComponent(`http://127.0.0.1:${port}/items?q=a&n=1`)}`],
+      ['api.graphql.schema', 'Schema: link request', `${items.request}?type=Query&search=Qu`],
+      ['api.history', 'Request history', '?search=items&method=GET&status=2xx'],
+      ['api.cookies', 'Cookie jar', '?filter=example.com'],
+      ['api.certificates', 'Client certificates', ''],
+      ['api.run', 'Run: link collection', collection],
+      ['api.diff', 'Compare: link request', items.request],
+      ['db.table', 'orders', `${items.db}?table=orders&where=company_id%20%3D%2055&sort=id&order=desc`],
+      ['db.table', 'orders', `${items.db}?table=orders&view=structure`],
+      ['db.query', 'select 1', `?connection=${items.db}&sql=select%201%0Afrom%20orders`],
+      ['db.redis', 'link grafana keys', `${items.grafana}?pattern=user%3A*`],
+      ['db.search', 'Schema search', '?query=email'],
+      ['db.history', 'Query history', `?search=orders&connection=${items.db}&outcome=failed`],
+      ['metabase.connection', 'link metabase', items.metabase],
+      ['metabase.question', 'Question 7', `${items.metabase}?question=7&values=company%3D55`],
+      ['metabase.table', 'Table 3', `${items.metabase}?database=1&table=3&sort=4&order=desc&page=2`],
+      ['metabase.query', 'Metabase query', `${items.metabase}?database=1&sql=select%201`],
+      ['logs.connection', 'link logs', `${items.logs}?query=payment&range=${LOGS_RANGE}`],
+      ['mock.server', 'link mock', `${items.mock}?view=requests&filter=one`],
+      ['realtime.connection', 'link socket', `${items.realtime}?view=messages&filter=ping`],
+      ['queues.destination', 'payments', `${items.kafka}?destination=payments&view=messages&from=earliest&limit=100&partition=2`],
+      ['git.history', 'History', `?commit=${head}`],
+      ['git.branches', 'Branches', '?filter=main'],
+      ['git.pr', '#12', '12?view=files'],
+      ['env.file', '.env', '?path=.env&view=text'],
+      ['env.secrets', 'link secrets', items.secrets],
+      ['mcp.recorder', 'Call recorder', '?filter=db_&failed=1'],
+      ['tools.tool', 'Base64 encode', 'base64-encode?input=one%0Atwo&options=urlSafe%3Dtrue'],
+      ['tools.tool', 'DNS lookup', 'dns?input=example.com&options=server%3D127.0.0.1%26types%3DMX'],
+      ['tools.tool', 'Network scanner', 'netscan?input=192.168.77.0/30&options=ports%3D22'],
+      ['shell.settings', 'Settings', '?section=network'],
+      ['shell.agents', 'Agent activity', ''],
     ];
     await js(`navigator.clipboard.writeText = async (text) => { window.__copied = text; }; undefined`);
     const wrong: unknown[] = [];
     for (const [type, title, rest] of kinds) {
       const [item, query] = rest.split('?');
-      const url = `quiver://open/${type}${item ? `/${item}` : ''}?repo=${REPO}${query ? `&${query}` : ''}`;
+      // What belongs to the app and not to a project has a link without one.
+      const own = /^(tools|shell)\./.test(type) ? '' : `repo=${REPO}`;
+      const url = `quiver://open/${type}${item ? `/${item}` : ''}?${[own, query].filter(Boolean).join('&')}`.replace(/\?$/, '');
+      const selected = `document.querySelector('[data-testid=tab][aria-selected=true]')?.getAttribute('data-drag-id')`;
+      const from = await js(selected);
       await js(`window.__copied = null; undefined`);
       host.openLink(url);
-      const tab = `document.querySelector('[data-testid=tab][data-title=${JSON.stringify(title)}]')`;
+      const tab = `document.querySelector('[data-testid=tab][aria-selected=true][data-title=${JSON.stringify(title)}]')`;
       // The view is a chunk of its own, and until it is there the tab cannot say what it shows.
-      const there = await see(`!!${tab} && ${shown(type)} && !document.querySelector('[data-tab-type="${type}"]:not(.hidden) [data-testid=view-loading]')`);
+      const there = await see(`${selected} !== ${JSON.stringify(from)} && !!${tab} && ${shown(type)} && !document.querySelector('[data-tab-type="${type}"]:not(.hidden) [data-testid=view-loading]')`);
+      // The strip scrolls to the tab, and a scroll closes a menu.
+      await u.wait(100);
       if (there) await js(`(() => { const r = ${tab}.getBoundingClientRect(); ${tab}.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 10, clientY: r.top + 10 })); })()`);
       const offered = there && (await see(`!!document.querySelector('[data-testid=copy-link]')`));
       if (offered && type === 'git.diff') await shot('28c-link-copy-dark');
       if (offered) await js(`document.querySelector('[data-testid=copy-link]').click()`);
-      const copied = offered && (await see(`window.__copied === ${JSON.stringify(url)}`));
+      const copied = offered && (await see(`!!window.__copied`)) && meaning(await js(`window.__copied`)) === meaning(url);
       if (!copied) wrong.push({ url, there, offered, copied: await js(`window.__copied`), tabs: await tabs() });
     }
     await js(`delete navigator.clipboard.writeText; delete window.__copied; undefined`);
@@ -253,16 +339,28 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     // What cannot be opened says why, and opens nothing.
     const before = await tabs();
     const answers: string[] = [];
-    for (const url of ['quiver://open/git.prs?repo=github.com/nobody/nothing', link('mock.server/gone'), link(`mock.server/${items.mock}?view=elsewhere`), link('git.blame?path=--output'), link('shell.settings'), 'quiver://run/runner.task/1', link('git.pr/twelve'), link('git.prs/1')]) {
+    // A link may only read, so one that would leave a write, or a secret of this machine, one click away is not opened.
+    const refusals: [rest: string, why: string][] = [
+      [`db.query?connection=${items.db}&sql=delete%20from%20orders`, 'may only read'],
+      [`db.query?connection=${items.db}&sql=select%20%27%7B%7Btoken%7D%7D%27`, '{{variables}}'],
+      [`db.table/${items.db}?table=orders&where=1%3D1%3B%20drop%20table%20orders`, 'filter of this link'],
+      [`metabase.query/${items.metabase}?sql=update%20orders%20set%20a%3D1`, 'may only read'],
+      ['api.request?url=https%3A%2F%2Fexample.com&method=POST', 'get or head'],
+      ['api.request?url=https%3A%2F%2Fexample.com%2F%7B%7Btoken%7D%7D', '{{variables}}'],
+      ['env.file?path=../outside/.env', 'no env file'],
+      ['tools.tool/jwt?input=abc', 'token'],
+      ['teleport.kube?proxy=elsewhere.example.com&cluster=prod', 'does not know'],
+    ];
+    for (const url of ['quiver://open/git.prs?repo=github.com/nobody/nothing', link('mock.server/gone'), link(`mock.server/${items.mock}?view=elsewhere`), link('git.blame?path=--output'), link('shell.nothing'), 'quiver://run/runner.task/1', link('git.pr/twelve'), link('git.prs/1'), ...refusals.map(([rest]) => link(rest))]) {
       host.openLink(url);
       await see(`!!${message}`);
       answers.push(String(await js(message)));
       await js(`document.querySelector('[data-testid=dialog-ok]').click()`);
       await see(`${message} === undefined`);
     }
-    const expected = ['github.com/nobody/nothing', 'not found', '"view"', '"path"', 'shell.settings', 'quiver://open/', 'number of a pull request', 'where there is none'];
+    const expected = ['github.com/nobody/nothing', 'not found', '"view"', '"path"', 'shell.nothing', 'quiver://open/', 'number of a pull request', 'where there is none', ...refusals.map(([, why]) => why)];
     const said = answers.every((a, i) => a.toLowerCase().includes(expected[i]!));
-    check('ui: a link for an unknown project, a missing item, a wrong parameter, an unknown target or another verb says so and opens nothing', said && JSON.stringify(await tabs()) === JSON.stringify(before), { answers });
+    check('ui: a link for an unknown project, a missing item, a wrong parameter, an unknown target or another verb says so and opens nothing, and so does one with SQL, a filter or a request that writes, a variable, a file outside the project or a token', said && JSON.stringify(await tabs()) === JSON.stringify(before), { answers });
   } finally {
     restoreGh();
     server.close();

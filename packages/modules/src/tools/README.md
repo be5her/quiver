@@ -49,6 +49,8 @@ The Network scanner tab finds the machines on a private network and the TCP port
 
 A target has to be all in one private block (10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10, 127/8) and hold at most 4096 addresses (a /20), checked before anything is sent (`parseScanTarget` in `packages/core/src/net-scan.ts`). Public addresses are refused: they belong to someone else. On Windows `ping` and `arp` run by their full path under System32, so a file of that name in the current folder is never started.
 
+**Copy link** of a tool's tab gives a `quiver://` link with its input and the options that were changed ([links](../../../../docs/links.md)); it names no project. The converters show their result at once, as while typing. A DNS lookup and a network scan are filled in and wait for their button. A link never carries a JWT or a key, nor what the random string tool made.
+
 ## Agents
 
 Apart from the ones named here, every tool is a pure conversion of its input and is allowed, `tools_jwt_verify` and `tools_qr_encode` included. `tools_dns_lookup` is allowed too: it only reads, sends DNS queries to the resolver named in the call (or the system's) and nothing else. `tools_netscan_interfaces` and `tools_netscan_cancel` are allowed too, but `tools_netscan_run` is gated: it sends traffic to every machine in the target, which a security system on the network may notice.

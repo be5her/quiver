@@ -1,4 +1,4 @@
-import { Component, DestroyRef, computed, effect, inject, signal, untracked } from '@angular/core';
+import { Component, DestroyRef, computed, effect, inject, model, signal, untracked } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import { DEFAULT_SCAN_PORTS, parsePorts, sortByAddress, toErrorPayload, type NetScanHost, type NetScanSubnet } from '@quiver/core';
 import { Badge, Button, HostBridge, Input, invokeResource, injectHostEvent } from '@quiver/ui';
@@ -98,7 +98,8 @@ export class NetScan {
   private readonly host = inject(HostBridge);
 
   protected readonly subnets = invokeResource<NetScanSubnet[]>('tools.netscan.interfaces', () => ({}), { workspaceId: null });
-  protected readonly scanForm = form(signal({ target: '', ports: DEFAULT_SCAN_PORTS.join(', ') }));
+  readonly range = model({ target: '', ports: DEFAULT_SCAN_PORTS.join(', ') });
+  protected readonly scanForm = form(this.range);
   protected readonly running = signal(false);
   protected readonly error = signal<string | null>(null);
   protected readonly result = signal<NetScanResult | null>(null);

@@ -4,6 +4,7 @@ import {
   METABASE_FILTER_OPS,
   METABASE_UNARY_OPS,
   type DbQueryResult,
+  type MetabaseConnectionSummary,
   type MetabaseDatabase,
   type MetabaseField,
   type MetabaseFilterOp,
@@ -11,26 +12,17 @@ import {
   type MetabaseTableFilter,
   type MetabaseTableOrder,
 } from '@quiver/core';
-import { Button, Icon, IconButton, Input, Select, Spinner, TabsState, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, HeldNotice, Icon, IconButton, Input, Select, Spinner, TabsState, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { ChevronLeft, ChevronRight, Plus, RefreshCw, SquareTerminal, Table2, X } from 'lucide';
 import { formatCount, formatDuration } from '../../db/ui/db-format';
 import { ResultGrid, type FilterBy, type GridSort } from '../../db/ui/result-grid';
 import { MetabaseExportMenu, type MetabaseExportSource } from './export-menu';
 import { MetabaseActions } from './metabase-actions';
 import { MetabaseError } from './metabase-error';
-import { selectFromTable } from './metabase-format';
+import { TABLE_LIMIT, selectFromTable, type TableTabState } from './metabase-format';
 
 const PAGE_SIZES = [50, 100, 500, 1000] as const;
-const DEFAULT_LIMIT = 100;
 const NUMERIC_TYPES = new Set(['type/Integer', 'type/BigInteger', 'type/Float', 'type/Decimal', 'type/Number']);
-
-/** What the tab keeps in `data.state`, so the view comes back as it was; the rows are fetched again. */
-interface TableTabState {
-  filters: MetabaseTableFilter[];
-  orderBy: MetabaseTableOrder | null;
-  page: number;
-  limit: number;
-}
 
 function isNumeric(field: MetabaseField | undefined): boolean {
   return !!field && NUMERIC_TYPES.has(field.baseType);
@@ -43,7 +35,7 @@ function isNumeric(field: MetabaseField | undefined): boolean {
  */
 @Component({
   selector: 'q-mb-table-tab',
-  imports: [Button, Icon, IconButton, Input, MetabaseError, MetabaseExportMenu, ResultGrid, Select, Spinner],
+  imports: [Button, HeldNotice, Icon, IconButton, Input, MetabaseError, MetabaseExportMenu, ResultGrid, Select, Spinner],
   template: `
     <div class="flex items-center gap-2 px-3 h-10 border-b border-edge shrink-0">
       <svg [qIcon]="icons.Table2" class="size-4 text-accent shrink-0"></svg>
@@ -72,6 +64,9 @@ function isNumeric(field: MetabaseField | undefined): boolean {
       </button>
       <button qIconButton label="Refresh" size="sm" data-testid="mb-table-reload" (click)="reload()"><svg [qIcon]="icons.RefreshCw" class="size-3.5"></svg></button>
     </div>
+    @if (held()) {
+      <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Quiver has not asked {{ connection.value()?.name ?? 'Metabase' }} for this table yet.</q-held-notice>
+    }
     <div class="flex items-center gap-2 px-3 py-1.5 border-b border-edge shrink-0 flex-wrap text-xs" data-testid="mb-filters">
       <select qSelect class="h-7 text-xs max-w-48" aria-label="Filter field" data-testid="mb-filter-field" [disabled]="!fields().length" (change)="pickField($event)">
         @for (f of fields(); track f.id) {
@@ -128,7 +123,7 @@ function isNumeric(field: MetabaseField | undefined): boolean {
         @if (rows.isLoading()) {
           <div class="absolute inset-0 flex items-center justify-center bg-canvas/40" data-testid="mb-table-loading"><svg qSpinner></svg></div>
         }
-      } @else {
+      } @else if (!held()) {
         <div class="flex items-center justify-center h-full"><svg qSpinner></svg></div>
       }
     </div>
@@ -170,7 +165,7 @@ export class MetabaseTableTab implements TabComponent {
   protected readonly filters = linkedSignal<string, MetabaseTableFilter[]>({ source: this.restored, computation: () => this.stored().filters ?? [] });
   protected readonly orderBy = linkedSignal<string, MetabaseTableOrder | null>({ source: this.restored, computation: () => this.stored().orderBy ?? null });
   protected readonly page = linkedSignal<string, number>({ source: this.restored, computation: () => Math.max(1, Math.floor(this.stored().page ?? 1)) });
-  protected readonly limit = linkedSignal<string, number>({ source: this.restored, computation: () => this.stored().limit ?? DEFAULT_LIMIT });
+  protected readonly limit = linkedSignal<string, number>({ source: this.restored, computation: () => this.stored().limit ?? TABLE_LIMIT });
   /** The usual sizes, plus a restored one that is not among them. */
   protected readonly pageSizes = computed(() => {
     const sizes: number[] = [...PAGE_SIZES];
@@ -178,9 +173,12 @@ export class MetabaseTableTab implements TabComponent {
     return sizes.sort((a, b) => a - b);
   });
 
-  private readonly databases = invokeResource<MetabaseDatabase[]>('metabase.databases', () => ({ connectionId: this.connectionId() }));
+  /** Opened by a link and not loaded yet: Metabase is asked nothing. */
+  protected readonly held = computed(() => this.tab().held === true);
+  protected readonly connection = invokeResource<MetabaseConnectionSummary>('metabase.connection.get', () => ({ id: this.connectionId() }), { refreshOn: ['metabase-connections'] });
+  private readonly databases = invokeResource<MetabaseDatabase[]>('metabase.databases', () => ({ connectionId: this.connectionId() }), { enabled: () => !this.held() });
   private readonly tables = invokeResource<MetabaseTable[]>('metabase.tables', () => ({ connectionId: this.connectionId(), databaseId: this.databaseId() }), {
-    enabled: () => Number.isFinite(this.databaseId()),
+    enabled: () => !this.held() && Number.isFinite(this.databaseId()),
   });
   protected readonly database = computed(() => this.databases.value()?.find((d) => d.id === this.databaseId()) ?? null);
   protected readonly table = computed(() => this.tables.value()?.find((t) => t.id === this.tableId()) ?? null);
@@ -202,7 +200,7 @@ export class MetabaseTableTab implements TabComponent {
       ...(this.orderBy() ? { orderBy: this.orderBy() } : {}),
       filters: this.filters(),
     }),
-    { enabled: () => !!this.connectionId() && Number.isFinite(this.databaseId()) && Number.isFinite(this.tableId()) },
+    { enabled: () => !this.held() && !!this.connectionId() && Number.isFinite(this.databaseId()) && Number.isFinite(this.tableId()) },
   );
   /** The rows' error, or the table list's when the rows have none to show. */
   protected readonly error = computed(() => this.rows.error() ?? (this.rows.value() ? null : this.tables.error()));
@@ -247,6 +245,12 @@ export class MetabaseTableTab implements TabComponent {
         const tab = this.tab();
         if (JSON.stringify(tab.data?.['state']) !== JSON.stringify(state)) this.tabs.updateTab(this.scope(), tab.id, { data: { ...tab.data, state } });
       });
+    });
+    // A link names the table by its number only.
+    effect(() => {
+      const name = this.table()?.name;
+      const tab = this.tab();
+      if (name && tab.data?.['name'] !== name) untracked(() => this.tabs.updateTab(this.scope(), tab.id, { title: name, data: { ...tab.data, name } }));
     });
   }
 

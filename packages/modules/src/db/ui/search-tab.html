@@ -9,6 +9,9 @@
     <span class="text-xs text-muted">{{ total() }} match{{ total() === 1 ? '' : 'es' }}</span>
   }
 </div>
+@if (held()) {
+  <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Load searches every SQL connection of this project, which connects to them.</q-held-notice>
+}
 <div class="flex-1 min-h-0 overflow-auto text-sm">
   @if (results.error(); as error) {
     <p class="p-3 text-xs text-danger">{{ error.message }}</p>
@@ -34,7 +37,8 @@
       </div>
     }
   } @empty {
-    @if (!results.isLoading() && query().trim() && !results.error()) {
+    @if (held()) {
+    } @else if (!results.isLoading() && query().trim() && !results.error()) {
       <q-empty-state title="No tables or columns match" hint="Every database of every SQL connection was searched by name." />
     } @else if (!query().trim()) {
       <q-empty-state title="Search the schema" hint="Type part of a table or column name. Every database of every MySQL, PostgreSQL and SQLite connection of this workspace is searched." />

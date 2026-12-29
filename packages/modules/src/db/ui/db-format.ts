@@ -69,3 +69,9 @@ export function tabDatabase(kind: DbKind, database: string | null): string | nul
 export function redisQuote(arg: string): string {
   return /[\s"'\\]/.test(arg) || arg === '' ? `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : arg;
 }
+
+/** What the tab of a table shows. */
+export const TABLE_VIEWS = ['data', 'structure'] as const;
+
+/** Which runs the query history lists, besides all of them. */
+export const HISTORY_OUTCOMES = ['ok', 'failed'] as const;

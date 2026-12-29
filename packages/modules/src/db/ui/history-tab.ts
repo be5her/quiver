@@ -1,10 +1,10 @@
-import { Component, computed, inject, input, signal } from '@angular/core';
+import { Component, computed, inject, input } from '@angular/core';
 import { DB_CONNECTION_ORDER_KEY, type DbHistoryEntry } from '@quiver/core';
-import { Autofocus, Button, EmptyState, Icon, IconButton, Input, Select, Spinner, Toasts, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Autofocus, Button, EmptyState, Icon, IconButton, Input, Select, Spinner, Toasts, injectTabLink, invokeResource, tabChoice, tabSignal, tabText, type Tab, type TabComponent } from '@quiver/ui';
 import { Copy, Play, Save, Search, Trash2 } from 'lucide';
 import { DbConnectionOrder } from './connection-order';
 import { DbActions, type DbConnectionRow } from './db-actions';
-import { firstLine, formatAgo, formatCount, formatDuration } from './db-format';
+import { HISTORY_OUTCOMES, firstLine, formatAgo, formatCount, formatDuration } from './db-format';
 
 const LIMIT = 500;
 
@@ -24,9 +24,9 @@ export class HistoryTab implements TabComponent {
   readonly scope = input.required<string>();
 
   protected readonly icons = { Copy, Play, Save, Search, Trash2 };
-  protected readonly search = signal('');
-  protected readonly connectionId = signal('');
-  protected readonly outcome = signal<'all' | 'ok' | 'failed'>('all');
+  protected readonly search = tabSignal(this.tab, tabText('search'));
+  protected readonly connectionId = tabSignal(this.tab, tabText('connection'));
+  protected readonly outcome = tabSignal(this.tab, tabChoice('outcome', ['all', ...HISTORY_OUTCOMES], 'all'));
   protected readonly firstLine = firstLine;
   protected readonly formatAgo = formatAgo;
   protected readonly formatDuration = formatDuration;
@@ -48,6 +48,10 @@ export class HistoryTab implements TabComponent {
     const n = this.entries.value()?.length ?? 0;
     return n >= LIMIT ? `latest ${formatCount(LIMIT)}` : `${formatCount(n)} quer${n === 1 ? 'y' : 'ies'}`;
   });
+
+  constructor() {
+    injectTabLink(this.tab, () => ({ search: this.search().trim(), connection: this.connectionId(), outcome: this.outcome() === 'all' ? undefined : this.outcome() }));
+  }
 
   protected typed(event: Event): void {
     this.search.set((event.target as HTMLInputElement).value);

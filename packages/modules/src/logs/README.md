@@ -26,6 +26,8 @@ There is no session, so `logs.session` checks the server instead (field names ov
 
 **The view.** The query line takes LogsQL, and Enter runs it. The range is the last 5 minutes to 7 days, and the limit is 100 to 5000 entries. Each run resolves the range once, so the entries, the histogram and the chips describe the same span. Level chips count each level with the other filters applied and toggle that level. "+ Filter" lists the fields in range, then a field's most common values with counts, and keeps or leaves out the one you pick. Clicking an entry shows its message (indented when it is JSON, with numbers kept as written so a 64-bit id is not rounded) and its fields, each with keep and leave-out buttons. Chips flip between keeping and leaving out when clicked. Follow asks every 5 seconds for entries newer than the newest one on screen and puts them on top, keeping up to 5000. It looks five minutes past this machine's clock, so a server whose clock runs ahead still shows up, and an entry stamped in the future does not end the next poll's range before it starts. The query, filters, range and limit are kept in the tab, so they come back with it. Each query is recorded in the workspace history under `.quiver/local` with its filters, range and count or error.
 
+**Copy link** in a connection's menu and of its tab gives a `quiver://` link to it, the tab's with the search, the filters, the range and the limit ([links](../../../../docs/links.md)). The range counts back from when it is opened. Opened by a link, the tab shows the query and asks nothing until **Load**.
+
 ## Agents
 
 An error a VictoriaLogs server answered with (returned inside `logs_connection_test` and the session state too) has the connection's password or token, as it is and in the Basic auth header's base64 form, and URL credentials scrubbed where it is built, so no caller gets them.
@@ -71,6 +73,7 @@ In the UI, the checks cover:
 - a connection opened from the sidebar: its entries newest first, the level chips and the histogram total
 - a level chip and leaving out a value of an entry narrowing the query, and follow mode bringing in a new entry that matches
 - the direct connection's entries, and its setup with Test and a stored token that is not shown
+- a link to a search, which asks nothing until Load and then shows the entries it finds
 
 The smoke checks are in [`src/main/smoke/parts/logs.ts`](../../../../src/main/smoke/parts/logs.ts); `npm run smoke -- logs` runs them alone, with `--shots` for the UI checks. Composing LogsQL, the range a followed view asks for, tenant headers, error texts and files from before connections had a `kind` are unit-tested in `packages/core/src/models/logs.test.ts`.
 

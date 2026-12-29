@@ -18,7 +18,7 @@ The recorder is for looking at calls in full while you choose to. Always on besi
 
 The agent is the client's name and version from the MCP handshake (`claude-code 2.1.0`). The server keeps no sessions, so on `initialize` it hands the client an `Mcp-Session-Id` that carries that name, and clients send it back with every later request; a client that sends none is named after its `User-Agent`.
 
-**Copy link** of a server's tab gives a `quiver://` link to it on the view shown ([links](../../../../docs/links.md)). Opening one never connects, so it never starts a server's command.
+**Copy link** of a server's tab gives a `quiver://` link to it on the view shown, and of the call recorder to the recorder as filtered, which shows whoever opens it their own calls ([links](../../../../docs/links.md)). Opening one never connects, so it never starts a server's command, and never starts a recording.
 
 ## Agents
 

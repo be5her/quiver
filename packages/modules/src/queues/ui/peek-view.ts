@@ -1,10 +1,10 @@
-import { Component, computed, input, output, signal, untracked } from '@angular/core';
+import { Component, computed, input, model, output, signal, untracked } from '@angular/core';
 import type { QueueDestination, QueueKind, QueueMessage } from '@quiver/core';
 import { Button, Icon, Select, invokeResource } from '@quiver/ui';
 import { Eye, RefreshCw, TriangleAlert } from 'lucide';
 import { QueuesMessageList } from './message-list';
 import { concernsDestination, injectQueuesChanged } from './queues-events';
-import { peeksFreely } from './queues-format';
+import { PEEK_LIMIT, PEEK_LIMITS, peeksFreely } from './queues-format';
 
 interface PeekInput {
   connectionId: string;
@@ -13,8 +13,6 @@ interface PeekInput {
   from: 'latest' | 'earliest';
   partition?: number;
 }
-
-const LIMITS = [10, 50, 100, 200, 500];
 
 /** Messages read without consuming them: the newest or the oldest, how many, and on a topic one partition or all. */
 @Component({
@@ -70,10 +68,10 @@ export class QueuesPeekView {
   readonly produceAgain = output<QueueMessage>();
 
   protected readonly icons = { Eye, RefreshCw, TriangleAlert };
-  protected readonly limits = LIMITS;
-  protected readonly limit = signal(50);
-  protected readonly from = signal<'latest' | 'earliest'>('latest');
-  protected readonly partition = signal<number | undefined>(undefined);
+  protected readonly limits = PEEK_LIMITS;
+  readonly limit = model(PEEK_LIMIT);
+  readonly from = model<'latest' | 'earliest'>('latest');
+  readonly partition = model<number | undefined>(undefined);
   /** Kafka and the memory broker read on open, on every setting and after each change made here to this destination. */
   private readonly free = computed(() => peeksFreely(this.kind()));
   /** SQS and RabbitMQ peek only on a click, with the settings of that click: their peeks leave a mark on the messages. */

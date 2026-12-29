@@ -1,4 +1,4 @@
-import type { DbQueryResult, LogsSession, MetabaseConnectionSummary, MetabaseParameter, MetabaseSession, MetabaseTable } from '@quiver/core';
+import type { DbQueryResult, LogsSession, MetabaseConnectionSummary, MetabaseParameter, MetabaseSession, MetabaseTable, MetabaseTableFilter, MetabaseTableOrder } from '@quiver/core';
 import type { SQLNamespace } from '@quiver/ui';
 import { sessionDot, sessionLabel } from '../../logs/ui/logs-format';
 
@@ -75,4 +75,15 @@ export function parameterValue(param: MetabaseParameter, text: string): unknown 
     return Number.isFinite(n) ? n : text;
   }
   return text;
+}
+
+/** Rows a table's page has until another size is picked. */
+export const TABLE_LIMIT = 100;
+
+/** What the tab of a table keeps in `data.state`, so the view comes back as it was; the rows are fetched again. */
+export interface TableTabState {
+  filters: MetabaseTableFilter[];
+  orderBy: MetabaseTableOrder | null;
+  page: number;
+  limit: number;
 }

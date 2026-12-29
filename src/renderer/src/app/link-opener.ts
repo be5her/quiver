@@ -1,9 +1,9 @@
 import { Injector, Service, effect, inject, runInInjectionContext, untracked } from '@angular/core';
 import { QuiverError, parseDeepLink, toErrorPayload, type DeepLink, type RecentWorkspace, type WorkspaceInfo } from '@quiver/core';
-import { AppState, DeepLinks, Dialogs, HostBridge, type LinkTarget } from '@quiver/ui';
-import { z } from 'zod';
+import { AppState, DeepLinks, Dialogs, HostBridge, LinkItemIdSchema, checkLinkPart, readLinkParams, type LinkTarget } from '@quiver/ui';
 import { moduleById, modules, preload, tabLoader } from './modules';
 import { ShellPersistence } from './persistence';
+import { shellLinks } from './shell-links';
 
 /** The folders `git.repo.find` found for a repository. */
 interface RepoFolders {
@@ -15,9 +15,6 @@ interface RepoFolders {
 
 /** The user said no, or went elsewhere meanwhile: the link is dropped without a word. */
 class Dropped extends Error {}
-
-/** The id of a saved item, which is the name of its file. Anything else is not looked up, nor repeated in a message. */
-const ItemIdSchema = z.string().regex(/^[\w.-]{1,128}$/, 'it is not the id of an item');
 
 /**
  * Opens the `quiver://` links the system hands to Quiver: reads the link, finds the workspace it is for, waits for its
@@ -41,7 +38,7 @@ export class LinkOpener {
 
   /** Register what the modules' links open; returns the function that takes them out. */
   register(): () => void {
-    const targets = runInInjectionContext(this.injector, () => modules.map((m) => m.links?.() ?? {}));
+    const targets = runInInjectionContext(this.injector, () => [shellLinks(), ...modules.map((m) => m.links?.() ?? {})]);
     return this.links.register(Object.assign({}, ...targets) as Record<string, LinkTarget>);
   }
 
@@ -81,10 +78,10 @@ export class LinkOpener {
       const link = parseDeepLink(url);
       const target = this.links.target(link.target);
       if (!target) throw new QuiverError('NOT_FOUND', `This Quiver does not know how to open "${link.target}". A newer version may.`);
-      if (target.item !== (link.id !== null)) throw new QuiverError('INVALID_INPUT', target.item ? 'The link does not say which item to open.' : 'The link names an item where there is none.');
+      if (target.item !== 'optional' && target.item !== (link.id !== null)) throw new QuiverError('INVALID_INPUT', target.item ? 'The link does not say which item to open.' : 'The link names an item where there is none.');
       // All that can be wrong with the link itself is known before anything on screen changes.
-      if (link.id !== null) checked(target.id ?? ItemIdSchema, link.id, 'Its id');
-      const params = target.params ? checked(target.params, link.params, 'Its parameter') : {};
+      if (link.id !== null) checkLinkPart(target.id ?? LinkItemIdSchema, link.id, 'Its id');
+      const params = readLinkParams(target, link.params);
       // Start loading the local JS chunks for the tab (and sidebar when it will switch) while IPC or a question runs.
       const loader = tabLoader(link.target);
       if (loader) void preload(loader);
@@ -92,12 +89,13 @@ export class LinkOpener {
         const mod = moduleById(link.target.split('.')[0]);
         if (mod) void preload(mod.sidebar);
       }
+      if (target.global) return await this.openHere(link, target, params);
       const { workspaceId, agreed } = await this.workspaceOf(link);
       // Only hydrate tabs in parallel with `target.find` when this workspace is already on screen or the user already
       // agreed to open it; never start reading another project's state before the user agrees.
       const mayHydrate = agreed || untracked(this.app.activeWorkspaceId) === workspaceId;
       const hydrating = mayHydrate ? this.persistence.ensureTabsHydrated(workspaceId) : null;
-      const item = link.id !== null && target.find ? await target.find(link.id, workspaceId) : { id: link.id ?? '' };
+      const item = target.find ? await target.find(link.id ?? '', workspaceId, params) : { id: link.id ?? '' };
       if (!agreed) await this.askToSwitch(workspaceId);
       // Hydrate the workspace's tabs before switching to it so the previous active tab is never mounted for a frame.
       const beforeSwitch = untracked(this.app.activeWorkspaceId);
@@ -114,6 +112,17 @@ export class LinkOpener {
       await this.dialogFree();
       await this.dialogs.notice({ title: 'The link could not be opened', message: toErrorPayload(err).message });
     }
+  }
+
+  /** What belongs to the app opens where the user is, also with no project open. */
+  private async openHere(link: DeepLink, target: LinkTarget, params: unknown): Promise<void> {
+    const workspaceId = untracked(this.app.activeWorkspaceId);
+    const item = target.find ? await target.find(link.id ?? '', workspaceId ?? '', params) : { id: link.id ?? '' };
+    if (workspaceId && !(await this.persistence.ensureTabsHydrated(workspaceId))) return;
+    if (untracked(this.app.activeWorkspaceId) !== workspaceId) return;
+    const mod = moduleById(link.target.split('.')[0]);
+    if (mod && !target.connects) this.app.setActiveModule(mod.id);
+    target.open(item, params);
   }
 
   /**
@@ -171,11 +180,4 @@ export class LinkOpener {
       );
     });
   }
-}
-
-function checked(schema: z.ZodType, value: unknown, what: string): unknown {
-  const result = schema.safeParse(value);
-  if (result.success) return result.data;
-  const { path, message } = result.error.issues[0];
-  throw new QuiverError('INVALID_INPUT', `${what}${path.length ? ` "${path.join('.')}"` : ''} is not right: ${message}`);
 }

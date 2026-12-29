@@ -1,8 +1,10 @@
 import { inject, untracked } from '@angular/core';
-import type { DbConnectionSummary, SavedQuery } from '@quiver/core';
-import { AppState, HostBridge, defineModuleUI, linkTarget, tabId } from '@quiver/ui';
+import { QuiverError, newId, linkFilterProblem, linkQueryProblem, type DbConnectionSummary, type SavedQuery } from '@quiver/core';
+import { AppState, DeepLinks, HostBridge, LinkItemIdSchema, defineModuleUI, linkTarget, linkText, tabId } from '@quiver/ui';
 import { Database } from 'lucide';
+import { z } from 'zod';
 import { DbActions } from './db-actions';
+import { HISTORY_OUTCOMES, TABLE_VIEWS, firstLine } from './db-format';
 
 export { DbActions } from './db-actions';
 export { DbError } from './db-error';
@@ -39,22 +41,94 @@ export const dbModuleUI = defineModuleUI({
   links: () => {
     const db = inject(DbActions);
     const host = inject(HostBridge);
+    const links = inject(DeepLinks);
+    const connection = (id: string, workspaceId: string) => host.invoke<DbConnectionSummary>('db.connection.get', { id }, workspaceId);
+    const refuse = (what: string, problem: string | null) => {
+      if (problem) throw new QuiverError('INVALID_INPUT', `${what} ${problem}.`);
+    };
     return {
       // The settings of the connection. Its Access section stays folded: it asks Grafana or Teleport what there is.
       'db.connection': linkTarget({
         item: true,
         connects: true,
-        find: (id, workspaceId) => host.invoke<DbConnectionSummary>('db.connection.get', { id }, workspaceId),
+        find: connection,
         open: (conn) => db.openConnectionTab(conn, true),
         ofTab: (data) => (tabId(data)?.id.startsWith('new-') ? null : tabId(data)),
       }),
-      // A saved query, by its id only: a link never carries SQL. The tab connects once the user loads or runs it.
+      // A saved query by its id, or a text on a connection, which may only read. It connects once the user loads or runs it.
       'db.query': linkTarget({
+        item: 'optional',
+        connects: true,
+        params: z.object({ connection: LinkItemIdSchema.optional(), database: z.string().optional(), sql: z.string().optional() }),
+        lines: ['sql'],
+        find: async (id, workspaceId, { connection: connectionId, sql }) => {
+          if (id) return { id, saved: await host.invoke<SavedQuery>('db.query.get', { id }, workspaceId) };
+          if (!connectionId || !sql) throw new QuiverError('INVALID_INPUT', 'The link names neither a saved query nor a query and its connection.');
+          refuse('The query of this link', linkQueryProblem((await connection(connectionId, workspaceId)).kind, sql));
+          return { id: '', saved: null };
+        },
+        open: ({ saved: query }, { connection: connectionId, database, sql }) => {
+          if (query) db.openQueryTab({ queryId: query.id, connectionId: query.connectionId, database: query.database, text: query.text, title: query.name, held: true });
+          else links.openTab({ type: 'db.query', title: firstLine(sql ?? '', 32), held: true, data: { id: newId(), connectionId, database: database ?? null, text: sql } });
+        },
+        ofTab: (data) => {
+          if (linkText(data['queryId'])) return { id: linkText(data['queryId']) };
+          const sql = linkText(data['text'])?.trim();
+          return sql && linkText(data['connectionId']) ? { params: { connection: linkText(data['connectionId']), database: linkText(data['database']), sql } } : null;
+        },
+      }),
+      // A table's rows, filtered and sorted, or its structure. The filter may only read, as an agent's.
+      'db.table': linkTarget({
         item: true,
         connects: true,
-        find: (id, workspaceId) => host.invoke<SavedQuery>('db.query.get', { id }, workspaceId),
-        open: (query) => db.openQueryTab({ queryId: query.id, connectionId: query.connectionId, database: query.database, text: query.text, title: query.name, held: true }),
-        ofTab: (data) => (typeof data['queryId'] === 'string' && data['queryId'] ? { id: data['queryId'] } : null),
+        params: z.object({
+          table: z.string().min(1),
+          database: z.string().optional(),
+          where: z.string().optional(),
+          sort: z.string().optional(),
+          order: z.enum(['asc', 'desc']).optional(),
+          view: z.enum(TABLE_VIEWS).optional(),
+        }),
+        find: async (id, workspaceId, { where }) => {
+          const conn = await connection(id, workspaceId);
+          if (conn.kind === 'redis') throw new QuiverError('INVALID_INPUT', `${conn.name} is a Redis connection, which has no tables.`);
+          if (where) refuse('The filter of this link', linkFilterProblem(conn.kind, where));
+          return conn;
+        },
+        open: (conn, { table, database, ...shown }) => links.openTab({ type: 'db.table', title: table, held: true, data: { ...db.tableData(conn.id, table, database ?? null), ...shown } }),
+        ofTab: (data) =>
+          linkText(data['connectionId']) && linkText(data['table'])
+            ? { id: linkText(data['connectionId']), params: { database: linkText(data['database']), table: linkText(data['table']), where: linkText(data['where']), sort: linkText(data['sort']), order: linkText(data['order']), view: linkText(data['view']) } }
+            : null,
+      }),
+      // The keys of a Redis connection that match a pattern, and one of them.
+      'db.redis': linkTarget({
+        item: true,
+        connects: true,
+        params: z.object({ pattern: z.string().optional(), key: z.string().optional() }),
+        find: async (id, workspaceId) => {
+          const conn = await connection(id, workspaceId);
+          if (conn.kind !== 'redis') throw new QuiverError('INVALID_INPUT', `${conn.name} is not a Redis connection.`);
+          return conn;
+        },
+        open: (conn, { pattern, key }) => links.openTab({ type: 'db.redis', title: `${conn.name} keys`, held: true, data: { id: conn.id, connectionId: conn.id, pattern, key } }),
+        ofTab: (data) => (linkText(data['connectionId']) ? { id: linkText(data['connectionId']), params: { pattern: linkText(data['pattern']), key: linkText(data['key']) } } : null),
+      }),
+      // Asks every SQL connection of the project, so it waits too.
+      'db.search': linkTarget({
+        item: false,
+        connects: true,
+        params: z.object({ query: z.string().optional() }),
+        open: (_item, { query }) => links.openTab({ type: 'db.search', title: 'Schema search', held: Boolean(query), data: { id: 'search', query } }),
+        ofTab: (data) => ({ params: { query: linkText(data['query']) } }),
+      }),
+      // What ran on this machine; nothing is asked of a database.
+      'db.history': linkTarget({
+        item: false,
+        connects: true,
+        params: z.object({ search: z.string().optional(), connection: LinkItemIdSchema.optional(), outcome: z.enum(HISTORY_OUTCOMES).optional() }),
+        open: (_item, shown) => links.openTab({ type: 'db.history', title: 'Query history', data: { id: 'history', ...shown } }),
+        ofTab: (data) => ({ params: { search: linkText(data['search']), connection: linkText(data['connection']), outcome: linkText(data['outcome']) } }),
       }),
     };
   },

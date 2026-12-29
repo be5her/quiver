@@ -1,4 +1,4 @@
-import { logLevelTone, prettyJson, type LogLevelTone, type LogsSession } from '@quiver/core';
+import { logLevelTone, prettyJson, type LogLevelTone, type LogsFilter, type LogsSession } from '@quiver/core';
 import type { CodeLanguage } from '@quiver/ui';
 
 const TONE_TEXT: Record<LogLevelTone, string> = {
@@ -88,3 +88,16 @@ export function formatMessage(text: string): { text: string; language: CodeLangu
 export function oneLine(text: string): string {
   return text.replace(/\s+/g, ' ').slice(0, 1000);
 }
+
+/** What the tab of a connection asks for; it lives in the tab's `data.state`, so it comes back with it. */
+export interface LogsTabState {
+  query: string;
+  filters: LogsFilter[];
+  range: string;
+  limit: number;
+}
+
+/** The most entries to fetch, as the tab offers them. */
+export const LOGS_LIMITS = [100, 500, 1000, 5000] as const;
+
+export const LOGS_DEFAULTS: LogsTabState = { query: '*', filters: [], range: '15m', limit: 500 };

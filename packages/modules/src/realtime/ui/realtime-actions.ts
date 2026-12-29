@@ -15,10 +15,10 @@ export class RealtimeActions {
   private readonly toasts = inject(Toasts);
 
   /** Open (or focus) the tab of a connection; `view` steers it to a section. */
-  openConnectionTab(conn: { id: string; name: string }, view?: ConnectionView): void {
+  openConnectionTab(conn: { id: string; name: string }, view?: ConnectionView, filter?: string): void {
     const scope = untracked(this.app.scope);
-    const tab = this.tabs.openTab(scope, { type: 'realtime.connection', title: conn.name, data: { id: conn.id, view } }, { singletonKey: `realtime.connection:${conn.id}` });
-    if (view) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, id: conn.id, view, nonce: Date.now() } });
+    const tab = this.tabs.openTab(scope, { type: 'realtime.connection', title: conn.name, data: { id: conn.id, view, filter } }, { singletonKey: `realtime.connection:${conn.id}` });
+    if (view) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, id: conn.id, view, filter, nonce: Date.now() } });
   }
 
   async createConnection(kind: RealtimeKind = 'websocket'): Promise<void> {

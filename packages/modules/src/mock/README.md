@@ -8,7 +8,7 @@ A mock server is one JSON file under `.quiver/mock-servers/` with a port (a rand
 
 Everything under `.quiver/` comes from whoever wrote the repository, and a mock server can listen on every interface and forward anywhere, so one only starts by itself once it was started on this machine: starting it in Quiver or with the `quiver` command line records that in this machine's auto-run approvals, in `auto-run-approvals.json` in the app data folder (never in the project), which keep only the SHA-256 of what runs, never the values themselves, taken over the host, port, CORS, the whole fallback and every route's enabled flag, method, path, status, headers, body and delay. Saving a new server with the option on, or turning it on in the form, records it too; an edit of a server that already had it on does not. Any change to those (a pull, or a route edited by hand or by an agent) means it no longer starts by itself: the log says so in one line naming the server, and starting it once here brings it back. Deleting a server drops its approval. The headless `quiver` command line starts nothing when it opens a folder. It starts as it is saved at that moment: one deleted, switched off or changed while the workspace is still opening is left out, or judged and started as it is now.
 
-**Copy link** of a server's tab gives a `quiver://` link to the server on the view and route shown ([links](../../../../docs/links.md)). Opening one never starts the server.
+**Copy link** of a server's tab gives a `quiver://` link to the server on the view, route and request filter shown ([links](../../../../docs/links.md)). Opening one never starts the server.
 
 ## Agents
 

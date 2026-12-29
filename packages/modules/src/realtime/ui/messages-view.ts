@@ -1,4 +1,4 @@
-import { Component, ElementRef, afterRenderEffect, computed, effect, inject, input, output, signal, untracked, viewChild } from '@angular/core';
+import { Component, ElementRef, afterRenderEffect, computed, effect, inject, input, model, output, signal, untracked, viewChild } from '@angular/core';
 import type { RealtimeConnectionSummary, RealtimeMessage, RealtimeSavedMessage } from '@quiver/core';
 import { Badge, HostBridge, Icon, IconButton, Input, Toasts, formatBytes, injectHostEvent, invokeResource } from '@quiver/ui';
 import { ArrowDown, ArrowDownToLine, ArrowUp, Info, RefreshCw, Trash2 } from 'lucide';
@@ -29,7 +29,7 @@ export class RealtimeMessagesView {
   private readonly connectionId = computed(() => this.connection().id);
   protected readonly items = invokeResource<RealtimeMessage[]>('realtime.message.list', () => ({ id: this.connectionId(), limit: PAGE }));
   protected readonly selectedId = signal<string | null>(null);
-  protected readonly filter = signal('');
+  readonly filter = model('');
   /** Whether the list sticks to the newest message; scrolling up stops it. */
   protected readonly follow = signal(true);
   protected readonly filtered = computed(() => {

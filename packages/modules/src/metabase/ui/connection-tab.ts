@@ -8,7 +8,7 @@ import {
   type MetabaseSession,
   type MetabaseTestResult,
 } from '@quiver/core';
-import { Button, HostBridge, Icon, Input, Label, Segment, Segmented, Spinner, TabsState, Toasts, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, HeldNotice, HostBridge, Icon, Input, Label, Segment, Segmented, Spinner, TabsState, Toasts, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { ChartColumnBig, KeyRound, LogIn, LogOut, PlugZap, SquareTerminal, Trash2 } from 'lucide';
 import { MetabaseActions } from './metabase-actions';
 import { connectionSessionText, mbSessionDot } from './metabase-format';
@@ -20,7 +20,7 @@ import { connectionSessionText, mbSessionDot } from './metabase-format';
  */
 @Component({
   selector: 'q-mb-connection-tab',
-  imports: [Button, Icon, Input, Label, Segment, Segmented, Spinner],
+  imports: [Button, HeldNotice, Icon, Input, Label, Segment, Segmented, Spinner],
   template: `
     @if (summary.error(); as error) {
       <div class="p-4 text-sm text-danger">{{ error.message }}</div>
@@ -33,6 +33,9 @@ import { connectionSessionText, mbSessionDot } from './metabase-format';
           <span class="flex-1 min-w-4"></span>
           <button qButton size="sm" variant="ghost" [icon]="icons.SquareTerminal" [disabled]="!c.url" (click)="metabase.openQuery(c)">New query</button>
         </div>
+        @if (tab().held) {
+          <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Quiver has not asked {{ c.name }} whether you are signed in yet.</q-held-notice>
+        }
         <div class="flex-1 min-h-0 overflow-y-auto">
           <div class="max-w-xl flex flex-col gap-4 p-4">
             <div>
@@ -162,7 +165,7 @@ export class MetabaseConnectionTab implements TabComponent {
     let checked = false;
     effect(() => {
       const c = this.summary.value();
-      if (checked || !c?.url) return;
+      if (checked || !c?.url || this.tab().held) return;
       checked = true;
       untracked(() => void this.checkSession(c.id));
     });

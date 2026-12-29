@@ -1,6 +1,6 @@
 import { Component, computed, effect, inject, input, linkedSignal, signal, untracked } from '@angular/core';
 import { envKindLabel, type EnvFileContent, type EnvFileSummary, type EnvProfileGroup } from '@quiver/core';
-import { Badge, Button, CodeEditor, HostBridge, Icon, IconButton, Segment, Segmented, Select, Spinner, TabsState, Toasts, injectHostEvent, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Badge, Button, CodeEditor, HostBridge, Icon, IconButton, Segment, Segmented, Select, Spinner, TabsState, Toasts, injectHostEvent, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { Eye, EyeOff, LockKeyhole, Save, Trash2, Upload } from 'lucide';
 import { EnvCompareView } from './compare-view';
 import { EnvActions, type FileView } from './env-actions';
@@ -77,6 +77,7 @@ export class EnvFileTab implements TabComponent {
   });
 
   constructor() {
+    injectTabLink(this.tab, () => ({ view: this.view() === 'keys' ? undefined : this.view() }));
     injectHostEvent('env.changed', (p) => (!p.path || p.path === this.filePath()) && this.content.reload());
 
     effect(() => {

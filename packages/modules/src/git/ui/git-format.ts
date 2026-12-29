@@ -371,6 +371,10 @@ export function remotesOf(branches: GitBranch[]): string[] {
 
 // ---- Pull requests ----
 
+/** What the tab of a pull request shows; the first is how it opens. */
+export const PR_VIEWS = ['conversation', 'checks', 'files'] as const;
+export type PrView = (typeof PR_VIEWS)[number];
+
 export const PR_FILTERS = ['all', 'mine', 'review-requested'] as const;
 export type PrFilter = (typeof PR_FILTERS)[number];
 

@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import type { LogsConnectionSummary, LogsConnectionTest, LogsDatasource, LogsFieldCount, LogsHistoryEntry, LogsHits, LogsQueryResult, LogsSession } from '@quiver/core';
 import { FAKE_VICTORIALOGS_VERSION, startFakeVictoriaLogs } from '../fake-victorialogs';
+import { linkedPane, loadLinked } from '../link-checks';
 import { closeServer, definePart, freePort, outcomeOf, pullChange, secretBindings, type Outcome } from '../part';
 
 const TOKEN = 'vl-smoke-token-3141';
@@ -206,7 +207,8 @@ export default definePart({
 
     return {
       after: () => vl.close(),
-      ui: async ({ js, see, shot }) => {
+      ui: async (u) => {
+        const { js, see, shot } = u;
         // In a whole run the UI comes long after the host checks: fresh entries, and a session whatever other parts did to it.
         fakeGrafana.logs.refresh();
         await run('logs.signin', { id: grafana.id }, ws.id);
@@ -259,6 +261,13 @@ export default definePart({
           { directLoaded, tested, setup },
         );
         await shot('28h-logs-direct-setup-light');
+
+        const asked = vl.seen.length;
+        const loadedLink = await loadLinked(t, u, 'logs.connection', direct.id, { query: 'payment', filters: '[{"field":"level","value":"Error"}]', limit: '500' }, () => vl.seen.length === asked);
+        const lines = `[...(${linkedPane('logs.connection')}?.querySelectorAll('[data-testid=logs-entry]') ?? [])].map((r) => r.textContent.trim())`;
+        const found = await see(`${lines}.length === 1 && ${lines}[0].includes('payment failed')`);
+        check('ui: logs: a link to a search waits for Load, then shows the entries it finds', loadedLink && found, { loadedLink, found, lines: await js(lines) });
+        await shot('28i-logs-from-link-light');
       },
     };
   },

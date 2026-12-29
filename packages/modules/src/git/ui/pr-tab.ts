@@ -1,14 +1,13 @@
 import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import type { GitDiffFile, GitPrCheckWithLog, GitPullRequestDetail } from '@quiver/core';
-import { Badge, Button, Icon, Segment, Segmented, Spinner, TabsState, TextArea, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Badge, Button, Icon, Segment, Segmented, Spinner, TabsState, TextArea, askedSignal, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { CircleCheck, CircleDashed, CircleDot, CircleSlash, CircleX, ExternalLink, GitBranch, GitPullRequest, ListPlus, MessageSquare, RefreshCw } from 'lucide';
 import { GitDiffView } from './diff-view';
 import { GitActions } from './git-actions';
 import { injectGitChanged, injectPrPolling, injectReloadWhenShown, tabVisible } from './git-events';
-import { REVIEW_LABEL, ago, checkClass, checksSummary, prStateClass, prStateLabel, reviewClass } from './git-format';
+import { PR_VIEWS, REVIEW_LABEL, ago, checkClass, checksSummary, prStateClass, prStateLabel, reviewClass, type PrView } from './git-format';
 
-type View = 'conversation' | 'checks' | 'files';
 
 const CHECK_ICON = { success: CircleCheck, failure: CircleX, pending: CircleDot, skipped: CircleSlash, neutral: CircleDashed };
 
@@ -163,12 +162,12 @@ export class GitPrTab implements TabComponent {
   protected readonly icons = { ExternalLink, GitBranch, GitPullRequest, ListPlus, MessageSquare, RefreshCw };
   protected readonly checkIcon = CHECK_ICON;
   private readonly number = computed(() => Number(this.tab().data?.['id'] ?? 0));
-  protected readonly view = signal<View>('conversation');
+  protected readonly view = askedSignal<PrView>(this.tab, (data) => PR_VIEWS.find((v) => v === data['view']), 'conversation');
   protected readonly pr = invokeResource<GitPullRequestDetail>('git.pr.get', () => ({ number: this.number() }));
   /** Failed logs cost a gh call per failed job, so they are read only when asked for. */
   protected readonly withLogs = signal(false);
   /** The views opened so far: checks and files are read when first shown and then kept, not read again on every switch. */
-  private readonly opened = signal<ReadonlySet<View>>(new Set(['conversation']));
+  private readonly opened = signal<ReadonlySet<PrView>>(new Set(['conversation']));
   protected readonly checks = invokeResource<GitPrCheckWithLog[]>('git.pr.checks', () => ({ number: this.number(), failedLogs: this.withLogs() }), { enabled: () => this.opened().has('checks') });
   protected readonly diff = invokeResource<GitDiffFile[]>('git.pr.diff', () => ({ number: this.number() }), { enabled: () => this.opened().has('files') });
   protected readonly checkingOut = signal(false);
@@ -207,6 +206,7 @@ export class GitPrTab implements TabComponent {
   });
 
   constructor() {
+    injectTabLink(this.tab, () => ({ view: this.view() === 'conversation' ? undefined : this.view() }));
     const visible = tabVisible(this.tab, this.scope);
     injectPrPolling(visible);
     const reloadShown = injectReloadWhenShown(visible, () => this.reload());

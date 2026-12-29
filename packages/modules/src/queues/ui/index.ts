@@ -1,9 +1,9 @@
 import { inject, untracked } from '@angular/core';
-import { AppState, HostBridge, defineModuleUI, linkTarget, tabId } from '@quiver/ui';
+import { AppState, DeepLinks, HostBridge, defineModuleUI, linkTarget, linkText, tabId } from '@quiver/ui';
 import { Layers } from 'lucide';
 import { z } from 'zod';
 import { DESTINATION_VIEWS, QueuesActions } from './queues-actions';
-import type { QueueConnectionSummary } from './queues-format';
+import { PEEK_LIMIT, PEEK_LIMITS, type QueueConnectionSummary } from './queues-format';
 
 export const queuesModuleUI = defineModuleUI({
   id: 'queues',
@@ -27,6 +27,7 @@ export const queuesModuleUI = defineModuleUI({
   },
   links: () => {
     const queues = inject(QueuesActions);
+    const links = inject(DeepLinks);
     const host = inject(HostBridge);
     const find = (id: string, workspaceId: string) => host.invoke<QueueConnectionSummary>('queues.connection.get', { id }, workspaceId);
     return {
@@ -35,10 +36,28 @@ export const queuesModuleUI = defineModuleUI({
       'queues.destination': linkTarget({
         item: true,
         connects: true,
-        params: z.object({ destination: z.string().min(1), view: z.enum(DESTINATION_VIEWS).optional() }),
+        params: z.object({
+          destination: z.string().min(1),
+          view: z.enum(DESTINATION_VIEWS).optional(),
+          from: z.enum(['latest', 'earliest']).optional(),
+          limit: z.enum(PEEK_LIMITS.map(String) as [string, ...string[]]).transform(Number).optional(),
+          partition: z.string().regex(/^\d{1,6}$/, 'it is not the number of a partition').transform(Number).optional(),
+        }),
         find,
-        open: (conn, { destination, view }) => queues.openDestinationHeld(conn, destination, view === 'groups' && conn.kind !== 'kafka' ? undefined : view),
-        ofTab: ({ connectionId, destination }) => (typeof connectionId === 'string' && typeof destination === 'string' ? { id: connectionId, params: { destination } } : null),
+        open: (conn, { destination, view, ...peek }) =>
+          links.openTab({
+            type: 'queues.destination',
+            title: destination,
+            held: true,
+            data: { id: `${conn.id}:${destination}`, connectionId: conn.id, destination, view: view === 'groups' && conn.kind !== 'kafka' ? undefined : view, ...peek, nonce: Date.now() },
+          }),
+        ofTab: (data) => {
+          const view = linkText(data['view']) ?? 'messages';
+          const peek = { from: data['from'] === 'earliest' ? 'earliest' : undefined, limit: data['limit'] === PEEK_LIMIT ? undefined : linkText(data['limit']), partition: linkText(data['partition']) };
+          return linkText(data['connectionId']) && linkText(data['destination'])
+            ? { id: linkText(data['connectionId']), params: { destination: linkText(data['destination']), view, ...(view === 'messages' ? peek : {}) } }
+            : null;
+        },
       }),
     };
   },

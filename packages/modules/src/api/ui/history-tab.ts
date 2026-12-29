@@ -1,20 +1,9 @@
 import { Component, DestroyRef, computed, inject, input, signal } from '@angular/core';
 import { HttpMethodSchema, historyStatusLabel, matchesHistory, shortRelativeTime, type HistoryEntry } from '@quiver/core';
-import { Button, EmptyState, METHOD_COLORS, Select, Spinner, Toasts, formatMs, invokeResource, statusColor, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, EmptyState, METHOD_COLORS, Select, Spinner, Toasts, formatMs, injectTabLink, invokeResource, statusColor, tabSignal, tabText, type Tab, type TabComponent } from '@quiver/ui';
 import { Save, Search, Trash2 } from 'lucide';
 import { ApiActions } from './api-actions';
-
-type StatusFilter = 'all' | '2xx' | '3xx' | '4xx' | '5xx' | 'failed' | 'cancelled';
-
-const STATUS_FILTERS: { value: StatusFilter; label: string }[] = [
-  { value: 'all', label: 'Any status' },
-  { value: '2xx', label: '2xx' },
-  { value: '3xx', label: '3xx' },
-  { value: '4xx', label: '4xx' },
-  { value: '5xx', label: '5xx' },
-  { value: 'failed', label: 'Failed' },
-  { value: 'cancelled', label: 'Cancelled' },
-];
+import { STATUS_FILTERS, type StatusFilter } from './history-filters';
 
 function statusMatches(entry: HistoryEntry, filter: StatusFilter): boolean {
   switch (filter) {
@@ -52,9 +41,9 @@ export class HistoryTab implements TabComponent {
   protected readonly formatMs = formatMs;
   protected readonly history = invokeResource<HistoryEntry[]>('api.history.list', () => ({ limit: 500 }), { refreshOn: ['history'] });
 
-  protected readonly search = signal('');
-  protected readonly method = signal<string>('all');
-  protected readonly status = signal<StatusFilter>('all');
+  protected readonly search = tabSignal(this.tab, tabText('search'));
+  protected readonly method = tabSignal<string>(this.tab, tabText('method', 'all'));
+  protected readonly status = tabSignal<StatusFilter>(this.tab, (data) => STATUS_FILTERS.find((s) => s.value === data['status'])?.value ?? 'all');
   protected readonly entries = computed(() =>
     (this.history.value() ?? []).filter((e) => (this.method() === 'all' || e.method === this.method()) && statusMatches(e, this.status()) && matchesHistory(e, this.search())),
   );
@@ -63,6 +52,8 @@ export class HistoryTab implements TabComponent {
   private readonly now = signal(Date.now());
 
   constructor() {
+    const picked = (value: string) => (value === 'all' ? undefined : value);
+    injectTabLink(this.tab, () => ({ search: this.search().trim(), method: picked(this.method()), status: picked(this.status()) }));
     const timer = setInterval(() => this.now.set(Date.now()), 30_000);
     inject(DestroyRef).onDestroy(() => clearInterval(timer));
   }
