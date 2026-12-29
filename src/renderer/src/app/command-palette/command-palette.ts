@@ -1,6 +1,7 @@
 import { Component, ElementRef, afterRenderEffect, computed, effect, inject, linkedSignal, untracked, viewChild } from '@angular/core';
-import { commandScore } from '@quiver/core';
+import { commandScore, parseDeepLink, toErrorPayload } from '@quiver/core';
 import { AppState, Autofocus, HostBridge, Kbd, Toasts, UiActions } from '@quiver/ui';
+import { LinkOpener } from '../link-opener';
 
 interface PaletteItem {
   key: string;
@@ -8,8 +9,8 @@ interface PaletteItem {
   value: string;
   title: string;
   shortcut?: string;
-  /** Shown on the right for host commands. */
-  commandId?: string;
+  /** Shown on the right: the id of a host command, what a link opens and where. */
+  detail?: string;
   run(): void;
 }
 
@@ -21,6 +22,7 @@ interface PaletteGroup {
 /**
  * Ctrl+K: every UI action that applies, plus the host commands that run without input. Typing
  * filters and ranks them fuzzily; arrows (or Ctrl+N/P, Ctrl+J/K) move, Enter runs, Escape closes.
+ * A `quiver://` link typed or pasted there is opened like one that was clicked.
  */
 @Component({
   selector: 'q-command-palette',
@@ -34,6 +36,7 @@ export class CommandPalette {
   private readonly host = inject(HostBridge);
   private readonly toasts = inject(Toasts);
   private readonly actions = inject(UiActions);
+  private readonly links = inject(LinkOpener);
   private readonly list = viewChild<ElementRef<HTMLDivElement>>('list');
 
   protected readonly open = this.app.paletteOpen;
@@ -67,7 +70,7 @@ export class CommandPalette {
           key: `command:${c.id}`,
           value: `${c.title} ${c.id} ${c.description}`.trim(),
           title: c.title,
-          commandId: c.id,
+          detail: c.id,
           run: () => void this.runHostCommand(c.id),
         })),
       });
@@ -75,8 +78,28 @@ export class CommandPalette {
     return groups;
   });
 
+  /** The `quiver://` link in the search: the entry that opens it, or what is wrong with it. Null for any other search. */
+  private readonly link = computed<{ item: PaletteItem } | { problem: string } | null>(() => {
+    const url = this.search().trim();
+    if (!/^quiver:/i.test(url)) return null;
+    try {
+      const { target, repo, workspace } = parseDeepLink(url);
+      const project = repo ?? this.app.workspaces().find((w) => w.id === workspace)?.name;
+      return { item: { key: 'link', value: url, title: 'Open link', detail: project ? `${target} in ${project}` : target, run: () => void this.links.openUrl(url).catch((err) => this.toasts.error(err)) } };
+    } catch (err) {
+      return { problem: toErrorPayload(err).message };
+    }
+  });
+
+  protected readonly linkProblem = computed(() => {
+    const link = this.link();
+    return link && 'problem' in link ? link.problem : null;
+  });
+
   /** What the search leaves: matches ranked by score within their group, groups by their best match. */
   protected readonly shown = computed<PaletteGroup[]>(() => {
+    const link = this.link();
+    if (link) return 'item' in link ? [{ heading: 'Link', items: [link.item] }] : [];
     const search = this.search();
     if (!search) return this.groups();
     return this.groups()

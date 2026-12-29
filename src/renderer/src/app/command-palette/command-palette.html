@@ -5,7 +5,7 @@
         <input
           qAutofocus
           class="palette-input"
-          placeholder="Type a command…"
+          placeholder="Type a command or paste a quiver:// link…"
           spellcheck="false"
           autocomplete="off"
           role="combobox"
@@ -29,19 +29,19 @@
                     (pointermove)="selected.set(item.key)"
                     (click)="choose(item)"
                   >
-                    <span class="flex-1">{{ item.title }}</span>
+                    <span class="flex-1 whitespace-nowrap">{{ item.title }}</span>
                     @if (item.shortcut) {
                       <kbd qKbd>{{ item.shortcut }}</kbd>
                     }
-                    @if (item.commandId) {
-                      <span class="text-[10px] font-mono text-muted">{{ item.commandId }}</span>
+                    @if (item.detail) {
+                      <span class="min-w-0 truncate text-[10px] font-mono text-muted" [title]="item.detail">{{ item.detail }}</span>
                     }
                   </div>
                 }
               </div>
             </div>
           } @empty {
-            <div class="palette-empty">No matching commands.</div>
+            <div class="palette-empty" data-testid="palette-empty">{{ linkProblem() ?? 'No matching commands.' }}</div>
           }
         </div>
       </div>
