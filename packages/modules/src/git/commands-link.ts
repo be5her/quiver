@@ -1,4 +1,4 @@
-import { defineCommand, type CommandDefinition, type RecentWorkspace, type WorkspaceInfo } from '@quiver/core';
+import { defineCommand, firstMatching, type CommandDefinition, type RecentWorkspace, type WorkspaceInfo } from '@quiver/core';
 import { workspaceIdFor } from '@quiver/core/node';
 import { z } from 'zod';
 import * as local from './local';
@@ -29,19 +29,24 @@ const find = defineCommand({
   description: 'The open workspaces and the recent folders that have the repository (host/owner/name) as one of their git remotes.',
   scope: 'global',
   hidden: true,
-  input: z.object({ repo: z.string().min(1) }),
-  handler: async ({ repo }, ctx): Promise<GitRepoFolders> => {
+  input: z.object({ repo: z.string().min(1), prefer: z.string().nullable().optional() }),
+  handler: async ({ repo, prefer }, ctx): Promise<GitRepoFolders> => {
     const wanted = repo.toLowerCase();
-    const matching = async <T extends { path: string }>(folders: T[]): Promise<T[]> => {
-      const has = await Promise.all(folders.map(async (f) => (await local.remoteRepos(f.path)).includes(wanted)));
-      return folders.filter((_, i) => has[i]);
-    };
+    const hasRepo = async (folder: { path: string }) => (await local.remoteRepos(folder.path)).includes(wanted);
     const all = ctx.host.workspaces.list();
-    const open = await matching(all);
+    // Check the workspace on screen first: when it matches, no other folder needs to be touched at all.
+    const preferred = prefer ? all.find((w) => w.id === prefer) : undefined;
+    if (preferred && (await hasRepo(preferred))) return { open: [preferred], recent: [] };
+    const others = preferred ? all.filter((w) => w.id !== preferred.id) : all;
+    const openMatch = await firstMatching(others, hasRepo);
+    if (openMatch) return { open: [openMatch], recent: [] };
     // The folders opened before are only looked at when no open one will do.
-    if (open.length) return { open, recent: [] };
     const ids = new Set(all.map((w) => w.id));
-    return { open, recent: await matching(ctx.host.config.get().recentWorkspaces.filter((r) => !ids.has(workspaceIdFor(r.path)))) };
+    const recentMatch = await firstMatching(
+      ctx.host.config.get().recentWorkspaces.filter((r) => !ids.has(workspaceIdFor(r.path))),
+      hasRepo,
+    );
+    return { open: [], recent: recentMatch ? [recentMatch] : [] };
   },
 });
 

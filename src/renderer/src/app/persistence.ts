@@ -29,6 +29,7 @@ export class ShellPersistence {
   private readonly tabs = inject(TabsState);
   private readonly tree = inject(TreeState);
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly hydratingTabs = new Map<string, Promise<void>>();
 
   constructor() {
     inject(DestroyRef).onDestroy(() => this.timers.forEach((t) => clearTimeout(t)));
@@ -38,21 +39,35 @@ export class ShellPersistence {
     this.saveTree();
   }
 
-  private restoreTabs(): void {
-    effect((onCleanup) => {
-      const id = this.app.activeWorkspaceId();
-      if (!id || untracked(() => this.tabs.scope(id)).hydrated) return;
-      let cancelled = false;
-      onCleanup(() => (cancelled = true));
-      this.host
+  /** Ensure a workspace's persisted tabs are restored; shares one read with the active-workspace effect. */
+  ensureTabsHydrated(id: string): Promise<void> {
+    if (untracked(() => this.tabs.scope(id)).hydrated) return Promise.resolve();
+    let pending = this.hydratingTabs.get(id);
+    if (!pending) {
+      pending = this.host
         .invoke<{ value: PersistedTabs | null }>('workspace.state.get', { key: TABS_KEY }, id)
         .then(({ value }) => {
-          if (cancelled) return;
+          if (untracked(() => this.tabs.scope(id)).hydrated) return;
           // Drafts (history replays and quick requests) are not persisted, so drop tabs that would load nothing.
           const { tabs, activeTabId } = restorableTabs(value?.tabs ?? [], value?.activeTabId ?? null);
           this.tabs.hydrate(id, tabs, activeTabId);
         })
-        .catch(() => this.tabs.hydrate(id, [], null));
+        .catch(() => {
+          if (!untracked(() => this.tabs.scope(id)).hydrated) this.tabs.hydrate(id, [], null);
+        })
+        .finally(() => {
+          if (this.hydratingTabs.get(id) === pending) this.hydratingTabs.delete(id);
+        });
+      this.hydratingTabs.set(id, pending);
+    }
+    return pending;
+  }
+
+  private restoreTabs(): void {
+    effect(() => {
+      const id = this.app.activeWorkspaceId();
+      if (!id || untracked(() => this.tabs.scope(id)).hydrated) return;
+      void this.ensureTabsHydrated(id);
     });
   }
 

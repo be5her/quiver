@@ -147,6 +147,11 @@ function azureKey(host: string, path: string): string | null {
   return org ? `dev.azure.com/${org}/${project}/${repo}` : null;
 }
 
+function rankRemotes(remotes: { name: string; repo: string }[], marked: ReadonlySet<string>): string[] {
+  const rank = (name: string) => (marked.has(name) ? 0 : ['upstream', 'github', 'origin'].indexOf(name) + 1 || 4);
+  return [...new Set(remotes.sort((a, b) => rank(a.name) - rank(b.name)).map((r) => r.repo))];
+}
+
 /**
  * The repositories in `git config --get-regexp` output of `remote.<name>.url` and `remote.<name>.gh-resolved`, the one
  * a project is shared as first: what `gh repo set-default` marked, then upstream, github, origin, then the rest. With
@@ -166,6 +171,75 @@ export function reposOfRemotes(configOutput: string): string[] {
     const repo = repoKey(value);
     if (repo) remotes.push({ name, repo });
   }
-  const rank = (name: string) => (marked.has(name) ? 0 : ['upstream', 'github', 'origin'].indexOf(name) + 1 || 4);
-  return [...new Set(remotes.sort((a, b) => rank(a.name) - rank(b.name)).map((r) => r.repo))];
+  return rankRemotes(remotes, marked);
+}
+
+/** Same as `reposOfRemotes`, from parsed config entries (`parseGitConfigText`) without starting git. */
+export function reposOfConfigEntries(entries: readonly { key: string; value: string | null }[]): string[] {
+  const remotes: { name: string; repo: string }[] = [];
+  const marked = new Set<string>();
+  for (const { key, value } of entries) {
+    if (!value) continue;
+    const match = /^remote\.(.+)\.(url|gh-resolved)$/.exec(key);
+    if (!match) continue;
+    const [, name, field] = match;
+    if (field === 'gh-resolved') {
+      if (value === 'base') marked.add(name);
+      continue;
+    }
+    const repo = repoKey(value);
+    if (repo) remotes.push({ name, repo });
+  }
+  return rankRemotes(remotes, marked);
+}
+
+/**
+ * The first item of `items` for which `matches` resolves true, checking all of them at once. Resolves as soon as every
+ * item before a match has resolved false (slower items after it never hold up the answer); if an earlier item still
+ * hangs past `slowGraceMs` once a later one matched, the later match wins instead of waiting for an unreachable folder.
+ */
+export function firstMatching<T>(items: readonly T[], matches: (item: T) => Promise<boolean>, slowGraceMs = 300): Promise<T | null> {
+  if (items.length === 0) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const outcomes: (boolean | undefined)[] = new Array(items.length);
+    let done = false;
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    const finish = (found: T | null) => {
+      if (done) return;
+      done = true;
+      if (grace) clearTimeout(grace);
+      resolve(found);
+    };
+    const earliestMatch = () => outcomes.findIndex((o) => o === true);
+    const check = () => {
+      for (let i = 0; i < outcomes.length; i++) {
+        if (outcomes[i] === true) return finish(items[i]);
+        if (outcomes[i] === undefined) {
+          if (!grace && earliestMatch() > i) {
+            grace = setTimeout(() => {
+              const idx = earliestMatch();
+              if (idx >= 0) finish(items[idx]);
+            }, slowGraceMs);
+            if (typeof grace === 'object' && grace && 'unref' in grace) (grace as { unref(): void }).unref();
+          }
+          return;
+        }
+      }
+      finish(null);
+    };
+    items.forEach((item, i) => {
+      matches(item).then(
+        (ok) => {
+          if (done) return;
+          outcomes[i] = ok;
+          check();
+        },
+        () => {
+          if (done) return;
+          outcomes[i] = false;
+          check();
+        },
+      );
+    });
+  });
 }

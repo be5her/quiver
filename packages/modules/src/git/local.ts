@@ -30,7 +30,6 @@ import {
   parseStatusV2,
   parseTags,
   parseWorktreeList,
-  reposOfRemotes,
   sameWorktreePath,
   splitPatch,
   worktreeRefusal,
@@ -50,7 +49,7 @@ import {
   type HostApi,
   type WorkspaceApi,
 } from '@quiver/core';
-import { assertLocalGitDir, findGit, forgetGit, localFileStamp, localPathKind, runToEnd, type GitDirCheck, type RunToEndResult } from '@quiver/core/node';
+import { assertLocalGitDir, checkGitDir, findGit, forgetGit, localFileStamp, localPathKind, readLocalRemoteRepos, runToEnd, type GitDirCheck, type RunToEndResult } from '@quiver/core/node';
 import { accountGitEnv, accountNetworkEnv } from './account';
 
 // The git CLI, run in the workspace folder. Every call is a separate process with stdin closed and prompts turned
@@ -541,21 +540,27 @@ export async function repoRoot(cwd: string): Promise<string> {
 }
 
 /** Reading the remotes is one small file; a folder on a drive that does not answer must not hold a link up. */
-const REMOTES_TIMEOUT_MS = 10_000;
+const REMOTES_TIMEOUT_MS = 2_000;
 
 /**
- * The repositories a folder's git remotes name (`reposOfRemotes`), the one it is shared as first; none outside a
- * repository, without git or for a folder that is gone. Only the repository's own config file is
- * read, which runs nothing it names, so this needs no trust and also works for a folder that is not open.
+ * The repositories a folder's git remotes name (`reposOfConfigEntries`), the one it is shared as first; none outside a
+ * repository or for a folder that is gone. Read straight from the repository's own config file without starting git or
+ * following includes, so this needs no trust and also works for a folder that is not open.
  */
 export async function remoteRepos(cwd: string): Promise<string[]> {
-  // Starting git in a folder that is gone fails as if git were missing, and git would be looked for again.
-  if (!existsSync(cwd)) return [];
+  let timer: NodeJS.Timeout | undefined;
   try {
-    const { code, stdout } = await rawGit(cwd, ['config', '--local', '--no-includes', '--get-regexp', '^remote\\..*\\.(url|gh-resolved)$'], { allowFailure: true, timeoutMs: REMOTES_TIMEOUT_MS });
-    return code === 0 ? reposOfRemotes(stdout) : [];
+    return await Promise.race([
+      readLocalRemoteRepos(cwd),
+      new Promise<string[]>((resolve) => {
+        timer = setTimeout(() => resolve([]), REMOTES_TIMEOUT_MS);
+        timer.unref();
+      }),
+    ]);
   } catch {
     return [];
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -831,6 +836,7 @@ export async function remoteDefaultBranch(root: string, remote: string, interact
 // ---------- watcher ----------
 
 const watchers = new Map<string, { close(): void }>();
+const startingWatchers = new Map<string, Promise<void>>();
 
 type WatchReason = 'status' | 'branches' | 'stashes' | 'worktrees';
 
@@ -845,7 +851,20 @@ const OPERATION_MARKERS = new Set(['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEA
  * A folder that is not a repository (yet) gets no watcher; the next git command there tries again.
  */
 export async function ensureWatcher(ws: WorkspaceApi, host: HostApi): Promise<void> {
-  if (watchers.has(ws.id)) return;
+  if (watchers.has(ws.id) || (host.workspaces && host.workspaces.get(ws.id) !== ws)) return;
+  const inFlight = startingWatchers.get(ws.id);
+  if (inFlight) return inFlight;
+  // A folder outside any repository has nothing to watch; skip starting git just to hear "not a git repository".
+  const pre = checkGitDir(ws.path);
+  if (pre.refusal || !pre.gitDir) return;
+  const start = startWatcher(ws, host).finally(() => {
+    if (startingWatchers.get(ws.id) === start) startingWatchers.delete(ws.id);
+  });
+  startingWatchers.set(ws.id, start);
+  return start;
+}
+
+async function startWatcher(ws: WorkspaceApi, host: HostApi): Promise<void> {
   let dirs: RepoDirs;
   try {
     // Gated like any git command: an untrusted repository gets no watcher until it is trusted (git.config.trust starts it).
@@ -853,7 +872,7 @@ export async function ensureWatcher(ws: WorkspaceApi, host: HostApi): Promise<vo
   } catch {
     return;
   }
-  if (watchers.has(ws.id)) return;
+  if (watchers.has(ws.id) || (host.workspaces && host.workspaces.get(ws.id) !== ws)) return;
   const pending = new Set<WatchReason>();
   let timer: NodeJS.Timeout | undefined;
   let closed = false;
@@ -961,7 +980,8 @@ export async function ensureWatcher(ws: WorkspaceApi, host: HostApi): Promise<vo
   });
 }
 
-export function stopWatcher(workspaceId: string): void {
+export async function stopWatcher(workspaceId: string): Promise<void> {
+  await startingWatchers.get(workspaceId);
   watchers.get(workspaceId)?.close();
   watchers.delete(workspaceId);
 }

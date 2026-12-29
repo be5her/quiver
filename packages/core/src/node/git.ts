@@ -1,6 +1,7 @@
-import { lstatSync, readFileSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
+import { promises as fsp, lstatSync, readFileSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { reposOfConfigEntries } from '../deep-link';
 import { configIncludes, isUncPath, isValidHeadContent, networkConfigEntry, parseAlternates, parseGitConfigText, parseGitdirFile } from '../git-config';
 import { QuiverError } from '../errors';
 import { isFile, whichProgram } from './process';
@@ -469,5 +470,168 @@ export function localFileStamp(file: string, trustRoot: string): string {
     return `${found.st.mtimeMs}:${found.st.ctimeMs}:${found.st.size}|${links.join('|')}`;
   } catch {
     return `refused:${Date.now()}:${Math.random()}`;
+  }
+}
+
+/**
+ * Async counterpart of `LocalFs` for reading a folder's local git config without blocking the event loop or starting
+ * git: follows links one component at a time with `lstat` and `readlink`, refusing any link to a network share.
+ */
+class AsyncLocalFs {
+  private readonly trusted: string[] = [];
+  private readonly dirs = new Map<string, string>();
+
+  constructor(trustRoot: string) {
+    for (let dir = path.resolve(trustRoot); ; dir = path.dirname(dir)) {
+      this.trusted.push(dir);
+      if (path.dirname(dir) === dir) break;
+    }
+  }
+
+  private isTrusted(dir: string): boolean {
+    return this.trusted.some((t) => sameName(t, dir));
+  }
+
+  private start(p: string): { cur: string; rest: string[] } {
+    for (const t of this.trusted) {
+      if (sameName(p, t)) return { cur: t, rest: [] };
+      const prefix = t.endsWith(path.sep) ? t : t + path.sep;
+      if (p.length > prefix.length && sameName(p.slice(0, prefix.length), prefix)) return { cur: t, rest: p.slice(prefix.length).split(path.sep).filter(Boolean) };
+    }
+    const root = path.parse(p).root;
+    if (!root || isUncPath(root)) throw new Refusal(`${p} is on a network share`);
+    return { cur: root, rest: p.slice(root.length).split(path.sep).filter(Boolean) };
+  }
+
+  async resolve(file: string): Promise<{ real: string; st: Stats } | null> {
+    let hops = 0;
+    let { cur, rest } = this.start(path.resolve(file));
+    let st: Stats | null = null;
+    while (rest.length) {
+      const name = rest.shift()!;
+      const next = path.join(cur, name);
+      const known = rest.length ? this.dirs.get(next) : undefined;
+      if (known) {
+        cur = known;
+        continue;
+      }
+      if (this.isTrusted(next)) {
+        cur = next;
+        st = null;
+        continue;
+      }
+      try {
+        st = await fsp.lstat(next);
+      } catch (err) {
+        if (isMissing(err)) return null;
+        throw unreadable(`${next} could not be read (${(err as Error).message})`);
+      }
+      if (st.isSymbolicLink()) {
+        if (++hops > MAX_LINK_HOPS) throw new Refusal(`${file} goes through more than ${MAX_LINK_HOPS} links`);
+        let target: string;
+        try {
+          target = await fsp.readlink(next);
+        } catch (err) {
+          throw unreadable(`the link ${next} could not be read (${(err as Error).message})`);
+        }
+        if (isUncPath(target) || /^\\(?:\\\?|\?\?)\\UNC\\/i.test(target)) throw new Refusal(`${next} links to a network share (${target})`);
+        const restart = this.start(path.resolve(cur, target));
+        cur = restart.cur;
+        rest = [...restart.rest, ...rest];
+        st = null;
+        continue;
+      }
+      if (rest.length) {
+        if (!st.isDirectory()) return null;
+        this.dirs.set(next, next);
+      }
+      cur = next;
+    }
+    if (!st) {
+      try {
+        st = await fsp.lstat(cur);
+      } catch (err) {
+        if (isMissing(err)) return null;
+        throw unreadable(`${cur} could not be read (${(err as Error).message})`);
+      }
+    }
+    return { real: cur, st };
+  }
+
+  async kind(file: string): Promise<'missing' | 'file' | 'dir' | 'other'> {
+    const found = await this.resolve(file);
+    if (!found) return 'missing';
+    return found.st.isFile() ? 'file' : found.st.isDirectory() ? 'dir' : 'other';
+  }
+
+  async read(file: string): Promise<{ text: string; real: string } | null> {
+    const found = await this.resolve(file);
+    if (!found) return null;
+    if (!found.st.isFile()) throw unreadable(`${file} is not a file`);
+    let bytes: Buffer;
+    try {
+      bytes = await fsp.readFile(found.real);
+    } catch (err) {
+      if (isMissing(err)) return null;
+      throw unreadable(`${file} could not be read (${(err as Error).message})`);
+    }
+    try {
+      return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), real: found.real };
+    } catch {
+      throw unreadable(`${file} is not UTF-8 text`);
+    }
+  }
+}
+
+async function resolveCommonDir(fsWalk: AsyncLocalFs, gitDir: string): Promise<string | null> {
+  const got = await fsWalk.read(path.join(gitDir, 'commondir'));
+  const common = got?.text.replace(/[\r\n]+$/, '');
+  if (!common) return gitDir;
+  if (isUncPath(common) || isUncPath(common.trim()) || common !== common.trim()) return null;
+  return path.resolve(path.dirname(got!.real), common);
+}
+
+async function looksLikeLocalGitDir(fsWalk: AsyncLocalFs, gitDir: string, commonDir: string): Promise<boolean> {
+  const [head, objects, refs] = await Promise.all([fsWalk.read(path.join(gitDir, 'HEAD')), fsWalk.kind(path.join(commonDir, 'objects')), fsWalk.kind(path.join(commonDir, 'refs'))]);
+  return Boolean(head && isValidHeadContent(head.text) && objects === 'dir' && refs === 'dir');
+}
+
+/**
+ * The repositories named by a folder's local git remotes (`reposOfConfigEntries`), read straight from its `.git/config`
+ * (or the common dir's `config` for a linked worktree) without starting git or following includes. Never follows a
+ * link, gitdir or commondir to a network share, and returns `[]` outside a repository or on any unreadable file.
+ */
+export async function readLocalRemoteRepos(cwd: string): Promise<string[]> {
+  try {
+    const start = path.resolve(cwd);
+    const stat = await fsp.stat(start).catch(() => null);
+    if (!stat?.isDirectory()) return [];
+    const fsWalk = new AsyncLocalFs(start);
+    for (let dir = start; ; dir = path.dirname(dir)) {
+      const dotGit = path.join(dir, '.git');
+      const kind = await fsWalk.kind(dotGit);
+      let commonDir: string | null = null;
+      if (kind === 'file') {
+        const got = await fsWalk.read(dotGit);
+        const pointer = parseGitdirFile(got?.text ?? '');
+        if (!pointer || isUncPath(pointer)) return [];
+        const gitDir = path.resolve(path.dirname(got!.real), pointer);
+        commonDir = await resolveCommonDir(fsWalk, gitDir);
+        if (!commonDir) return [];
+      } else if (kind === 'dir') {
+        const resolved = await fsWalk.resolve(dotGit);
+        if (!resolved) return [];
+        const candidate = await resolveCommonDir(fsWalk, resolved.real);
+        if (!candidate) return [];
+        if (await looksLikeLocalGitDir(fsWalk, resolved.real, candidate)) commonDir = candidate;
+      }
+      if (commonDir) {
+        const cfg = await fsWalk.read(path.join(commonDir, 'config'));
+        return cfg ? reposOfConfigEntries(parseGitConfigText(cfg.text)) : [];
+      }
+      if (path.dirname(dir) === dir) return [];
+    }
+  } catch {
+    return [];
   }
 }

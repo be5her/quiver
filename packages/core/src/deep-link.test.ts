@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEEP_LINK_MAX_LENGTH, deepLinkInArgs, formatDeepLink, parseDeepLink, repoKey, reposOfRemotes } from './deep-link';
+import { DEEP_LINK_MAX_LENGTH, deepLinkInArgs, firstMatching, formatDeepLink, parseDeepLink, repoKey, reposOfConfigEntries, reposOfRemotes } from './deep-link';
 
 describe('parseDeepLink', () => {
   it('reads the target, id, project and the parameters of the target', () => {
@@ -112,5 +112,72 @@ describe('reposOfRemotes', () => {
     const output = [line('origin', 'org/app'), 'remote.dotted.name.url git@github.com:Org/App.git', line('fork', 'me/fork'), 'remote.fork.gh-resolved base', 'remote.local.url D:/bare'].join('\r\n');
     expect(reposOfRemotes(output)).toEqual(['github.com/me/fork', 'github.com/org/app']);
     expect(reposOfRemotes('')).toEqual([]);
+  });
+});
+
+describe('reposOfConfigEntries', () => {
+  it('ranks and deduplicates parsed git config entries identically to reposOfRemotes', () => {
+    expect(
+      reposOfConfigEntries([
+        { key: 'remote.origin.url', value: 'https://github.com/org/app.git' },
+        { key: 'remote.dotted.name.url', value: 'git@github.com:Org/App.git' },
+        { key: 'remote.fork.url', value: 'https://github.com/me/fork.git' },
+        { key: 'remote.fork.gh-resolved', value: 'base' },
+        { key: 'remote.upstream.url', value: 'https://github.com/base/app.git' },
+        { key: 'remote.local.url', value: 'D:/bare' },
+        { key: 'remote.empty.url', value: null },
+        { key: 'remote.origin.fetch', value: '+refs/heads/*' },
+      ]),
+    ).toEqual(['github.com/me/fork', 'github.com/base/app', 'github.com/org/app']);
+  });
+});
+
+describe('firstMatching', () => {
+  const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  it('returns the earliest match without waiting for slower items after it', async () => {
+    const started = performance.now();
+    const found = await firstMatching(['fast', 'slow'], async (item) => {
+      if (item === 'slow') await wait(5000);
+      return item === 'fast';
+    });
+    expect(found).toBe('fast');
+    expect(performance.now() - started).toBeLessThan(200);
+  });
+
+  it('keeps priority order when an earlier item finishes within the grace window', async () => {
+    const found = await firstMatching(
+      ['first', 'second'],
+      async (item) => {
+        if (item === 'first') await wait(25);
+        return true;
+      },
+      200,
+    );
+    expect(found).toBe('first');
+  });
+
+  it('falls back to a later match when an earlier item hangs past the grace window', async () => {
+    const started = performance.now();
+    const found = await firstMatching(
+      ['hung', 'ready'],
+      async (item) => {
+        if (item === 'hung') await wait(5000);
+        return item === 'ready';
+      },
+      40,
+    );
+    expect(found).toBe('ready');
+    expect(performance.now() - started).toBeLessThan(300);
+  });
+
+  it('returns null when nothing matches or checks reject', async () => {
+    expect(await firstMatching([], async () => true)).toBeNull();
+    expect(
+      await firstMatching(['a', 'b'], async (item) => {
+        if (item === 'a') throw new Error('unreadable');
+        return false;
+      }),
+    ).toBeNull();
   });
 });

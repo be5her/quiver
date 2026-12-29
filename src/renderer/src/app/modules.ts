@@ -16,23 +16,32 @@ export interface Loadable<T> {
   error?: string;
 }
 
-const loads = new Map<unknown, Signal<Loadable<unknown>>>();
+const loads = new Map<unknown, { state: Signal<Loadable<unknown>>; done: Promise<void> }>();
 
-/** The component behind a loader, loaded once and shared by every place that shows it. Reading it in a template redraws when it arrives. */
-export function load<T>(loader: ComponentLoader<T>): Loadable<T> {
-  let state = loads.get(loader);
-  if (!state) {
+function ensureLoad<T>(loader: ComponentLoader<T>): { state: Signal<Loadable<unknown>>; done: Promise<void> } {
+  let entry = loads.get(loader);
+  if (!entry) {
     const loading = signal<Loadable<unknown>>({});
-    loads.set(loader, (state = loading));
-    loader().then(
+    const done = loader().then(
       (component) => loading.set({ component }),
       (err: unknown) => {
         console.error('[quiver] could not load a view', err);
         loading.set({ error: err instanceof Error ? err.message : String(err) });
       },
     );
+    loads.set(loader, (entry = { state: loading, done }));
   }
-  return state() as Loadable<T>;
+  return entry;
+}
+
+/** The component behind a loader, loaded once and shared by every place that shows it. Reading it in a template redraws when it arrives. */
+export function load<T>(loader: ComponentLoader<T>): Loadable<T> {
+  return ensureLoad(loader).state() as Loadable<T>;
+}
+
+/** Start loading a view ahead of time without subscribing to its signal, so it is ready when first shown. */
+export function preload<T>(loader: ComponentLoader<T>): Promise<void> {
+  return ensureLoad(loader).done;
 }
 
 export function tabLoader(type: string): ComponentLoader<TabComponent> | undefined {
@@ -44,7 +53,7 @@ export async function preloadViews(): Promise<void> {
   const loaders = [...modules.map((m) => m.sidebar), ...Object.values(shellTabs), ...modules.flatMap((m) => Object.values(m.tabs))];
   for (const loader of loaders) {
     await new Promise<void>((resolve) => requestIdleCallback(() => resolve(), { timeout: 2000 }));
-    await loader().catch(() => {});
+    await preload(loader);
   }
 }
 

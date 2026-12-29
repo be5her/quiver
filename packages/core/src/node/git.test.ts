@@ -1,8 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { checkGitDir, localFileStamp, localPathKind, networkGitDirRefusal, unwrapGit } from './git';
+import { reposOfRemotes } from '../deep-link';
+import { checkGitDir, findGit, localFileStamp, localPathKind, networkGitDirRefusal, readLocalRemoteRepos, unwrapGit } from './git';
 
 // The pre-check reads a repository's files as text before any git runs; these repositories are folders made by hand
 // (HEAD, objects, refs), no git needed.
@@ -207,5 +209,96 @@ describe('unwrapGit', () => {
     const sh = put('Bash', 'usr', 'bin', 'sh.exe');
     expect(unwrapGit(wrapper, { MSYSTEM: 'MINGW64', PATH: path.dirname(wrapper) })).toBe(wrapper);
     expect(unwrapGit(wrapper, { MSYSTEM: 'MINGW64', PATH: path.dirname(sh) })).toBe(real);
+  });
+});
+
+describe('readLocalRemoteRepos', () => {
+  const tmp = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'quiver-remotes-')));
+  afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+  let n = 0;
+
+  function makeRepo(config: string, files: Record<string, string> = {}): string {
+    const dir = path.join(tmp, `r${n++}`);
+    const git = path.join(dir, '.git');
+    mkdirSync(path.join(git, 'objects', 'info'), { recursive: true });
+    mkdirSync(path.join(git, 'refs'));
+    writeFileSync(path.join(git, 'HEAD'), 'ref: refs/heads/main\n');
+    writeFileSync(path.join(git, 'config'), config);
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(path.dirname(path.join(git, name)), { recursive: true });
+      writeFileSync(path.join(git, name), text);
+    }
+    return dir;
+  }
+
+  it('reads and ranks local remotes from .git/config, from a subfolder, and sees edits at once', async () => {
+    const dir = makeRepo(
+      '[remote "origin"]\n\turl = git@github.com:Me/Fork.git\n[remote "upstream"]\n\turl = https://github.com/Org/App.git\n[include]\n\tpath = extra.cfg\n',
+      { 'extra.cfg': '[remote "included"]\n\turl = https://github.com/ignored/inc.git\n' },
+    );
+    const sub = path.join(dir, 'a', 'b');
+    mkdirSync(sub, { recursive: true });
+    expect(await readLocalRemoteRepos(sub)).toEqual(['github.com/org/app', 'github.com/me/fork']);
+    // Editing the remote on disk takes effect immediately (no stale cache).
+    writeFileSync(path.join(dir, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/Org/Renamed.git\n');
+    expect(await readLocalRemoteRepos(dir)).toEqual(['github.com/org/renamed']);
+  });
+
+  it('follows a linked worktree .git file and commondir, and ignores fake .git folders above a real repo', async () => {
+    const main = makeRepo('[remote "origin"]\n\turl = https://github.com/org/wt-app.git\n', {
+      'worktrees/wt/HEAD': 'ref: refs/heads/feat\n',
+      'worktrees/wt/commondir': '../..\n',
+    });
+    const wt = path.join(tmp, `wt${n++}`);
+    mkdirSync(wt);
+    writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(main, '.git', 'worktrees', 'wt')}\n`);
+    expect(await readLocalRemoteRepos(wt)).toEqual(['github.com/org/wt-app']);
+
+    const inner = path.join(main, 'nested');
+    mkdirSync(path.join(inner, '.git'), { recursive: true });
+    expect(await readLocalRemoteRepos(inner)).toEqual(['github.com/org/wt-app']);
+  });
+
+  it('returns empty for missing folders, non-repos, and network-share gitdir or symlinks', async () => {
+    expect(await readLocalRemoteRepos(path.join(tmp, 'does-not-exist'))).toEqual([]);
+    const plain = path.join(tmp, `plain${n++}`);
+    mkdirSync(plain);
+    expect(await readLocalRemoteRepos(plain)).toEqual([]);
+
+    const unc = path.join(tmp, `unc${n++}`);
+    mkdirSync(unc);
+    writeFileSync(path.join(unc, '.git'), 'gitdir: //evil.invalid/share/repo\n');
+    expect(await readLocalRemoteRepos(unc)).toEqual([]);
+
+    const sym = makeRepo('');
+    rmSync(path.join(sym, '.git', 'config'));
+    try {
+      symlinkSync('//evil.invalid/share/config', path.join(sym, '.git', 'config'), 'file');
+      expect(await readLocalRemoteRepos(sym)).toEqual([]);
+    } catch {
+      // Symlinks may be unavailable on this Windows configuration.
+    }
+  });
+
+  it('matches real git config --local --no-includes in a repo and its linked worktree', async (ctx) => {
+    const git = findGit();
+    if (!git) return ctx.skip();
+    const repo = path.join(tmp, `real-${n++}`);
+    const wt = path.join(tmp, `real-wt-${n++}`);
+    mkdirSync(repo);
+    const run = (cwd: string, args: string[]) => execFileSync(git, args, { cwd, encoding: 'utf8', windowsHide: true });
+    run(repo, ['init', '-q', '-b', 'main']);
+    run(repo, ['config', 'user.email', 'test@quiver.test']);
+    run(repo, ['config', 'user.name', 'Test']);
+    run(repo, ['remote', 'add', 'origin', 'git@github.com:me/fork.git']);
+    run(repo, ['remote', 'add', 'upstream', 'https://github.com/org/repo.git']);
+    run(repo, ['config', 'remote.origin.gh-resolved', 'base']);
+    writeFileSync(path.join(repo, 'a.txt'), 'a\n');
+    run(repo, ['add', 'a.txt']);
+    run(repo, ['commit', '-q', '-m', 'init']);
+    run(repo, ['worktree', 'add', '-q', '-b', 'feat', wt]);
+    const fromGit = (cwd: string) => reposOfRemotes(run(cwd, ['config', '--local', '--no-includes', '--get-regexp', '^remote\\..*\\.(url|gh-resolved)$']));
+    expect(await readLocalRemoteRepos(repo)).toEqual(fromGit(repo));
+    expect(await readLocalRemoteRepos(wt)).toEqual(fromGit(wt));
   });
 });
