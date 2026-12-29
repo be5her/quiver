@@ -34,8 +34,8 @@ export class LinkOpener {
   private busy = false;
   /** A link came while another was being opened. */
   private more = false;
-  /** A startup link fetched alongside initial host state before `take()` drains the queue. */
-  private prefetched: string | null = null;
+  /** A link that did not wait in the host (`openUrl`), until its turn; the last one, as there. */
+  private given: string | null = null;
 
   /** Register what the modules' links open; returns the function that takes them out. */
   register(): () => void {
@@ -44,23 +44,29 @@ export class LinkOpener {
   }
 
   /**
+   * Open a link that was pasted into Quiver, or taken from the host already. It gets the questions of any other: the
+   * user pasted it, but someone else wrote it.
+   */
+  openUrl(url: string): Promise<void> {
+    this.given = url;
+    return this.take();
+  }
+
+  /**
    * Open the link that waits in the host, if one does. One at a time, so two never ask or switch at once: those that
    * come meanwhile wait in the host, which keeps the last.
    */
-  async take(initialUrl?: string | null): Promise<void> {
-    if (initialUrl) this.prefetched = initialUrl;
+  async take(): Promise<void> {
     this.more = true;
     if (this.busy) return;
     this.busy = true;
     try {
       while (this.more) {
         this.more = false;
-        let url = this.prefetched;
-        if (url !== null) {
-          this.prefetched = null;
-        } else {
-          url = (await this.host.invoke<{ url: string | null }>('link.take', {}, null)).url;
-        }
+        const given = this.given;
+        this.given = null;
+        if (given) await this.open(given);
+        const { url } = await this.host.invoke<{ url: string | null }>('link.take', {}, null);
         if (url) await this.open(url);
       }
     } finally {
@@ -148,21 +154,13 @@ export class LinkOpener {
 
   /** A link must not take the place of a question the user is being asked. */
   private dialogFree(): Promise<void> {
-    return this.when(() => this.dialogs.pending() === null);
-  }
-
-  /** Resolves once `ready`; throws `Dropped` if `gone` comes first. */
-  private when(ready: () => boolean, gone: () => boolean = () => false): Promise<void> {
-    if (untracked(gone)) return Promise.reject(new Dropped());
-    if (untracked(ready)) return Promise.resolve();
-    return new Promise((resolve, reject) => {
+    if (untracked(this.dialogs.pending) === null) return Promise.resolve();
+    return new Promise((resolve) => {
       const ref = effect(
         () => {
-          const over = gone();
-          if (!over && !ready()) return;
+          if (this.dialogs.pending() !== null) return;
           ref.destroy();
-          if (over) reject(new Dropped());
-          else resolve();
+          resolve();
         },
         { injector: this.injector },
       );

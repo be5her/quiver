@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { reposOfRemotes } from '../deep-link';
-import { checkGitDir, findGit, localFileStamp, localPathKind, networkGitDirRefusal, readLocalRemoteRepos, unwrapGit } from './git';
+import { checkGitDir, findGit, localFileStamp, localPathKind, networkGitDirRefusal, readRemoteRepos, unwrapGit } from './git';
 
 // The pre-check reads a repository's files as text before any git runs; these repositories are folders made by hand
 // (HEAD, objects, refs), no git needed.
@@ -212,7 +212,7 @@ describe('unwrapGit', () => {
   });
 });
 
-describe('readLocalRemoteRepos', () => {
+describe('readRemoteRepos', () => {
   const tmp = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'quiver-remotes-')));
   afterAll(() => rmSync(tmp, { recursive: true, force: true }));
   let n = 0;
@@ -238,10 +238,10 @@ describe('readLocalRemoteRepos', () => {
     );
     const sub = path.join(dir, 'a', 'b');
     mkdirSync(sub, { recursive: true });
-    expect(await readLocalRemoteRepos(sub)).toEqual(['github.com/org/app', 'github.com/me/fork']);
+    expect(await readRemoteRepos(sub)).toEqual(['github.com/org/app', 'github.com/me/fork']);
     // Editing the remote on disk takes effect immediately (no stale cache).
     writeFileSync(path.join(dir, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/Org/Renamed.git\n');
-    expect(await readLocalRemoteRepos(dir)).toEqual(['github.com/org/renamed']);
+    expect(await readRemoteRepos(dir)).toEqual(['github.com/org/renamed']);
   });
 
   it('follows a linked worktree .git file and commondir, and ignores fake .git folders above a real repo', async () => {
@@ -252,29 +252,29 @@ describe('readLocalRemoteRepos', () => {
     const wt = path.join(tmp, `wt${n++}`);
     mkdirSync(wt);
     writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(main, '.git', 'worktrees', 'wt')}\n`);
-    expect(await readLocalRemoteRepos(wt)).toEqual(['github.com/org/wt-app']);
+    expect(await readRemoteRepos(wt)).toEqual(['github.com/org/wt-app']);
 
     const inner = path.join(main, 'nested');
     mkdirSync(path.join(inner, '.git'), { recursive: true });
-    expect(await readLocalRemoteRepos(inner)).toEqual(['github.com/org/wt-app']);
+    expect(await readRemoteRepos(inner)).toEqual(['github.com/org/wt-app']);
   });
 
   it('returns empty for missing folders, non-repos, and network-share gitdir or symlinks', async () => {
-    expect(await readLocalRemoteRepos(path.join(tmp, 'does-not-exist'))).toEqual([]);
+    expect(await readRemoteRepos(path.join(tmp, 'does-not-exist'))).toEqual([]);
     const plain = path.join(tmp, `plain${n++}`);
     mkdirSync(plain);
-    expect(await readLocalRemoteRepos(plain)).toEqual([]);
+    expect(await readRemoteRepos(plain)).toEqual([]);
 
     const unc = path.join(tmp, `unc${n++}`);
     mkdirSync(unc);
     writeFileSync(path.join(unc, '.git'), 'gitdir: //evil.invalid/share/repo\n');
-    expect(await readLocalRemoteRepos(unc)).toEqual([]);
+    expect(await readRemoteRepos(unc)).toEqual([]);
 
     const sym = makeRepo('');
     rmSync(path.join(sym, '.git', 'config'));
     try {
       symlinkSync('//evil.invalid/share/config', path.join(sym, '.git', 'config'), 'file');
-      expect(await readLocalRemoteRepos(sym)).toEqual([]);
+      expect(await readRemoteRepos(sym)).toEqual([]);
     } catch {
       // Symlinks may be unavailable on this Windows configuration.
     }
@@ -297,8 +297,14 @@ describe('readLocalRemoteRepos', () => {
     run(repo, ['add', 'a.txt']);
     run(repo, ['commit', '-q', '-m', 'init']);
     run(repo, ['worktree', 'add', '-q', '-b', 'feat', wt]);
-    const fromGit = (cwd: string) => reposOfRemotes(run(cwd, ['config', '--local', '--no-includes', '--get-regexp', '^remote\\..*\\.(url|gh-resolved)$']));
-    expect(await readLocalRemoteRepos(repo)).toEqual(fromGit(repo));
-    expect(await readLocalRemoteRepos(wt)).toEqual(fromGit(wt));
+    const fromGit = (cwd: string) =>
+      reposOfRemotes(
+        run(cwd, ['config', '--local', '--no-includes', '--get-regexp', '^remote\\..*\\.(url|gh-resolved)$'])
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => ({ key: l.slice(0, l.indexOf(' ')), value: l.slice(l.indexOf(' ') + 1) })),
+      );
+    expect(await readRemoteRepos(repo)).toEqual(fromGit(repo));
+    expect(await readRemoteRepos(wt)).toEqual(fromGit(wt));
   });
 });

@@ -21,7 +21,7 @@ export class ShellStartup {
   private readonly toasts = inject(Toasts);
   private readonly links = inject(LinkOpener);
   private readonly destroyRef = inject(DestroyRef);
-  /** Statuses the host has announced already: newer than what `load` was answered. */
+  /** What the host has announced already: newer than what `load` was answered. */
   private readonly heard = new Set<'mcp.status' | 'app.update' | 'link.opened'>();
 
   constructor() {
@@ -52,10 +52,10 @@ export class ShellStartup {
       }),
       this.actions.register(),
       this.links.register(),
-      // One that comes while the page loads is taken at the end of `load`.
+      // One that comes while the page loads is taken by `load`.
       this.host.on('link.opened', () => {
         this.heard.add('link.opened');
-        return this.app.ready() && this.takeLink();
+        if (this.app.ready()) this.takeLink();
       }),
     ];
     this.destroyRef.onDestroy(() => offs.forEach((off) => off()));
@@ -98,8 +98,9 @@ export class ShellStartup {
     if (!this.heard.has('mcp.status')) this.app.mcpStatus.set(info.mcp);
     if (!this.heard.has('app.update')) this.app.update.set(info.update);
     this.app.ready.set(true);
-    if (this.heard.has('link.opened')) this.takeLink();
-    else if (initialLink.url) void this.links.take(initialLink.url).catch((err) => this.toasts.error(err));
+    // Taken from the host above, so it is nowhere else; opening it also looks for one that came since.
+    if (initialLink.url) void this.links.openUrl(initialLink.url).catch((err) => this.toasts.error(err));
+    else if (this.heard.has('link.opened')) this.takeLink();
     void preloadViews();
   }
 

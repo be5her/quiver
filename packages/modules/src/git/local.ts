@@ -49,7 +49,7 @@ import {
   type HostApi,
   type WorkspaceApi,
 } from '@quiver/core';
-import { assertLocalGitDir, checkGitDir, findGit, forgetGit, localFileStamp, localPathKind, readLocalRemoteRepos, runToEnd, type GitDirCheck, type RunToEndResult } from '@quiver/core/node';
+import { assertLocalGitDir, checkGitDir, findGit, forgetGit, localFileStamp, localPathKind, readRemoteRepos, runToEnd, type GitDirCheck, type RunToEndResult } from '@quiver/core/node';
 import { accountGitEnv, accountNetworkEnv } from './account';
 
 // The git CLI, run in the workspace folder. Every call is a separate process with stdin closed and prompts turned
@@ -543,7 +543,7 @@ export async function repoRoot(cwd: string): Promise<string> {
 const REMOTES_TIMEOUT_MS = 2_000;
 
 /**
- * The repositories a folder's git remotes name (`reposOfConfigEntries`), the one it is shared as first; none outside a
+ * The repositories a folder's git remotes name (`reposOfRemotes`), the one it is shared as first; none outside a
  * repository or for a folder that is gone. Read straight from the repository's own config file without starting git or
  * following includes, so this needs no trust and also works for a folder that is not open.
  */
@@ -551,7 +551,7 @@ export async function remoteRepos(cwd: string): Promise<string[]> {
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
-      readLocalRemoteRepos(cwd),
+      readRemoteRepos(cwd),
       new Promise<string[]>((resolve) => {
         timer = setTimeout(() => resolve([]), REMOTES_TIMEOUT_MS);
         timer.unref();

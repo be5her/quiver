@@ -39,21 +39,25 @@ export class ShellPersistence {
     this.saveTree();
   }
 
-  /** Ensure a workspace's persisted tabs are restored; shares one read with the active-workspace effect. */
+  /**
+   * Restore a workspace's tabs unless they are; shares one read with the effect that does it for the workspace on
+   * screen. One closed meanwhile is left alone: its tabs would count as restored, and as none, when it opens again.
+   */
   ensureTabsHydrated(id: string): Promise<void> {
+    const wanted = () => !this.tabs.scope(id).hydrated && this.app.workspaces().some((w) => w.id === id);
     if (untracked(() => this.tabs.scope(id)).hydrated) return Promise.resolve();
     let pending = this.hydratingTabs.get(id);
     if (!pending) {
       pending = this.host
         .invoke<{ value: PersistedTabs | null }>('workspace.state.get', { key: TABS_KEY }, id)
         .then(({ value }) => {
-          if (untracked(() => this.tabs.scope(id)).hydrated) return;
+          if (!untracked(wanted)) return;
           // Drafts (history replays and quick requests) are not persisted, so drop tabs that would load nothing.
           const { tabs, activeTabId } = restorableTabs(value?.tabs ?? [], value?.activeTabId ?? null);
           this.tabs.hydrate(id, tabs, activeTabId);
         })
         .catch(() => {
-          if (!untracked(() => this.tabs.scope(id)).hydrated) this.tabs.hydrate(id, [], null);
+          if (untracked(wanted)) this.tabs.hydrate(id, [], null);
         })
         .finally(() => {
           if (this.hydratingTabs.get(id) === pending) this.hydratingTabs.delete(id);

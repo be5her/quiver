@@ -50,7 +50,7 @@ Links carry no text that would be run, such as SQL; views that run on opening (l
 
 Links open one after another. One that comes while Quiver asks or says something about another waits for that; of several waiting, the last one opens.
 
-Links are not clickable everywhere: GitHub, for one, shows custom schemes as plain text. There, paste the link into the browser's address bar or the system's Run box.
+Links are not clickable everywhere: GitHub, for one, shows custom schemes as plain text. There, copy the link, press `Ctrl+K` in Quiver, paste it and press Enter; the browser's address bar and the system's Run box work too. A pasted link opens under the same rules and with the same questions as a clicked one, and the palette says what is wrong with one that is not a link Quiver can open.
 
 ## Installing
 
@@ -60,7 +60,8 @@ An installed Quiver registers the scheme: on Windows for your user when it start
 
 - `packages/core/src/deep-link.ts` knows only what all links share: the shape, the length, the project and the names of remotes.
 - Each module declares what its links open in `links` of its `defineModuleUI`, with `linkTarget` from `packages/ui/src/links/links.ts`: a zod schema for its parameters (and `id` for one `find` does not look up), `find` to read the item from a workspace that is not on screen yet, `open` to show it, and `ofTab` to write the link of an open tab. The name of a target is the type of the tab it opens. A tab adds what it shows with `injectTabLink`, and `DeepLinks.menuItem` is Copy link for a sidebar's menu. The names `repo` and `workspace` are taken.
-- `src/renderer/src/app/link-opener.ts` does the rest: it parses, checks the id and the parameters, starts preloading the target view's chunk, finds the workspace, reads the item, asks before it switches, hydrates the workspace's tabs before switching and calls the module.
-- The main process (`src/main/index.ts`) takes the single-instance lock before loading `src/main/boot.ts` (the host and modules), so a second launch hands its link over and exits immediately. The first instance keeps the link in the host (`Host.openLink`) and shows the window, which takes it with `link.take`.
+- `src/renderer/src/app/link-opener.ts` does the rest: it parses, checks the id and the parameters, starts loading the code of the view, finds the workspace, reads the item, asks before it switches, restores the workspace's tabs, switches and calls the module.
+- The main process gets the link from the command line, a second launch or macOS's `open-url`, keeps it in the host (`Host.openLink`) and shows the window, which takes it with `link.take`. One pasted into the command palette goes to `LinkOpener.openUrl`, which gives it its turn among those.
+- On Windows and Linux every click starts a second Quiver, which hands its command line to the first and quits. `src/main/index.ts` therefore holds nothing but that lock; the rest of the main process is in `src/main/boot.ts`, loaded only by the first. Keep imports out of `index.ts`: each is paid on every click.
 - A target whose tab or sidebar reaches a server by being shown says `connects`, and its `open` sets `held` on the tab. The tab then disables what it would load (`enabled` of its resources) and shows `HeldNotice`, whose Load clears it; opening the tab again without `held` clears it too.
 - A new target must keep to [what a link may do](#what-a-link-may-do). Add it to the table above and to the list in `src/main/smoke/link-checks.ts`, which opens every one and copies it back.

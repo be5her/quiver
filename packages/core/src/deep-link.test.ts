@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEEP_LINK_MAX_LENGTH, deepLinkInArgs, firstMatching, formatDeepLink, parseDeepLink, repoKey, reposOfConfigEntries, reposOfRemotes } from './deep-link';
+import { DEEP_LINK_MAX_LENGTH, deepLinkInArgs, firstMatching, formatDeepLink, parseDeepLink, repoKey, reposOfRemotes } from './deep-link';
 
 describe('parseDeepLink', () => {
   it('reads the target, id, project and the parameters of the target', () => {
@@ -102,33 +102,17 @@ describe('repoKey', () => {
 });
 
 describe('reposOfRemotes', () => {
-  const line = (name: string, repo: string) => `remote.${name}.url https://github.com/${repo}.git`;
+  const url = (name: string, value: string | null) => ({ key: `remote.${name}.url`, value });
 
   it('puts the repository a project is shared as first', () => {
-    expect(reposOfRemotes([line('origin', 'me/fork'), line('backup', 'me/backup'), line('upstream', 'org/app'), 'remote.origin.fetch +refs/heads/*'].join('\n'))).toEqual(['github.com/org/app', 'github.com/me/fork', 'github.com/me/backup']);
+    const entries = [url('origin', 'https://github.com/me/fork.git'), url('backup', 'https://github.com/me/backup.git'), url('upstream', 'https://github.com/org/app.git'), { key: 'remote.origin.fetch', value: '+refs/heads/*' }];
+    expect(reposOfRemotes(entries)).toEqual(['github.com/org/app', 'github.com/me/fork', 'github.com/me/backup']);
   });
 
   it('follows gh repo set-default, lists a repository once and skips folders', () => {
-    const output = [line('origin', 'org/app'), 'remote.dotted.name.url git@github.com:Org/App.git', line('fork', 'me/fork'), 'remote.fork.gh-resolved base', 'remote.local.url D:/bare'].join('\r\n');
-    expect(reposOfRemotes(output)).toEqual(['github.com/me/fork', 'github.com/org/app']);
-    expect(reposOfRemotes('')).toEqual([]);
-  });
-});
-
-describe('reposOfConfigEntries', () => {
-  it('ranks and deduplicates parsed git config entries identically to reposOfRemotes', () => {
-    expect(
-      reposOfConfigEntries([
-        { key: 'remote.origin.url', value: 'https://github.com/org/app.git' },
-        { key: 'remote.dotted.name.url', value: 'git@github.com:Org/App.git' },
-        { key: 'remote.fork.url', value: 'https://github.com/me/fork.git' },
-        { key: 'remote.fork.gh-resolved', value: 'base' },
-        { key: 'remote.upstream.url', value: 'https://github.com/base/app.git' },
-        { key: 'remote.local.url', value: 'D:/bare' },
-        { key: 'remote.empty.url', value: null },
-        { key: 'remote.origin.fetch', value: '+refs/heads/*' },
-      ]),
-    ).toEqual(['github.com/me/fork', 'github.com/base/app', 'github.com/org/app']);
+    const entries = [url('origin', 'https://github.com/org/app.git'), url('dotted.name', 'git@github.com:Org/App.git'), url('fork', 'https://github.com/me/fork.git'), { key: 'remote.fork.gh-resolved', value: 'base' }, url('local', 'D:/bare'), url('empty', null)];
+    expect(reposOfRemotes(entries)).toEqual(['github.com/me/fork', 'github.com/org/app']);
+    expect(reposOfRemotes([])).toEqual([]);
   });
 });
 

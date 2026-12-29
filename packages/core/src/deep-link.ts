@@ -147,35 +147,12 @@ function azureKey(host: string, path: string): string | null {
   return org ? `dev.azure.com/${org}/${project}/${repo}` : null;
 }
 
-function rankRemotes(remotes: { name: string; repo: string }[], marked: ReadonlySet<string>): string[] {
-  const rank = (name: string) => (marked.has(name) ? 0 : ['upstream', 'github', 'origin'].indexOf(name) + 1 || 4);
-  return [...new Set(remotes.sort((a, b) => rank(a.name) - rank(b.name)).map((r) => r.repo))];
-}
-
 /**
- * The repositories in `git config --get-regexp` output of `remote.<name>.url` and `remote.<name>.gh-resolved`, the one
- * a project is shared as first: what `gh repo set-default` marked, then upstream, github, origin, then the rest. With
- * a fork that is the repository it was forked from, which everyone working on the project has.
+ * The repositories the remotes of a parsed git config (`parseGitConfigText`) name, the one a project is shared as
+ * first: what `gh repo set-default` marked, then upstream, github, origin, then the rest. With a fork that is the
+ * repository it was forked from, which everyone working on the project has.
  */
-export function reposOfRemotes(configOutput: string): string[] {
-  const remotes: { name: string; repo: string }[] = [];
-  const marked = new Set<string>();
-  for (const line of configOutput.split(/\r?\n/)) {
-    const match = /^remote\.(.+)\.(url|gh-resolved) (.+)$/.exec(line);
-    if (!match) continue;
-    const [, name, key, value] = match;
-    if (key === 'gh-resolved') {
-      if (value === 'base') marked.add(name);
-      continue;
-    }
-    const repo = repoKey(value);
-    if (repo) remotes.push({ name, repo });
-  }
-  return rankRemotes(remotes, marked);
-}
-
-/** Same as `reposOfRemotes`, from parsed config entries (`parseGitConfigText`) without starting git. */
-export function reposOfConfigEntries(entries: readonly { key: string; value: string | null }[]): string[] {
+export function reposOfRemotes(entries: readonly { key: string; value: string | null }[]): string[] {
   const remotes: { name: string; repo: string }[] = [];
   const marked = new Set<string>();
   for (const { key, value } of entries) {
@@ -190,7 +167,8 @@ export function reposOfConfigEntries(entries: readonly { key: string; value: str
     const repo = repoKey(value);
     if (repo) remotes.push({ name, repo });
   }
-  return rankRemotes(remotes, marked);
+  const rank = (name: string) => (marked.has(name) ? 0 : ['upstream', 'github', 'origin'].indexOf(name) + 1 || 4);
+  return [...new Set(remotes.sort((a, b) => rank(a.name) - rank(b.name)).map((r) => r.repo))];
 }
 
 /**
