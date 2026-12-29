@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEEP_LINK_MAX_LENGTH, deepLinkInArgs, formatDeepLink, parseDeepLink, repoKey, reposOfRemotes } from './deep-link';
+import { DEEP_LINK_MAX_LENGTH, deepLinkInArgs, firstMatching, formatDeepLink, parseDeepLink, repoKey, reposOfRemotes } from './deep-link';
 
 describe('parseDeepLink', () => {
   it('reads the target, id, project and the parameters of the target', () => {
@@ -102,15 +102,72 @@ describe('repoKey', () => {
 });
 
 describe('reposOfRemotes', () => {
-  const line = (name: string, repo: string) => `remote.${name}.url https://github.com/${repo}.git`;
+  const url = (name: string, value: string | null) => ({ key: `remote.${name}.url`, value });
 
   it('puts the repository a project is shared as first', () => {
-    expect(reposOfRemotes([line('origin', 'me/fork'), line('backup', 'me/backup'), line('upstream', 'org/app'), 'remote.origin.fetch +refs/heads/*'].join('\n'))).toEqual(['github.com/org/app', 'github.com/me/fork', 'github.com/me/backup']);
+    const entries = [url('origin', 'https://github.com/me/fork.git'), url('backup', 'https://github.com/me/backup.git'), url('upstream', 'https://github.com/org/app.git'), { key: 'remote.origin.fetch', value: '+refs/heads/*' }];
+    expect(reposOfRemotes(entries)).toEqual(['github.com/org/app', 'github.com/me/fork', 'github.com/me/backup']);
   });
 
   it('follows gh repo set-default, lists a repository once and skips folders', () => {
-    const output = [line('origin', 'org/app'), 'remote.dotted.name.url git@github.com:Org/App.git', line('fork', 'me/fork'), 'remote.fork.gh-resolved base', 'remote.local.url D:/bare'].join('\r\n');
-    expect(reposOfRemotes(output)).toEqual(['github.com/me/fork', 'github.com/org/app']);
-    expect(reposOfRemotes('')).toEqual([]);
+    const entries = [url('origin', 'https://github.com/org/app.git'), url('dotted.name', 'git@github.com:Org/App.git'), url('fork', 'https://github.com/me/fork.git'), { key: 'remote.fork.gh-resolved', value: 'base' }, url('local', 'D:/bare'), url('empty', null)];
+    expect(reposOfRemotes(entries)).toEqual(['github.com/me/fork', 'github.com/org/app']);
+    expect(reposOfRemotes([])).toEqual([]);
+  });
+});
+
+describe('firstMatching', () => {
+  const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  it('returns the earliest match without waiting for slower items after it', async () => {
+    const started = performance.now();
+    const found = await firstMatching(['fast', 'slow'], async (item) => {
+      if (item === 'slow') await wait(5000);
+      return item === 'fast';
+    });
+    expect(found).toBe('fast');
+    expect(performance.now() - started).toBeLessThan(200);
+  });
+
+  it('keeps priority order when an earlier item finishes within the grace window', async () => {
+    const found = await firstMatching(
+      ['first', 'second'],
+      async (item) => {
+        if (item === 'first') await wait(25);
+        return true;
+      },
+      200,
+    );
+    expect(found).toBe('first');
+  });
+
+  it('falls back to a later match when an earlier item hangs past the grace window', async () => {
+    const started = performance.now();
+    const found = await firstMatching(
+      ['hung', 'ready'],
+      async (item) => {
+        if (item === 'hung') await wait(5000);
+        return item === 'ready';
+      },
+      40,
+    );
+    expect(found).toBe('ready');
+    expect(performance.now() - started).toBeLessThan(300);
+  });
+
+  it('gives up after the time given, but not on a match it has', async () => {
+    const never = new Promise<boolean>(() => {});
+    expect(await firstMatching(['a'], () => never, 300, 10)).toBeNull();
+    expect(await firstMatching(['a', 'b'], (item) => (item === 'b' ? Promise.resolve(true) : never), 5000, 10)).toBe('b');
+  });
+
+  it('returns null when nothing matches or checks reject', async () => {
+    expect(await firstMatching([], async () => true)).toBeNull();
+    expect(
+      await firstMatching(['a', 'b'], async (item) => {
+        if (item === 'a') throw new Error('unreadable');
+        return false;
+      }),
+    ).toBeNull();
   });
 });

@@ -69,6 +69,7 @@ async function getServer(w: WorkspaceApi, id: string): Promise<MockServer> {
 
 /** Remember the ports of these servers in the global config, so new servers in any project on this machine avoid them. */
 async function rememberPorts(host: HostApi, w: WorkspaceApi, servers: MockServer[]): Promise<void> {
+  if (!servers.length) return;
   const withServers = (current: MockPortRecord[]) => servers.reduce((next, s) => withPortRecord(next, { port: s.port, workspace: w.path, serverId: s.id, name: s.name }), current);
   // Decided on the list as it is on disk at the write, so a port another workspace or process recorded (or dropped)
   // meanwhile is seen: nothing changes when every record is already there.
@@ -215,10 +216,12 @@ const serverDelete = defineCommand({
   input: z.object({ id: z.string() }),
   handler: async ({ id }, ctx) => {
     const w = ws(ctx);
+    // Out of the store first, so one that is about to start by itself finds it gone or is stopped here.
+    const deleted = await w.store.remove(MOCK_COLLECTION, id);
     await runtime.remove(w, id);
     await forgetPort(ctx.host, w, id);
     await forgetAutoRun(ctx, 'mock-server', id);
-    return { deleted: await w.store.remove(MOCK_COLLECTION, id) };
+    return { deleted };
   },
 });
 
@@ -441,24 +444,50 @@ async function replaySecrets(ctx: CommandContext, serverId: string, requestId: s
   return [...(captured ? capturedSecretValues(captured) : []), ...(await agentSecretValues(w, ctx.host))];
 }
 
+/**
+ * Start a server that starts by itself, as it is saved now: commands run while the workspace opens, so it may have been
+ * deleted or changed since the servers were listed, or while its approval was looked up.
+ */
+async function autoStart(workspace: WorkspaceApi, host: HostApi, id: string): Promise<void> {
+  const saved = async () => MockServerSchema.safeParse(await workspace.store.get<MockServer>(MOCK_COLLECTION, id)).data;
+  let server = await saved();
+  for (;;) {
+    if (!server?.autoStart) return;
+    const checked = server;
+    if (!(await mayAutoRun(workspace, host, 'mock-server', id, `mock server "${checked.name}"`, () => mockAutoRunSpec(checked)))) return;
+    server = await saved();
+    if (JSON.stringify(server) === JSON.stringify(checked)) break;
+  }
+  if (host.workspaces.get(workspace.id) !== workspace) return;
+  try {
+    await runtime.start(workspace, host, server!);
+  } catch (err) {
+    console.warn(`[quiver] mock server "${server!.name}" did not start: ${(err as Error).message}`);
+  }
+}
+
+const openingMock = new Map<string, Promise<void>>();
+
 export const mockModule = defineModule({
   id: 'mock',
   collections: { [MOCK_COLLECTION]: MockServerSchema },
   commands: [serverList, serverGet, serverSave, serverDelete, serverStart, serverStop, routeSave, routeDelete, requestList, requestGet, requestClear, requestWait, requestReplay],
-  onWorkspaceOpen: async (workspace, host) => {
-    const servers = await listServers(workspace);
-    await rememberPorts(host, workspace, servers);
-    if (!autoRunEnabled(host)) return;
-    for (const server of servers) {
-      if (!server.autoStart) continue;
-      if (!(await mayAutoRun(workspace, host, 'mock-server', server.id, `mock server "${server.name}"`, () => mockAutoRunSpec(server)))) continue;
-      try {
-        await runtime.start(workspace, host, server);
-      } catch (err) {
-        console.warn(`[quiver] mock server "${server.name}" did not start: ${(err as Error).message}`);
-      }
-    }
+  onWorkspaceOpened: (workspace, host) => {
+    const work = (async () => {
+      const servers = await listServers(workspace);
+      if (host.workspaces.get(workspace.id) !== workspace) return;
+      await rememberPorts(host, workspace, servers);
+      if (!autoRunEnabled(host) || host.workspaces.get(workspace.id) !== workspace) return;
+      for (const { id } of servers.filter((s) => s.autoStart)) await autoStart(workspace, host, id);
+    })().finally(() => {
+      if (openingMock.get(workspace.id) === work) openingMock.delete(workspace.id);
+    });
+    openingMock.set(workspace.id, work);
+    return work;
   },
-  onWorkspaceClose: (workspace) => runtime.closeWorkspace(workspace),
+  onWorkspaceClose: async (workspace) => {
+    await openingMock.get(workspace.id);
+    await runtime.closeWorkspace(workspace);
+  },
   onStop: () => runtime.stopAll(),
 });

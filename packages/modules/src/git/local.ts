@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, readFileSync, realpathSync, watch, type FSWatcher } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   GIT_BASE_ARGS,
@@ -30,7 +31,6 @@ import {
   parseStatusV2,
   parseTags,
   parseWorktreeList,
-  reposOfRemotes,
   sameWorktreePath,
   splitPatch,
   worktreeRefusal,
@@ -50,7 +50,7 @@ import {
   type HostApi,
   type WorkspaceApi,
 } from '@quiver/core';
-import { assertLocalGitDir, findGit, forgetGit, localFileStamp, localPathKind, runToEnd, type GitDirCheck, type RunToEndResult } from '@quiver/core/node';
+import { assertLocalGitDir, checkGitDir, findGit, forgetGit, localFileStamp, localPathKind, readRemoteRepos, runToEnd, type GitDirCheck, type RunToEndResult } from '@quiver/core/node';
 import { accountGitEnv, accountNetworkEnv } from './account';
 
 // The git CLI, run in the workspace folder. Every call is a separate process with stdin closed and prompts turned
@@ -540,23 +540,69 @@ export async function repoRoot(cwd: string): Promise<string> {
   return (await repoDirs(cwd)).root;
 }
 
-/** Reading the remotes is one small file; a folder on a drive that does not answer must not hold a link up. */
-const REMOTES_TIMEOUT_MS = 10_000;
+/** Reading the remotes is one small file; this is for a drive that has to wake up first. */
+const REMOTES_TIMEOUT_MS = 5_000;
+
+/**
+ * The drive a folder is on, as far as its path tells: the server of a network path, a Windows drive, elsewhere the
+ * first two folders (`/Volumes/disk`, `/mnt/disk`), or as many as lead to a disk of a user's own (`/media/me/disk`,
+ * `/run/media/me/disk`). Null for the one the user's home is on, which is there.
+ */
+export function driveOf(folder: string, home = os.homedir(), p: Pick<typeof path, 'resolve' | 'parse' | 'sep'> = path): string | null {
+  const drive = (at: string) => {
+    const full = p.resolve(at);
+    const { root } = p.parse(full);
+    if (isUncPath(root)) return full.replace(/^[\\/]{2}[?.][\\/]UNC/i, '').split(/[\\/]+/)[1].toLowerCase();
+    if (p.sep === '\\') return root.toLowerCase();
+    const parts = full.split('/');
+    return parts.slice(0, parts[1] === 'media' ? 4 : parts[1] === 'run' && parts[2] === 'media' ? 5 : 3).join('/');
+  };
+  const own = drive(folder);
+  return own === drive(home) ? null : own;
+}
+
+/** The drives folders are being read on, but the home one (`driveOf`): the last read, and the clocks of all that wait. */
+const drives = new Map<string, { last: Promise<unknown>; waiting: Set<() => void> }>();
 
 /**
  * The repositories a folder's git remotes name (`reposOfRemotes`), the one it is shared as first; none outside a
- * repository, without git or for a folder that is gone. Only the repository's own config file is
- * read, which runs nothing it names, so this needs no trust and also works for a folder that is not open.
+ * repository or for a folder that is gone, null when its drive cannot be reached or does not answer in time. Read
+ * straight from the repository's own config file without starting git or following includes, so this needs no trust and
+ * also works for a folder that is not open. Node reads files on four threads, and a drive that is gone holds one for
+ * every folder asked for, many seconds long, so each drive is asked for one folder at a time: the folders of the others
+ * still get read. The time runs from the drive's last answer, so a slow one gets through all of its folders.
  */
-export async function remoteRepos(cwd: string): Promise<string[]> {
-  // Starting git in a folder that is gone fails as if git were missing, and git would be looked for again.
-  if (!existsSync(cwd)) return [];
-  try {
-    const { code, stdout } = await rawGit(cwd, ['config', '--local', '--no-includes', '--get-regexp', '^remote\\..*\\.(url|gh-resolved)$'], { allowFailure: true, timeoutMs: REMOTES_TIMEOUT_MS });
-    return code === 0 ? reposOfRemotes(stdout) : [];
-  } catch {
-    return [];
-  }
+export function remoteRepos(cwd: string, read: (cwd: string) => Promise<string[] | null> = readRemoteRepos, timeoutMs = REMOTES_TIMEOUT_MS): Promise<string[] | null> {
+  const name = driveOf(cwd);
+  return new Promise((resolve) => {
+    let timer: NodeJS.Timeout | undefined;
+    let settled = false;
+    const drive = name === null ? null : (drives.get(name) ?? { last: Promise.resolve(), waiting: new Set() });
+    const settle = (repos: string[] | null) => {
+      settled = true;
+      clearTimeout(timer);
+      drive?.waiting.delete(wait);
+      resolve(repos);
+    };
+    const wait = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => settle(null), timeoutMs);
+      timer.unref();
+    };
+    const turn = async () => {
+      if (settled) return;
+      settle(await read(cwd).catch(() => null));
+      for (const again of drive?.waiting ?? []) again();
+    };
+    wait();
+    if (name === null || !drive) return void turn();
+    drive.waiting.add(wait);
+    const last = drive.last.then(turn).then(() => {
+      if (drive.last === last) drives.delete(name);
+    });
+    drive.last = last;
+    drives.set(name, drive);
+  });
 }
 
 /**
@@ -831,6 +877,7 @@ export async function remoteDefaultBranch(root: string, remote: string, interact
 // ---------- watcher ----------
 
 const watchers = new Map<string, { close(): void }>();
+const startingWatchers = new Map<string, Promise<void>>();
 
 type WatchReason = 'status' | 'branches' | 'stashes' | 'worktrees';
 
@@ -845,7 +892,20 @@ const OPERATION_MARKERS = new Set(['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEA
  * A folder that is not a repository (yet) gets no watcher; the next git command there tries again.
  */
 export async function ensureWatcher(ws: WorkspaceApi, host: HostApi): Promise<void> {
-  if (watchers.has(ws.id)) return;
+  if (watchers.has(ws.id) || (host.workspaces && host.workspaces.get(ws.id) !== ws)) return;
+  const inFlight = startingWatchers.get(ws.id);
+  if (inFlight) return inFlight;
+  // A folder outside any repository has nothing to watch; skip starting git just to hear "not a git repository".
+  const pre = checkGitDir(ws.path);
+  if (pre.refusal || !pre.gitDir) return;
+  const start = startWatcher(ws, host).finally(() => {
+    if (startingWatchers.get(ws.id) === start) startingWatchers.delete(ws.id);
+  });
+  startingWatchers.set(ws.id, start);
+  return start;
+}
+
+async function startWatcher(ws: WorkspaceApi, host: HostApi): Promise<void> {
   let dirs: RepoDirs;
   try {
     // Gated like any git command: an untrusted repository gets no watcher until it is trusted (git.config.trust starts it).
@@ -853,7 +913,7 @@ export async function ensureWatcher(ws: WorkspaceApi, host: HostApi): Promise<vo
   } catch {
     return;
   }
-  if (watchers.has(ws.id)) return;
+  if (watchers.has(ws.id) || (host.workspaces && host.workspaces.get(ws.id) !== ws)) return;
   const pending = new Set<WatchReason>();
   let timer: NodeJS.Timeout | undefined;
   let closed = false;
@@ -961,7 +1021,8 @@ export async function ensureWatcher(ws: WorkspaceApi, host: HostApi): Promise<vo
   });
 }
 
-export function stopWatcher(workspaceId: string): void {
+export async function stopWatcher(workspaceId: string): Promise<void> {
+  await startingWatchers.get(workspaceId);
   watchers.get(workspaceId)?.close();
   watchers.delete(workspaceId);
 }

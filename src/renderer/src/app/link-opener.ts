@@ -1,13 +1,16 @@
 import { Injector, Service, effect, inject, runInInjectionContext, untracked } from '@angular/core';
 import { QuiverError, parseDeepLink, toErrorPayload, type DeepLink, type RecentWorkspace, type WorkspaceInfo } from '@quiver/core';
-import { AppState, DeepLinks, Dialogs, HostBridge, TabsState, type LinkTarget } from '@quiver/ui';
+import { AppState, DeepLinks, Dialogs, HostBridge, type LinkTarget } from '@quiver/ui';
 import { z } from 'zod';
-import { modules } from './modules';
+import { moduleById, modules, preload, tabLoader } from './modules';
+import { ShellPersistence } from './persistence';
 
 /** The folders `git.repo.find` found for a repository. */
 interface RepoFolders {
   open: WorkspaceInfo[];
   recent: RecentWorkspace[];
+  /** When none has it: the paths of those that could not be reached, so nobody knows. */
+  unanswered?: string[];
 }
 
 /** The user said no, or went elsewhere meanwhile: the link is dropped without a word. */
@@ -26,14 +29,14 @@ const ItemIdSchema = z.string().regex(/^[\w.-]{1,128}$/, 'it is not the id of an
 export class LinkOpener {
   private readonly app = inject(AppState);
   private readonly host = inject(HostBridge);
-  private readonly tabs = inject(TabsState);
   private readonly dialogs = inject(Dialogs);
   private readonly links = inject(DeepLinks);
+  private readonly persistence = inject(ShellPersistence);
   private readonly injector = inject(Injector);
   private busy = false;
   /** A link came while another was being opened. */
   private more = false;
-  /** The link the user gave in Quiver itself, waiting for its turn; the last one, as in the host. */
+  /** A link that did not wait in the host (`openUrl`), until its turn; the last one, as there. */
   private given: string | null = null;
 
   /** Register what the modules' links open; returns the function that takes them out. */
@@ -42,7 +45,10 @@ export class LinkOpener {
     return this.links.register(Object.assign({}, ...targets) as Record<string, LinkTarget>);
   }
 
-  /** Open a link the user pasted into Quiver, with the questions of any other: it was still written by someone else. */
+  /**
+   * Open a link that was pasted into Quiver, or taken from the host already. It gets the questions of any other: the
+   * user pasted it, but someone else wrote it.
+   */
   openUrl(url: string): Promise<void> {
     this.given = url;
     return this.take();
@@ -79,20 +85,29 @@ export class LinkOpener {
       // All that can be wrong with the link itself is known before anything on screen changes.
       if (link.id !== null) checked(target.id ?? ItemIdSchema, link.id, 'Its id');
       const params = target.params ? checked(target.params, link.params, 'Its parameter') : {};
+      // Start loading the local JS chunks for the tab (and sidebar when it will switch) while IPC or a question runs.
+      const loader = tabLoader(link.target);
+      if (loader) void preload(loader);
+      if (!target.connects) {
+        const mod = moduleById(link.target.split('.')[0]);
+        if (mod) void preload(mod.sidebar);
+      }
       const { workspaceId, agreed } = await this.workspaceOf(link);
+      // Only hydrate tabs in parallel with `target.find` when this workspace is already on screen or the user already
+      // agreed to open it; never start reading another project's state before the user agrees.
+      const mayHydrate = agreed || untracked(this.app.activeWorkspaceId) === workspaceId;
+      const hydrating = mayHydrate ? this.persistence.ensureTabsHydrated(workspaceId) : null;
       const item = link.id !== null && target.find ? await target.find(link.id, workspaceId) : { id: link.id ?? '' };
       if (!agreed) await this.askToSwitch(workspaceId);
-      // Closed by the user while the item was read or the question was on screen.
-      if (!untracked(this.app.workspaces).some((w) => w.id === workspaceId)) return;
+      // Hydrate the workspace's tabs before switching to it so the previous active tab is never mounted for a frame.
+      const beforeSwitch = untracked(this.app.activeWorkspaceId);
+      const restored = await (hydrating ?? this.persistence.ensureTabsHydrated(workspaceId));
+      // Closed or closing, or the user switched somewhere else while tabs were restoring.
+      if (!restored || !untracked(this.app.workspaces).some((w) => w.id === workspaceId)) return;
+      if (untracked(this.app.activeWorkspaceId) !== beforeSwitch && untracked(this.app.activeWorkspaceId) !== workspaceId) return;
       this.app.activeWorkspaceId.set(workspaceId);
       // At once, so a project shown for the first time does not bring up another module's sidebar meanwhile.
       if (!target.connects) this.app.setActiveModule(link.target.split('.')[0]);
-      // Restoring a workspace's tabs replaces the ones it has, so a tab opened before that would be gone. They are only
-      // restored while the workspace is on screen: a user who leaves it does not want the link's tab later either.
-      await this.when(
-        () => this.tabs.scope(workspaceId).hydrated,
-        () => this.app.activeWorkspaceId() !== workspaceId,
-      );
       target.open(item, params);
     } catch (err) {
       if (err instanceof Dropped) return;
@@ -109,8 +124,11 @@ export class LinkOpener {
     let folders: RepoFolders;
     let missing: string;
     if (link.repo) {
-      folders = await this.host.invoke<RepoFolders>('git.repo.find', { repo: link.repo }, null);
-      missing = `It is for ${link.repo}, and no folder opened in Quiver is a clone of it. Open the project's folder, then the link again.`;
+      folders = await this.host.invoke<RepoFolders>('git.repo.find', { repo: link.repo, prefer: untracked(this.app.activeWorkspaceId) }, null);
+      const silent = folders.unanswered ?? [];
+      missing = silent.length
+        ? `It is for ${link.repo}. Quiver could not tell whether you have it, because this could not be reached:\n${silent.slice(0, 3).join('\n')}${silent.length > 3 ? `\nand ${silent.length - 3} more` : ''}\nCheck that the drive is connected, then open the link again.`
+        : `It is for ${link.repo}, and no folder opened in Quiver is a clone of it. Open the project's folder, then the link again.`;
     } else if (link.workspace) {
       const is = (w: WorkspaceInfo) => w.id === link.workspace;
       folders = { open: untracked(this.app.workspaces).filter(is), recent: (await this.host.invoke<RecentWorkspace[]>('workspace.recent', {}, null)).filter(is) };
@@ -141,19 +159,13 @@ export class LinkOpener {
 
   /** A link must not take the place of a question the user is being asked. */
   private dialogFree(): Promise<void> {
-    return this.when(() => this.dialogs.pending() === null);
-  }
-
-  /** Resolves once `ready`; throws `Dropped` if `gone` comes first. */
-  private when(ready: () => boolean, gone: () => boolean = () => false): Promise<void> {
-    return new Promise((resolve, reject) => {
+    if (untracked(this.dialogs.pending) === null) return Promise.resolve();
+    return new Promise((resolve) => {
       const ref = effect(
         () => {
-          const over = gone();
-          if (!over && !ready()) return;
+          if (this.dialogs.pending() !== null) return;
           ref.destroy();
-          if (over) reject(new Dropped());
-          else resolve();
+          resolve();
         },
         { injector: this.injector },
       );

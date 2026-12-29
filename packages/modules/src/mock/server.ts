@@ -200,8 +200,10 @@ export class MockRuntime {
     return s.logLoaded;
   }
 
+  /** Also while it is starting: what an agent may do to a stopped server only, it may not do then. */
   isRunning(workspaceId: string, serverId: string): boolean {
-    return Boolean(this.peek(workspaceId, serverId)?.http);
+    const s = this.peek(workspaceId, serverId);
+    return Boolean(s?.http || s?.starting);
   }
 
   async summary(ws: WorkspaceApi, definition: MockServer): Promise<MockServerSummary> {
@@ -259,8 +261,14 @@ export class MockRuntime {
     return this.summary(ws, definition);
   }
 
+  /** A server's state once it has finished starting, if it was: what stops or changes it must not come in between. */
+  private async settled(workspaceId: string, serverId: string): Promise<ServerState | undefined> {
+    await this.peek(workspaceId, serverId)?.starting?.catch(() => undefined);
+    return this.peek(workspaceId, serverId);
+  }
+
   async stop(ws: WorkspaceApi, serverId: string): Promise<boolean> {
-    const s = this.peek(ws.id, serverId);
+    const s = await this.settled(ws.id, serverId);
     if (!s?.http) return false;
     const server = s.http;
     s.http = null;
@@ -271,7 +279,7 @@ export class MockRuntime {
 
   /** Take a saved definition into account: routes change live, a new port or host restarts the listener. */
   async apply(ws: WorkspaceApi, host: HostApi, definition: MockServer): Promise<void> {
-    const s = this.peek(ws.id, definition.id);
+    const s = await this.settled(ws.id, definition.id);
     if (!s) return;
     s.host = host;
     const rebind = Boolean(s.http) && (s.definition.port !== definition.port || s.definition.host !== definition.host);
@@ -282,7 +290,8 @@ export class MockRuntime {
     }
     if (rebind) {
       await this.stop(ws, definition.id);
-      await this.start(ws, host, definition);
+      // Deleted, or the workspace closed, while it stopped.
+      if (this.peek(ws.id, definition.id) === s) await this.start(ws, host, definition);
     } else {
       this.notify(s, 'servers');
     }

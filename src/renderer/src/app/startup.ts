@@ -21,8 +21,8 @@ export class ShellStartup {
   private readonly toasts = inject(Toasts);
   private readonly links = inject(LinkOpener);
   private readonly destroyRef = inject(DestroyRef);
-  /** Statuses the host has announced already: newer than what `load` was answered. */
-  private readonly heard = new Set<'mcp.status' | 'app.update'>();
+  /** What the host has announced already: newer than what `load` was answered. */
+  private readonly heard = new Set<'mcp.status' | 'app.update' | 'link.opened'>();
 
   constructor() {
     inject(ShellPersistence);
@@ -52,8 +52,11 @@ export class ShellStartup {
       }),
       this.actions.register(),
       this.links.register(),
-      // One that comes while the page loads is taken at the end of `load`.
-      this.host.on('link.opened', () => this.app.ready() && this.takeLink()),
+      // One that comes while the page loads is taken by `load`.
+      this.host.on('link.opened', () => {
+        this.heard.add('link.opened');
+        if (this.app.ready()) this.takeLink();
+      }),
     ];
     this.destroyRef.onDestroy(() => offs.forEach((off) => off()));
     this.theme.followSystem(this.destroyRef);
@@ -80,11 +83,12 @@ export class ShellStartup {
 
   /** Load the initial state; the shell renders once this resolves. */
   async load(): Promise<void> {
-    const [config, commands, workspaces, info] = await Promise.all([
+    const [config, commands, workspaces, info, initialLink] = await Promise.all([
       this.host.invoke<GlobalConfig>('config.get', {}, null),
       this.host.listCommands(),
       this.host.invoke<WorkspaceInfo[]>('workspace.list', {}, null),
       this.host.invoke<{ mcp: { running: boolean; port: number }; update: UpdateState }>('app.info', {}, null),
+      this.host.invoke<{ url: string | null }>('link.take', {}, null),
     ]);
     this.app.config.set(config);
     this.theme.apply(config.theme, config.palette);
@@ -94,7 +98,9 @@ export class ShellStartup {
     if (!this.heard.has('mcp.status')) this.app.mcpStatus.set(info.mcp);
     if (!this.heard.has('app.update')) this.app.update.set(info.update);
     this.app.ready.set(true);
-    this.takeLink();
+    // Taken from the host above, so it is nowhere else; opening it also looks for one that came since.
+    if (initialLink.url) void this.links.openUrl(initialLink.url).catch((err) => this.toasts.error(err));
+    else if (this.heard.has('link.opened')) this.takeLink();
     void preloadViews();
   }
 

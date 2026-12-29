@@ -18,7 +18,7 @@ export function createMainWindow(options: { show?: boolean; prepare?: (win: Brow
     title: 'Quiver',
     icon: process.platform === 'darwin' ? undefined : iconPath,
     webPreferences: {
-      preload: join(__dirname, '../preload/index.js'),
+      preload: join(app.getAppPath(), 'out/preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -51,7 +51,7 @@ export function createMainWindow(options: { show?: boolean; prepare?: (win: Brow
     });
   }
 
-  const load = () => (process.env.ELECTRON_RENDERER_URL ? win.loadURL(process.env.ELECTRON_RENDERER_URL) : win.loadFile(join(__dirname, '../renderer/index.html')));
+  const load = () => (process.env.ELECTRON_RENDERER_URL ? win.loadURL(process.env.ELECTRON_RENDERER_URL) : win.loadFile(join(app.getAppPath(), 'out/renderer/index.html')));
   if (options.prepare) void options.prepare(win).then(load);
   else void load();
   return win;

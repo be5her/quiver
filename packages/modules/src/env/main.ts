@@ -482,12 +482,28 @@ const fileExport = defineCommand({
   },
 });
 
+const openingEnv = new Map<string, Promise<void>>();
+
 export const envModule = defineModule({
   id: 'env',
   commands: [fileList, fileRead, fileWrite, fileSet, fileUnset, fileCreate, fileDelete, fileDiff, fileSync, profileList, profileUse, backupList, backupRestore, fileImport, fileExport, ...secretsCommands],
-  onWorkspaceOpen: async (workspace, host) => {
-    await listFiles(workspace, host).catch((err) => console.warn(`[quiver] env files of "${workspace.name}" not scanned: ${(err as Error).message}`));
+  // Only the folder list is needed to watch for changes; git flags and file contents wait until the view asks for them.
+  onWorkspaceOpened: (workspace, host) => {
+    const scan = scanEnvFiles(workspace.path)
+      .then((rels) => {
+        // The workspace may have closed while scanning: never leave a watcher holding a closed folder open.
+        if (host.workspaces.get(workspace.id) === workspace) watcher.sync(workspace, host, [...new Set(rels.map(envPathDir))]);
+      })
+      .catch((err) => console.warn(`[quiver] env files of "${workspace.name}" not scanned: ${(err as Error).message}`))
+      .finally(() => {
+        if (openingEnv.get(workspace.id) === scan) openingEnv.delete(workspace.id);
+      });
+    openingEnv.set(workspace.id, scan);
+    return scan;
   },
-  onWorkspaceClose: (workspace) => watcher.stop(workspace),
+  onWorkspaceClose: async (workspace) => {
+    await openingEnv.get(workspace.id);
+    watcher.stop(workspace);
+  },
   onStop: () => watcher.stopAll(),
 });

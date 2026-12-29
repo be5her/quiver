@@ -282,8 +282,8 @@ const configTrust = defineCommand({
 
 export const localCommands: CommandDefinition[] = [status, branchList, log, diff, show, fetch, checkout, branchCreate, stage, unstage, commit, pull, push, configStatus, configTrust];
 
-/** The repository watcher's lifecycle, spread into the git module. */
+/** The repository watcher's lifecycle, spread into the git module. Runs behind the open so opening a folder never waits on git. */
 export const localLifecycle = {
-  onWorkspaceOpen: (ws: WorkspaceApi, host: HostApi) => local.ensureWatcher(ws, host),
+  onWorkspaceOpened: (ws: WorkspaceApi, host: HostApi) => local.ensureWatcher(ws, host),
   onWorkspaceClose: (ws: WorkspaceApi) => local.stopWatcher(ws.id),
 };
