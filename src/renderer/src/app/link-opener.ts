@@ -9,7 +9,7 @@ import { ShellPersistence } from './persistence';
 interface RepoFolders {
   open: WorkspaceInfo[];
   recent: RecentWorkspace[];
-  /** When none has it: the paths of those that did not answer, so nobody knows. */
+  /** When none has it: the paths of those that could not be reached, so nobody knows. */
   unanswered?: string[];
 }
 
@@ -127,7 +127,7 @@ export class LinkOpener {
       folders = await this.host.invoke<RepoFolders>('git.repo.find', { repo: link.repo, prefer: untracked(this.app.activeWorkspaceId) }, null);
       const silent = folders.unanswered ?? [];
       missing = silent.length
-        ? `It is for ${link.repo}. Quiver could not tell whether you have it, because this did not answer:\n${silent.slice(0, 3).join('\n')}${silent.length > 3 ? `\nand ${silent.length - 3} more` : ''}\nCheck that the drive is connected, then open the link again.`
+        ? `It is for ${link.repo}. Quiver could not tell whether you have it, because this could not be reached:\n${silent.slice(0, 3).join('\n')}${silent.length > 3 ? `\nand ${silent.length - 3} more` : ''}\nCheck that the drive is connected, then open the link again.`
         : `It is for ${link.repo}, and no folder opened in Quiver is a clone of it. Open the project's folder, then the link again.`;
     } else if (link.workspace) {
       const is = (w: WorkspaceInfo) => w.id === link.workspace;

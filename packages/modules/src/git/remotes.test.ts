@@ -16,9 +16,9 @@ const never = new Promise<never>(() => {});
 describe('driveOf', () => {
   it('tells drives and servers apart, and gives null for the one the home folder is on', () => {
     const win = (folder: string) => driveOf(folder, 'C:\\Users\\me', path.win32);
-    expect([win('c:\\code\\a'), win('D:\\a\\b'), win('\\\\NAS\\one\\a'), win('//nas/two/b'), win('\\\\wsl$\\Ubuntu\\home')]).toEqual([null, 'd:\\', 'nas', 'nas', 'wsl$']);
+    expect([win('c:\\code\\a'), win('D:\\a\\b'), win('\\\\NAS\\one\\a'), win('//nas/two/b'), win('\\\\wsl$\\Ubuntu\\home'), win('\\\\?\\UNC\\nas\\one\\a')]).toEqual([null, 'd:\\', 'nas', 'nas', 'wsl$', 'nas']);
     const posix = (folder: string) => driveOf(folder, '/home/me', path.posix);
-    expect([posix('/home/me/a'), posix('/mnt/nas/a/b'), posix('/mnt/nas/c'), posix('/')]).toEqual([null, '/mnt/nas', '/mnt/nas', '/']);
+    expect([posix('/home/me/a'), posix('/mnt/nas/a/b'), posix('/mnt/nas/c'), posix('/'), posix('/media/me/ssd/a'), posix('/run/media/me/ssd/a')]).toEqual([null, '/mnt/nas', '/mnt/nas', '/', '/media/me/ssd', '/run/media/me/ssd']);
   });
 });
 
@@ -43,6 +43,17 @@ describe('remoteRepos', () => {
     wake();
     expect(await remoteRepos(on('dead', 'f'), read, 1000)).toEqual([on('dead', 'f')]);
     expect(asked).toEqual([on('dead', 'a'), on('alive', 'x'), on('dead', 'f')]);
+  });
+
+  it('gets through every folder of a slow drive, however long all of them take', async () => {
+    const read = async (folder: string) => (await pause(60), [folder]);
+    const folders = Array.from({ length: 8 }, (_, i) => on('slow', String(i)));
+    expect(await Promise.all(folders.map((f) => remoteRepos(f, read, 250)))).toEqual(folders.map((f) => [f]));
+  });
+
+  it('does not take a drive that fails for a folder without remotes', async () => {
+    expect(await remoteRepos(on('down', 'a'), async () => null, 100)).toBeNull();
+    expect(await remoteRepos(on('down', 'b'), () => Promise.reject(new Error('EIO')), 100)).toBeNull();
   });
 });
 
@@ -85,7 +96,7 @@ describe('git.repo', () => {
     answers({ a: [], b: null, c: null });
     const found = await find(ctx(['a', 'b'], ['c']), 'a');
     expect([found.open, found.recent, found.unanswered]).toEqual([[], [], ['/b', '/c']]);
-    await expect(command('git.repo.get').handler({}, ctx(['b'], []))).rejects.toThrow('did not answer');
+    await expect(command('git.repo.get').handler({}, ctx(['b'], []))).rejects.toThrow('could not be reached');
     await pause(0);
     answers({ a: [] });
     expect(await command('git.repo.get').handler({}, ctx(['a'], []))).toEqual({ repo: null });

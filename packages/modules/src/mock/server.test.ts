@@ -34,6 +34,7 @@ describe('MockRuntime', () => {
     const definition = MockServerSchema.parse({ id: 'm2', name: 'm', port: await freePort(), createdAt: '', updatedAt: '' });
     try {
       const starting = runtime.start(ws, host, definition);
+      expect(runtime.isRunning('w1', 'm2')).toBe(true);
       expect(await runtime.stop(ws, 'm2')).toBe(true);
       await starting;
       expect(runtime.isRunning('w1', 'm2')).toBe(false);
@@ -41,6 +42,11 @@ describe('MockRuntime', () => {
       void runtime.start(ws, host, definition);
       await runtime.apply(ws, host, moved);
       expect((await runtime.summary(ws, moved)).url).toContain(String(moved.port));
+      // Deleted while it moves back: nothing is started for it any more.
+      const moving = runtime.apply(ws, host, definition);
+      await runtime.remove(ws, 'm2');
+      await moving;
+      expect(runtime.isRunning('w1', 'm2')).toBe(false);
     } finally {
       await runtime.stop(ws, 'm2');
     }

@@ -110,7 +110,7 @@ export class ShellPersistence {
           if (!cancelled) this.tree.hydrate(id, value && typeof value === 'object' ? value : {});
         })
         .catch((err: unknown) => {
-          if (!isClosed(err)) this.tree.hydrate(id, {});
+          if (!cancelled && !isClosed(err)) this.tree.hydrate(id, {});
         });
     });
   }

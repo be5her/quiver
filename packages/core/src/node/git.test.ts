@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -280,6 +280,12 @@ describe('readRemoteRepos', () => {
       linked = false;
     }
     if (linked) expect(await readRemoteRepos(sym)).toEqual([]);
+  });
+
+  it.runIf(process.platform === 'win32')('tells a drive or a share that is not there from a folder that is gone', async () => {
+    const letter = [...'QRTUVWXYZ'].find((l) => !existsSync(`${l}:\\`));
+    if (letter) expect(await readRemoteRepos(`${letter}:\\project`)).toBeNull();
+    expect(await readRemoteRepos('\\\\localhost\\quiver-no-such-share\\project')).toBeNull();
   });
 
   it('finds the repository of a folder opened through a link to a subfolder of it, as git does', async () => {

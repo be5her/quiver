@@ -200,8 +200,10 @@ export class MockRuntime {
     return s.logLoaded;
   }
 
+  /** Also while it is starting: what an agent may do to a stopped server only, it may not do then. */
   isRunning(workspaceId: string, serverId: string): boolean {
-    return Boolean(this.peek(workspaceId, serverId)?.http);
+    const s = this.peek(workspaceId, serverId);
+    return Boolean(s?.http || s?.starting);
   }
 
   async summary(ws: WorkspaceApi, definition: MockServer): Promise<MockServerSummary> {
@@ -288,7 +290,8 @@ export class MockRuntime {
     }
     if (rebind) {
       await this.stop(ws, definition.id);
-      await this.start(ws, host, definition);
+      // Deleted, or the workspace closed, while it stopped.
+      if (this.peek(ws.id, definition.id) === s) await this.start(ws, host, definition);
     } else {
       this.notify(s, 'servers');
     }

@@ -478,13 +478,19 @@ export function localFileStamp(file: string, trustRoot: string): string {
  * The repositories the remotes of the repository `cwd` is in name (`reposOfRemotes`), from its config file as it is
  * now, without git and without what the file includes; none outside a repository or when anything on the way cannot be
  * read or leads to a network share (`LocalFs`). Looked for from the folder's real path up, as git does: a link to a
- * subfolder of a repository is in that repository. Only the first look at the folder may wait for a drive to answer,
- * and it holds nothing else up.
+ * subfolder of a repository is in that repository. Null when its drive or server cannot be reached, so nobody knows.
+ * Only the first look at the folder may wait for a drive to answer, and it holds nothing else up.
  */
-export async function readRemoteRepos(cwd: string): Promise<string[]> {
+export async function readRemoteRepos(cwd: string): Promise<string[] | null> {
   const given = path.resolve(cwd);
   try {
-    if (!(await stat(given)).isDirectory()) return [];
+    const found = await stat(given).catch((err: unknown) => err);
+    if (found instanceof Error) {
+      // Gone, if the drive it was on is there. A server that is down gives another error, at once when Windows
+      // remembers it, and a drive letter that is not there the same one as a folder.
+      return isMissing(found) && (await stat(path.parse(given).root).then(() => true, () => false)) ? [] : null;
+    }
+    if (!(found as Stats).isDirectory()) return [];
     // Some volumes (a RAM disk's, say) have no real path to give.
     const start = await realpath(given).catch(() => given);
     const local = new LocalFs(start);

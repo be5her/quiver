@@ -545,57 +545,64 @@ const REMOTES_TIMEOUT_MS = 5_000;
 
 /**
  * The drive a folder is on, as far as its path tells: the server of a network path, a Windows drive, elsewhere the
- * first two folders (`/Volumes/disk`, `/mnt/disk`). Null for the one the user's home is on, which is there.
+ * first two folders (`/Volumes/disk`, `/mnt/disk`), or as many as lead to a disk of a user's own (`/media/me/disk`,
+ * `/run/media/me/disk`). Null for the one the user's home is on, which is there.
  */
 export function driveOf(folder: string, home = os.homedir(), p: Pick<typeof path, 'resolve' | 'parse' | 'sep'> = path): string | null {
   const drive = (at: string) => {
     const full = p.resolve(at);
     const { root } = p.parse(full);
-    if (isUncPath(root)) return root.split(/[\\/]+/)[1].toLowerCase();
-    return p.sep === '\\' ? root.toLowerCase() : full.split('/').slice(0, 3).join('/');
+    if (isUncPath(root)) return full.replace(/^[\\/]{2}[?.][\\/]UNC/i, '').split(/[\\/]+/)[1].toLowerCase();
+    if (p.sep === '\\') return root.toLowerCase();
+    const parts = full.split('/');
+    return parts.slice(0, parts[1] === 'media' ? 4 : parts[1] === 'run' && parts[2] === 'media' ? 5 : 3).join('/');
   };
   const own = drive(folder);
   return own === drive(home) ? null : own;
 }
 
-/** The last read of each drive but the home one (`driveOf`): the next waits for it. */
-const driveReads = new Map<string, Promise<unknown>>();
+/** The drives folders are being read on, but the home one (`driveOf`): the last read, and the clocks of all that wait. */
+const drives = new Map<string, { last: Promise<unknown>; waiting: Set<() => void> }>();
 
 /**
  * The repositories a folder's git remotes name (`reposOfRemotes`), the one it is shared as first; none outside a
- * repository or for a folder that is gone, null when its drive did not answer in time. Read straight from the
- * repository's own config file without starting git or following includes, so this needs no trust and also works for a
- * folder that is not open. Node reads files on four threads, and a drive that is gone holds one for every folder asked
- * for, many seconds long, so each drive is asked for one folder at a time: the folders of the others still get read.
+ * repository or for a folder that is gone, null when its drive cannot be reached or does not answer in time. Read
+ * straight from the repository's own config file without starting git or following includes, so this needs no trust and
+ * also works for a folder that is not open. Node reads files on four threads, and a drive that is gone holds one for
+ * every folder asked for, many seconds long, so each drive is asked for one folder at a time: the folders of the others
+ * still get read. The time runs from the drive's last answer, so a slow one gets through all of its folders.
  */
-export async function remoteRepos(cwd: string, read: (cwd: string) => Promise<string[]> = readRemoteRepos, timeoutMs = REMOTES_TIMEOUT_MS): Promise<string[] | null> {
-  const drive = driveOf(cwd);
-  let late = false;
-  const before = drive === null ? undefined : driveReads.get(drive);
-  const reading: Promise<string[] | null> = before ? before.then(() => (late ? null : read(cwd))) : read(cwd);
-  if (drive !== null) {
-    const done = reading
-      .catch(() => {})
-      .then(() => {
-        if (driveReads.get(drive) === done) driveReads.delete(drive);
-      });
-    driveReads.set(drive, done);
-  }
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      reading,
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => {
-          late = true;
-          resolve(null);
-        }, timeoutMs);
-        timer.unref();
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
+export function remoteRepos(cwd: string, read: (cwd: string) => Promise<string[] | null> = readRemoteRepos, timeoutMs = REMOTES_TIMEOUT_MS): Promise<string[] | null> {
+  const name = driveOf(cwd);
+  return new Promise((resolve) => {
+    let timer: NodeJS.Timeout | undefined;
+    let settled = false;
+    const drive = name === null ? null : (drives.get(name) ?? { last: Promise.resolve(), waiting: new Set() });
+    const settle = (repos: string[] | null) => {
+      settled = true;
+      clearTimeout(timer);
+      drive?.waiting.delete(wait);
+      resolve(repos);
+    };
+    const wait = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => settle(null), timeoutMs);
+      timer.unref();
+    };
+    const turn = async () => {
+      if (settled) return;
+      settle(await read(cwd).catch(() => null));
+      for (const again of drive?.waiting ?? []) again();
+    };
+    wait();
+    if (name === null || !drive) return void turn();
+    drive.waiting.add(wait);
+    const last = drive.last.then(turn).then(() => {
+      if (drive.last === last) drives.delete(name);
+    });
+    drive.last = last;
+    drives.set(name, drive);
+  });
 }
 
 /**

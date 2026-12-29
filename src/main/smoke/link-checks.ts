@@ -221,12 +221,12 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
 
     // Shown for the first time while it is being closed: its tabs cannot be read any more, and must not count as none.
     const closing = await scratchProject(t, 'closing');
+    let release = () => {};
     try {
       const { id } = await closing.reopen();
       await run('workspace.state.set', { key: 'ui.tabs', value: { tabs: [{ id: 'kept', type: 'api.cookies', title: 'Cookie jar', data: {} }], activeTabId: 'kept' } }, id);
       const session = host.workspaces.get(id)!;
       const dispose = session.dispose.bind(session);
-      let release = () => {};
       const gate = new Promise<void>((resolve) => (release = resolve));
       session.dispose = () => gate.then(dispose);
       const show = async () => {
@@ -246,6 +246,7 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
       await js(`document.querySelector('[data-testid=workspace-tab][data-drag-id="${opened.id}"]').click()`);
       await see(onScreen(opened.id));
     } finally {
+      release();
       await closing.dispose();
     }
 

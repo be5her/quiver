@@ -14,7 +14,7 @@ export interface GitRepoFolders {
   open: WorkspaceInfo[];
   /** Folders opened before and closed since, the latest first. */
   recent: RecentWorkspace[];
-  /** When none has it: the paths of those whose drive did not answer, so one of them may. */
+  /** When none has it: the paths of those whose drive did not answer or is not there, so one of them may. */
   unanswered: string[];
 }
 
@@ -27,7 +27,7 @@ const get = defineCommand({
   input: z.object({}),
   handler: async (_i, ctx): Promise<{ repo: string | null }> => {
     const repos = await local.remoteRepos(ctx.workspace!.path);
-    if (!repos) throw new QuiverError('REQUEST_FAILED', `${ctx.workspace!.path} did not answer, so its git remote is not known. Check that the drive is connected and try again.`);
+    if (!repos) throw new QuiverError('REQUEST_FAILED', `${ctx.workspace!.path} could not be reached, so its git remote is not known. Check that the drive is connected and try again.`);
     return { repo: repos[0] ?? null };
   },
 });
@@ -62,6 +62,7 @@ const find = defineCommand({
     ];
     const asked: { found: GitRepoFolders; matches: Promise<boolean> }[] = [];
     for (const [i, stage] of stages.entries()) {
+      if (!stage.length && i < stages.length - 1) continue;
       asked.push(...stage.map(({ path, found }) => ({ found, matches: hasRepo({ path }) })));
       const match = await firstMatching(asked, (a) => a.matches, SLOW_MS, i < stages.length - 1 ? SLOW_MS : undefined);
       if (match) return match.found;
