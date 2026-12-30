@@ -521,11 +521,11 @@ describe('the table browser filter', () => {
   });
 
   it('reads SQL for Metabase as SQL Server does too', () => {
-    for (const sql of ['SELECT 1 DROP TABLE t', "SELECT 1 EXEC ('drop table t')", 'SELECT 1 GOTO x', 'EXPLAIN DELETE FROM t', 'SHOW CREATE USER x', 'SHOW CREATE TABLE t (a int)', 'SHOW TABLES DROP TABLE t', 'USE master DROP DATABASE x',
+    for (const sql of ['SELECT 1 DROP TABLE t', "SELECT 1 EXEC ('drop table t')", 'SELECT 1 GOTO x', '(SELECT 1) DROP TABLE t', 'SELECT 1 IF 1 = 1 COMMIT ELSE SELECT 2', 'EXPLAIN DELETE FROM t', 'SHOW CREATE USER x', 'SHOW CREATE TABLE t (a int)', 'SHOW TABLES DROP TABLE t', 'USE master DROP DATABASE x',
       "SELECT [a'] DROP TABLE t --']", "/* /* */ ' */ DROP TABLE [a'b] --'", 'SELECT 1 AS [a; SELECT `] DROP TABLE t --`]', 'SELECT 1 /* /* */ ; SELECT ` */ */ DROP TABLE t --`', 'SELECT 1 -- x\r DROP TABLE t', "SELECT * FROM OPENQUERY(other, 'DELETE t')", 'UPDATE t SET a = 1']) {
       expect([sql, metabaseSqlIsReadOnly(sql)]).toEqual([sql, false]);
     }
-    for (const sql of ['SELECT * FROM [dbo].[Order set] WITH (NOLOCK)', 'SHOW TABLES', 'SHOW CREATE TABLE `a`.`t`', 'SHOW CREATE TABLE a.t', 'EXPLAIN SELECT * FROM t', 'DESCRIBE t', 'SELECT `drop`, `a--b` FROM `p.d.t`', "SELECT 'drop table t', t.set, a AS use FROM t USE INDEX (i)",
+    for (const sql of ['SELECT * FROM [dbo].[Order set] WITH (NOLOCK)', 'SHOW TABLES', 'SELECT commit FROM t WHERE set IS NULL ORDER BY backup DESC', 'SELECT CONVERT(a, CHAR CHARACTER SET utf8mb4) FROM t', 'SHOW CREATE TABLE `a`.`t`', 'SHOW CREATE TABLE a.t', 'EXPLAIN SELECT * FROM t', 'DESCRIBE t', 'SELECT `drop`, `a--b` FROM `p.d.t`', "SELECT 'drop table t', t.set, a AS use FROM t USE INDEX (i)",
       'WITH a AS (SELECT 1) SELECT CASE WHEN x = 1 THEN 2 END FROM a; SELECT 2;', "SELECT * FROM t WHERE a LIKE '%\\_%' -- it's"]) {
       expect([sql, metabaseSqlIsReadOnly(sql)]).toEqual([sql, true]);
     }

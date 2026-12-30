@@ -275,7 +275,9 @@ const WRITE_FUNCTIONS = new Set([
   'PG_LOG_BACKEND_MEMORY_CONTEXTS',
   // MySQL: the server's files, named locks, sleeping and busy loops, UDFs that run commands, waiting on replication.
   'LOAD_FILE', 'GET_LOCK', 'RELEASE_LOCK', 'RELEASE_ALL_LOCKS', 'SLEEP', 'BENCHMARK', 'SYS_EXEC', 'SYS_EVAL', 'WAIT_FOR_EXECUTED_GTID_SET', 'MASTER_POS_WAIT', 'SOURCE_POS_WAIT',
-  'WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS', 'SERVICE_GET_WRITE_LOCKS', 'SERVICE_GET_READ_LOCKS', 'SERVICE_RELEASE_LOCKS', 'MASTER_GTID_WAIT',
+  'ASYNCHRONOUS_CONNECTION_FAILOVER_ADD_SOURCE', 'ASYNCHRONOUS_CONNECTION_FAILOVER_DELETE_SOURCE', 'ASYNCHRONOUS_CONNECTION_FAILOVER_ADD_MANAGED', 'ASYNCHRONOUS_CONNECTION_FAILOVER_DELETE_MANAGED',
+  'ASYNCHRONOUS_CONNECTION_FAILOVER_RESET', 'GROUP_REPLICATION_SET_AS_PRIMARY', 'GROUP_REPLICATION_SWITCH_TO_SINGLE_PRIMARY_MODE', 'GROUP_REPLICATION_SWITCH_TO_MULTI_PRIMARY_MODE',
+  'GROUP_REPLICATION_SET_WRITE_CONCURRENCY', 'GROUP_REPLICATION_SET_COMMUNICATION_PROTOCOL', 'WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS', 'SERVICE_GET_WRITE_LOCKS', 'SERVICE_GET_READ_LOCKS', 'SERVICE_RELEASE_LOCKS', 'MASTER_GTID_WAIT',
   'PG_WAL_REPLAY_PAUSE', 'PG_WAL_REPLAY_RESUME', 'PG_COPY_PHYSICAL_REPLICATION_SLOT', 'PG_COPY_LOGICAL_REPLICATION_SLOT', 'PG_SYNC_REPLICATION_SLOTS',
   'PG_STAT_RESET_SUBSCRIPTION_STATS', 'PG_STAT_RESET_BACKEND_STATS', 'PG_LS_SUMMARIESDIR',
   'BRIN_SUMMARIZE_NEW_VALUES', 'BRIN_SUMMARIZE_RANGE', 'BRIN_DESUMMARIZE_RANGE', 'GIN_CLEAN_PENDING_LIST',
@@ -664,16 +666,21 @@ const SQL_SERVER_STATEMENT_WORDS = new Map<string, readonly string[] | null>([
   ['ADD', ['SIGNATURE', 'COUNTER', 'SENSITIVITY']], ['OPEN', ['SYMMETRIC', 'MASTER']], ['CLOSE', ['SYMMETRIC', 'MASTER', 'ALL']], ['BULK', ['INSERT']],
 ]);
 
-/** The first word of a statement's tokens that starts another one on SQL Server, or null. */
+/** Words that go on with an expression, so the one before is a name: `where commit is null`. No statement starts with one or ends before one. */
+const AFTER_NAME = new Set(['FROM', 'IS', 'IN', 'AND', 'OR', 'ASC', 'DESC', 'LIKE', 'BETWEEN']);
+
+/** The first word of a statement's tokens that starts another one on SQL Server, or null. No statement starts inside parentheses there. */
 export function sqlServerStatementWord(tokens: SqlToken[]): string | null {
   const isPunct = (at: number, text: string) => tokens[at]?.kind === 'punct' && tokens[at].text === text;
   const found = tokens.find((t, i) => {
-    const follows = t.kind === 'word' ? SQL_SERVER_STATEMENT_WORDS.get(t.text) : undefined;
-    if (follows === undefined || (follows && !follows.includes(tokens[i + 1]?.text))) return false;
-    // A name: t.set, a AS set, set = 1, f(set), (set, b). And MySQL's TRUNCATE(x, 2).
+    const next = tokens[i + 1];
+    const follows = t.kind === 'word' && t.depth === 0 ? SQL_SERVER_STATEMENT_WORDS.get(t.text) : undefined;
+    if (follows === undefined || (follows && !follows.includes(next?.text))) return false;
+    // A name: t.set, a AS set, set = 1, set, b, set IS NULL. And MySQL's TRUNCATE(x, 2).
     if (isPunct(i - 1, '.') || (tokens[i - 1]?.kind === 'word' && tokens[i - 1].text === 'AS')) return false;
-    if (t.text === 'USE' && ['INDEX', 'KEY'].includes(tokens[i + 1]?.text)) return false; // MySQL's hint; SQL Server reserves both words.
-    return !['=', '<', '>', '!', ',', ')'].some((c) => isPunct(i + 1, c)) && !(t.text === 'TRUNCATE' && isPunct(i + 1, '('));
+    if (t.text === 'USE' && ['INDEX', 'KEY'].includes(next?.text)) return false; // MySQL's hint; SQL Server reserves both words.
+    if (next?.kind === 'word' && AFTER_NAME.has(next.text)) return false;
+    return !['=', '<', '>', '!', ','].some((c) => isPunct(i + 1, c)) && !(t.text === 'TRUNCATE' && isPunct(i + 1, '('));
   });
   return found?.text ?? null;
 }
