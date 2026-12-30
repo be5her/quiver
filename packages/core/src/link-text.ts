@@ -32,20 +32,25 @@ const VARIABLES = 'holds {{variables}}, which a link cannot carry: write the val
  * and aws_s3 of PostgreSQL, the keyring and group replication of MySQL.
  */
 const REACHING_FUNCTIONS = new Set(
-  `openrowset opendatasource openquery external_query query remote_query dm_os_file_exists dm_os_enumerate_filesystem fn_get_audit_file fn_trace_gettable fn_xe_file_target_read_file openxml
+  `openrowset opendatasource openquery external_query query remote_query dm_os_file_exists dm_os_enumerate_filesystem fn_get_audit_file fn_trace_gettable openxml
   read_text read_blob read_csv read_csv_auto read_json read_json_auto read_json_objects read_json_objects_auto read_ndjson read_ndjson_auto read_ndjson_objects read_parquet parquet_scan
   parquet_metadata parquet_schema sniff_csv iceberg_scan delta_scan getenv duckdb_secrets which_secret
   read_files cloud_files read_kafka read_kinesis read_pubsub read_pulsar read_statestore secret try_secret ai_query
   sqlite_scan sqlite_query postgres_scan postgres_query postgres_execute mysql_scan mysql_query mysql_execute
   url urlcluster file filecluster s3 s3cluster gcs azureblobstorage azureblobstoragecluster hdfs hdfscluster cosn oss ytsaurus arrowflight remote remotesecure cluster clusterallreplicas executable executablepool jdbc odbc mysql postgresql mongodb
   redis sqlite reflect try_reflect java_method httpuritype bfilename
+  identifier query_table read_xlsx st_read sqlite_attach postgres_attach mysql_attach parquet_file_metadata parquet_kv_metadata delta_metadata vector_search get_presigned_url directory
+  hive hivecluster gcscluster osscluster cosncluster prometheusquery prometheusqueryrange lambda_sync lambda_async add_job run_job move_partitions_to_table copy_table close_session close_all_sessions
+  run_command_on_workers run_command_on_all_nodes run_command_on_shards run_command_on_placements pg_clear_relation_stats pg_clear_attribute_stats pg_restore_relation_stats pg_restore_attribute_stats
   raw_query extern localfiles csvread csvwrite file_read file_write link_schema
   schedule schedule_in_database unschedule alter_job query_export_to_s3 table_import_from_s3 invoke
   http http_get http_post http_put http_patch http_delete http_head http_request group_replication_set_as_primary`
     .split(/\s+/)
     .map((name) => name.toUpperCase()),
 );
-const REACHING_NAMES = /^(SYSTEM\$|KEYRING_KEY_|GROUP_REPLICATION_|ICEBERG|DELTALAKE|HUDI|PAIMON)/;
+const REACHING_NAMES = /^(SYSTEM\$|KEYRING_KEY_|GROUP_REPLICATION_|ICEBERG|DELTALAKE|HUDI|PAIMON|FN_DUMP_|FN_DBLOG|FN_XE_|AI_|ASYNCHRONOUS_CONNECTION_FAILOVER_)/;
+/** A function named for what it changes, such as Vertica's DROP_PARTITIONS or one of somebody's. */
+const WRITING_NAMES = /^(DROP|PURGE|TRUNCATE|DELETE|INSERT|UPDATE|ALTER|CREATE|EXPORT|RESTORE|KILL|GRANT|REVOKE)_/;
 /** Oracle's packages and types, whose functions are called with a dot: `HTTPURITYPE.CREATEURI(…)`. */
 const REACHING_PACKAGES = /^(DBMS_.*|UTL_.*|APEX_WEB_SERVICE|APEX_EXEC|HTTPURITYPE|DBURITYPE|XDBURITYPE|URIFACTORY)$/;
 
@@ -53,13 +58,20 @@ const isPunct = (t: SqlToken | undefined, text: string) => t?.kind === 'punct' &
 const isWord = (t: SqlToken | undefined, text: string) => t?.kind === 'word' && t.text === text;
 const isCall = (tokens: SqlToken[], at: number) => tokens[at].kind !== 'string' && tokens[at].kind !== 'punct' && isPunct(tokens[at + 1], '(');
 
-/** Code in a string: Hive and Spark run `TRANSFORM(a) USING 'script'`, Snowflake `WITH p AS PROCEDURE () … AS '…' CALL p()`. */
-function runsCode(tokens: SqlToken[]): boolean {
-  return tokens.some((t, i) => (isWord(t, 'USING') && tokens[i + 1]?.kind === 'string') || (isWord(t, 'AS') && isWord(tokens[i + 1], 'PROCEDURE') && isPunct(tokens[i + 2], '(')));
+/** Snowflake's `->>` and BigQuery's `|>` go on with another statement or step; elsewhere `->>` takes the name of a field, as a string. */
+function chains(tokens: SqlToken[]): boolean {
+  return tokens.some((t, i) => (isPunct(t, '|') && isPunct(tokens[i + 1], '>')) || (isPunct(t, '-') && isPunct(tokens[i + 1], '>') && isPunct(tokens[i + 2], '>') && tokens[i + 3]?.kind === 'word'));
 }
 
-/** Words that end the list of tables they stand after. */
-const AFTER_TABLES = new Set(['WHERE', 'PREWHERE', 'GROUP', 'ORDER', 'HAVING', 'QUALIFY', 'WINDOW', 'LIMIT', 'OFFSET', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'MINUS', 'SELECT', 'START', 'CONNECT']);
+/** Code in a string: Hive and Spark run `TRANSFORM(a) USING 'script'`, Snowflake `WITH p AS PROCEDURE () … AS '…' CALL p()`. */
+function runsCode(tokens: SqlToken[]): boolean {
+  return tokens.some((t, i) => (isWord(t, 'USING') && ['string', 'ident'].includes(tokens[i + 1]?.kind)) || (isWord(t, 'AS') && isWord(tokens[i + 1], 'PROCEDURE') && isPunct(tokens[i + 2], '(')));
+}
+
+/** Words that end the list of tables they stand after, and no engine lets a table be called without quotes. */
+const AFTER_TABLES = new Set(['GROUP', 'ORDER', 'SELECT']);
+/** Words that go on with something else until a comma or a JOIN, where another table could stand: some can be the alias of one. */
+const BESIDE_TABLES = new Set(['ON', 'WHERE', 'PREWHERE', 'HAVING', 'QUALIFY', 'WINDOW', 'LIMIT', 'OFFSET', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'MINUS', 'START', 'CONNECT']);
 /** DuckDB's statements that take a table, or a file, without FROM. */
 const TABLE_STATEMENTS = new Set(['PIVOT', 'PIVOT_WIDER', 'PIVOT_LONGER', 'UNPIVOT', 'SUMMARIZE', 'DESCRIBE', 'DESC', 'SHOW', 'TABLE']);
 /** Functions with a FROM between their arguments, which names no table. */
@@ -68,17 +80,18 @@ const FILE_NAME = /[\\/]|\.(CSV|TSV|TXT|PARQUET|JSON|JSONL|NDJSON|ARROW|AVRO|ORC
 
 /**
  * Whether a query reads from a file or an address instead of a table, as DuckDB does with a string after FROM, Spark
- * with `text.\`/path\`` and Snowflake with `@stage`. In a list of tables a string has no other place than after AS or OF.
+ * with `text.\`/path\`` and Snowflake with `@stage`. In a list of tables a string has no other place than after AS, OF or =.
  */
 function readsFile(tokens: SqlToken[]): boolean {
   interface Level { from: boolean; list: boolean; condition: boolean }
   const opensTable = (t: SqlToken | undefined) => isWord(t, 'FROM') || isWord(t, 'JOIN') || ['(', ',', ':'].some((c) => isPunct(t, c));
+  const globs = (at: number) => isWord(tokens[at], 'GLOB') && isPunct(tokens[at + 1], '(');
   const levels: Level[] = [{ from: true, list: false, condition: false }];
   return tokens.some((t, i) => {
     const here = levels[levels.length - 1];
     const before = tokens[i - 1];
     const inList = here.list && !here.condition;
-    if (before?.kind === 'word' && TABLE_STATEMENTS.has(before.text) && (t.kind === 'string' || (t.kind === 'ident' && FILE_NAME.test(t.text)))) return true;
+    if (before?.kind === 'word' && TABLE_STATEMENTS.has(before.text) && (t.kind === 'string' || isPunct(t, '[') || globs(i) || (t.kind === 'ident' && FILE_NAME.test(t.text)))) return true;
     if (isPunct(t, '(')) {
       const starts = ['SELECT', 'WITH', 'FROM', 'VALUES'].some((word) => isWord(tokens[i + 1], word));
       // `FROM (a JOIN b)`: tables too, unlike the arguments of `FROM f(a)`.
@@ -88,14 +101,19 @@ function readsFile(tokens: SqlToken[]): boolean {
       if (levels.length > 1) levels.pop();
     } else if (isWord(t, 'FROM')) {
       const distinct = isWord(before, 'DISTINCT') && (isWord(tokens[i - 2], 'IS') || (isWord(tokens[i - 2], 'NOT') && isWord(tokens[i - 3], 'IS')));
-      if (here.from && !distinct) Object.assign(here, { list: true, condition: false });
-    } else if (isWord(t, 'JOIN') || isPunct(t, ',')) here.condition = false;
-    else if (isWord(t, 'ON')) here.condition = true;
+      const period = isWord(before, 'SYSTEM_TIME') && isWord(tokens[i - 2], 'FOR');
+      if (period) here.condition = true;
+      else if (here.from && !distinct) Object.assign(here, { list: true, condition: false });
+    } else if (isWord(t, 'TABLE') && !isPunct(before, '.') && (tokens[i + 1]?.kind === 'word' || tokens[i + 1]?.kind === 'ident')) Object.assign(here, { list: true, condition: false });
+    else if (isWord(t, 'JOIN') || isPunct(t, ',')) here.condition = false;
+    else if (t.kind === 'word' && BESIDE_TABLES.has(t.text)) here.condition = true;
     else if (t.kind === 'word' && AFTER_TABLES.has(t.text)) here.list = false;
     else if (inList) {
-      if (t.kind === 'string') return !['AS', 'OF', 'TIMESTAMP'].some((word) => isWord(before, word));
-      if (isPunct(t, '@') || isPunct(t, '[')) return opensTable(before);
-      return (isWord(t, 'GLOB') && isPunct(tokens[i + 1], '(')) || (t.kind === 'ident' && !isWord(before, 'AS') && FILE_NAME.test(t.text));
+      if (t.kind === 'string') return !isPunct(before, '=') && !['AS', 'OF', 'TIMESTAMP'].some((word) => isWord(before, word));
+      // Snowflake's `@stage`, and `t@link` of Oracle, a table of another server.
+      if (isPunct(t, '@')) return true;
+      if (isPunct(t, '[')) return opensTable(before);
+      return globs(i) || (t.kind === 'ident' && !isWord(before, 'AS') && FILE_NAME.test(t.text));
     }
     return false;
   });
@@ -109,18 +127,22 @@ function isNamed(tokens: SqlToken[], at: number): boolean {
   next++;
   if (isWord(tokens[next], 'NOT')) next++;
   if (isWord(tokens[next], 'MATERIALIZED')) next++;
-  // `f(x) AS (a int)` is a call too, with the columns of its result.
-  return isPunct(tokens[next], '(') && ['SELECT', 'WITH', 'VALUES'].some((word) => isWord(tokens[next + 1], word));
+  // `f(x) AS (a int)` is a call too, with the columns of its result, and one can be called values.
+  return isPunct(tokens[next], '(') && (isWord(tokens[next + 1], 'SELECT') || isWord(tokens[next + 1], 'WITH') || (isWord(tokens[next + 1], 'VALUES') && isPunct(tokens[next + 2], '(')));
 }
 
 /** What a statement reaches or advances although it reads: a function of `REACHING_FUNCTIONS`, Oracle's packages, a sequence. */
 function reaches(tokens: SqlToken[]): string | null {
   const at = tokens.findIndex((t, i) => {
-    if (isWord(t, 'NEXT') && isWord(tokens[i + 1], 'VALUE') && isWord(tokens[i + 2], 'FOR')) return true;
     if (t.kind !== 'word' && t.kind !== 'ident') return false;
+    if (t.text === 'NEXT' && tokens[i + 1]?.text === 'VALUE' && tokens[i + 2]?.text === 'FOR') return true;
+    // In square brackets, which are a list to some: `[s.nextval]`.
+    if (t.kind === 'ident' && /\.NEXTVAL$|^NEXT\s+VALUE\s+FOR\s/.test(t.text)) return true;
     if (t.text === 'NEXTVAL' && isPunct(tokens[i - 1], '.')) return true;
     if (REACHING_PACKAGES.test(t.text) && isPunct(tokens[i + 1], '.')) return true;
-    return isCall(tokens, i) && (REACHING_FUNCTIONS.has(t.text) || REACHING_NAMES.test(t.text)) && !isNamed(tokens, i);
+    // Some servers take a letter with an accent for the plain one: MySQL 5.7 calls LOAD_FILE by LÖAD_FILE.
+    const reaching = REACHING_FUNCTIONS.has(t.text) || REACHING_NAMES.test(t.text) || WRITING_NAMES.test(t.text) || /[^\x00-\x7f]/.test(t.text);
+    return reaching && isCall(tokens, i) && !isNamed(tokens, i);
   });
   return at < 0 ? null : tokens[at].text;
 }
@@ -167,10 +189,14 @@ function plainQueryProblem(text: string): string | null {
   if (typeof tokens === 'string') return tokens;
   const statements = tokenStatements(tokens);
   if (!statements.length) return 'holds no query';
-  if (statements.some((tokens) => isPunct(tokens[0], '('))) return 'has to start with SELECT or WITH, not with a parenthesis';
-  if (statements.some((tokens) => tokensAction(tokens) !== 'select')) return WRITES;
+  // `(SELECT …) UNION (SELECT …)` reads as its first query does.
+  const first = (tokens: SqlToken[]) => tokens.find((t) => !isPunct(t, '('));
+  const selects = (tokens: SqlToken[]) => isWord(first(tokens), 'SELECT') || isWord(first(tokens), 'WITH');
+  const action = (tokens: SqlToken[]) => tokensAction(selects(tokens) ? [{ kind: 'word', text: 'SELECT', depth: 0 }, ...tokens] : tokens);
+  if (statements.some((tokens) => action(tokens) !== 'select')) return WRITES;
   // EXPLAIN, SHOW and the like: SQL Server takes them for the name of a procedure and goes on with what follows.
-  if (statements.some((tokens) => !isWord(tokens[0], 'SELECT') && !isWord(tokens[0], 'WITH'))) return 'has to be a SELECT, the only read that every database Metabase connects to knows';
+  if (!statements.every(selects)) return 'has to be a SELECT, the only read that every database Metabase connects to knows';
+  if (statements.some(chains)) return 'has ->> before a word or |>, which goes on with another statement on some databases';
   const word = statements.map(sqlServerStatementWord).find(Boolean);
   if (word) return `has the word ${word}, which starts a statement of its own on some databases. Quote it if it is a name`;
   if (statements.some(runsCode)) return 'runs a script or a procedure it brings along, and a link may only read';
@@ -183,8 +209,8 @@ const words = (text: string) => text.split(/\s+/).map((name) => name.toUpperCase
 
 /** The usual functions that only work something out, and the types that take a size: those of both servers, then of each engine. */
 const SHARED_FUNCTIONS = words(
-  `abs acos ascii asin atan atan2 avg bit bit_and bit_count bit_length bit_or cast ceil ceiling char char_length character character_length coalesce concat concat_ws convert cos cot count
-  current_date current_time current_timestamp date decimal degrees dense_rank exp extract first_value float floor format greatest json json_object lag last_value lead least left length ln
+  `abs acos ascii asin atan atan2 avg bit_and bit_count bit_length bit_or cast ceil ceiling char char_length character character_length coalesce concat concat_ws convert cos cot count
+  current_date current_time current_timestamp date decimal degrees dense_rank exp extract first_value float floor format greatest json_object lag last_value lead least left length ln
   localtime localtimestamp log log10 lower lpad ltrim max md5 min mod now nullif numeric octet_length pi position pow power radians rank regexp_instr regexp_like regexp_replace regexp_substr repeat
   replace reverse right round row_number rpad rtrim sign sin sqrt stddev stddev_pop stddev_samp substr substring sum tan time timestamp trim upper var_pop var_samp varchar variance version nth_value ntile percent_rank cume_dist`,
 );
@@ -195,26 +221,26 @@ const KNOWN_FUNCTIONS: Record<SqlKind, ReadonlySet<string>> = {
     dayofweek dayofyear double elt field find_in_set from_base64 from_days from_unixtime group_concat hex hour if ifnull inet6_aton inet6_ntoa inet_aton inet_ntoa instr is_ipv4 is_ipv6 is_uuid isnull
     json_array json_array_append json_array_insert json_arrayagg json_contains json_contains_path json_depth json_extract json_insert json_keys json_length json_merge_patch json_merge_preserve
     json_objectagg json_overlaps json_pretty json_quote json_remove json_replace json_search json_set json_type json_unquote json_valid
-    json_value last_day lcase locate log2 makedate maketime microsecond mid minute month monthname nchar oct ord period_add period_diff point quarter quote rand schema sec_to_time second sha sha1 sha2
+    json_value last_day lcase locate log2 makedate maketime microsecond mid minute month monthname nchar oct ord period_add period_diff point quarter quote rand schema sec_to_time second sha sha1 sha2 std
     soundex space st_contains st_distance st_distance_sphere st_within st_x st_y str_to_date strcmp subdate substring_index subtime sysdate time_format time_to_sec timediff timestampadd
     timestampdiff to_base64 to_days to_seconds truncate ucase unhex unix_timestamp user utc_date utc_time utc_timestamp uuid uuid_to_bin varbinary week weekday weekofyear year yearweek`),
   ]),
   postgres: new Set([
     ...SHARED_FUNCTIONS,
-    ...words(`age array_agg array_append array_cat array_length array_lower array_ndims array_position array_positions array_prepend array_remove array_replace array_to_json array_to_string array_upper bool_and bool_or
-    bpchar btrim cardinality cbrt chr clock_timestamp date_add date_bin date_part date_subtract date_trunc daterange datemultirange decode encode every gen_random_uuid generate_series host initcap
-    int4range int8range isempty isfinite json_agg json_array_elements json_array_elements_text json_array_length json_build_array json_build_object json_each json_each_text json_extract_path
+    ...words(`age array_agg array_append array_cat array_length array_lower array_ndims array_position array_positions array_prepend array_remove array_replace array_to_json array_to_string array_upper bit current_setting bool_and bool_or
+    bpchar btrim cardinality cbrt chr clock_timestamp date_add date_bin date_part date_subtract date_trunc daterange datemultirange decode div encode every gen_random_uuid generate_series host initcap
+    int4range int8range isempty isfinite json json_agg json_array_elements json_array_elements_text json_array_length json_build_array json_build_object json_each json_each_text json_extract_path
     json_extract_path_text json_object_agg json_object_keys json_strip_nulls json_typeof jsonb jsonb_agg jsonb_array_elements jsonb_array_elements_text jsonb_array_length jsonb_build_array jsonb_build_object jsonb_each
     jsonb_each_text jsonb_exists jsonb_exists_all jsonb_exists_any jsonb_extract_path jsonb_extract_path_text jsonb_insert jsonb_object_agg jsonb_object_keys jsonb_path_exists jsonb_path_match jsonb_path_query
     jsonb_path_query_array jsonb_path_query_first jsonb_pretty jsonb_set jsonb_strip_nulls jsonb_typeof justify_days justify_hours justify_interval lower_inc lower_inf make_date make_interval make_time make_timestamp
     make_timestamptz masklen num_nonnulls num_nulls numrange overlay percentile_cont percentile_disc pg_size_pretty pg_typeof phraseto_tsquery plainto_tsquery quote_ident quote_literal quote_nullable random range_merge regexp_count regexp_match
-    regexp_matches regexp_split_to_array row_to_json sha256 split_part starts_with statement_timestamp string_agg string_to_array strpos text timeofday timestamptz timetz timezone to_char to_date to_hex to_json
-    to_jsonb to_number to_timestamp to_tsquery to_tsvector transaction_timestamp translate trim_array trunc ts_rank tsrange tstzrange unnest upper_inc upper_inf websearch_to_tsquery width_bucket`),
+    regexp_matches regexp_split_to_array row_to_json sha256 similarity split_part starts_with statement_timestamp string_agg string_to_array strpos text timeofday timestamptz timetz timezone to_char to_date to_hex to_json
+    to_jsonb to_number to_timestamp to_tsquery to_tsvector transaction_timestamp translate trim_array trunc ts_rank tsrange tstzrange unaccent unnest upper_inc upper_inf websearch_to_tsquery width_bucket word_similarity`),
   ]),
   sqlite: new Set([
     ...SHARED_FUNCTIONS,
-    ...words(`datetime glob group_concat hex ifnull iif instr json_array json_array_length json_each json_extract json_group_array json_group_object json_patch json_quote json_remove json_replace
-    json_set json_insert json_tree json_type json_valid julianday like likelihood likely nvarchar printf quote random soundex strftime string_agg substring timediff total trunc typeof unhex unicode
+    ...words(`bm25 datetime glob group_concat hex highlight ifnull iif instr json json_array json_array_length json_each json_extract json_group_array json_group_object json_patch json_quote json_remove json_replace
+    json_set json_insert json_tree json_type json_valid jsonb jsonb_extract julianday like likelihood likely nvarchar printf quote random soundex sqlite_version strftime string_agg substring timediff total trunc typeof unhex unicode
     unixepoch unlikely`),
   ]),
 };
@@ -231,7 +257,7 @@ const RESERVED: Record<SqlKind, ReadonlySet<string>> = {
  * Words that a function of somebody's can be named, in the one place each has in the language, where they are none: by
  * what is around them, never by the word alone. `filter(5)` calls a function, `count(*) filter (where a)` does not.
  */
-const IN_PLACE: Record<string, (tokens: SqlToken[], at: number) => boolean> = {
+const IN_PLACE: Record<string, (tokens: SqlToken[], at: number, kind: SqlKind) => boolean> = {
   FILTER: (tokens, at) => isWord(tokens[at + 2], 'WHERE'),
   OVER: (tokens, at) => isPunct(tokens[at - 1], ')') && afterValue(tokens, at) && (isPunct(tokens[at + 2], ')') || ['PARTITION', 'ORDER', 'ROWS', 'RANGE', 'GROUPS'].some((word) => isWord(tokens[at + 2], word))),
   BY: (tokens, at) => ['GROUP', 'ORDER', 'PARTITION'].some((word) => isWord(tokens[at - 1], word)),
@@ -240,7 +266,7 @@ const IN_PLACE: Record<string, (tokens: SqlToken[], at: number) => boolean> = {
   AGAINST: (tokens, at) => isPunct(tokens[at - 1], ')') && afterValue(tokens, at),
   OF: (tokens, at) => isWord(tokens[at - 1], 'MEMBER'),
   LIKE: (tokens, at) => afterValue(tokens, at),
-  ILIKE: (tokens, at) => afterValue(tokens, at),
+  ILIKE: (tokens, at, kind) => kind === 'postgres' && afterValue(tokens, at),
   JOIN: (tokens, at) => afterValue(tokens, at),
   ...Object.fromEntries(['ANY', 'SOME', 'LATERAL', 'INTERSECT', 'EXCEPT'].map((word) => [word, (tokens: SqlToken[], at: number) => isWord(tokens[at + 2], 'SELECT') || isWord(tokens[at + 2], 'WITH')])),
 };
@@ -249,7 +275,7 @@ const IN_PLACE: Record<string, (tokens: SqlToken[], at: number) => boolean> = {
 const BEFORE_VALUE = new Set([
   ...SHARED_RESERVED, ...RESERVED.postgres, ...Object.keys(IN_PLACE), 'IS', 'SIMILAR', 'ANALYSE', 'ANALYZE', 'ASC', 'CAST', 'CHECK', 'COLUMN', 'CONSTRAINT', 'CREATE', 'DEFAULT', 'DESC', 'DO', 'FETCH', 'FOREIGN',
   'GRANT', 'INITIALLY', 'INTO', 'ONLY', 'ORDER', 'PRIMARY', 'REFERENCES', 'RETURNING', 'TABLE', 'UNIQUE', 'WINDOW', 'WITH', 'SETOF', 'OVERLAPS', 'TABLESAMPLE', 'MATCH', 'FIRST', 'NEXT', 'ROWS', 'RANGE', 'GROUPS',
-  'OPERATOR', 'KEY', 'VALUE',
+  'OPERATOR', 'KEY',
 ]);
 
 /** Whether the token before `at` ends a value, so what comes at `at` goes on with it and is no function: `a NOT LIKE (b)`. */
@@ -267,6 +293,8 @@ function afterValue(tokens: SqlToken[], at: number): boolean {
   }
   if (before.kind === 'punct') return before.text === ']' || before.text === '0';
   if (isWord(before, 'NOT')) return afterValue(tokens, at - 1);
+  // `JSON_OBJECT('a' VALUE f())`; at the start of a condition it is a column.
+  if (isWord(before, 'VALUE')) return !afterValue(tokens, at - 1);
   return before.kind !== 'word' || !BEFORE_VALUE.has(before.text);
 }
 
@@ -277,8 +305,10 @@ function unknownCall(kind: SqlKind, tokens: SqlToken[]): string | null {
     // A quoted name keeps its case, so `"Lower"` is not the function everyone knows.
     if (t.kind === 'ident') return true;
     if (isPunct(tokens[i - 1], '.')) return !(kind === 'postgres' && isWord(tokens[i - 2], 'PG_CATALOG') && !isPunct(tokens[i - 3], '.') && KNOWN_FUNCTIONS[kind].has(t.text));
-    if (RESERVED[kind].has(t.text) || KNOWN_FUNCTIONS[kind].has(t.text)) return false;
-    if (Object.hasOwn(IN_PLACE, t.text) && IN_PLACE[t.text](tokens, i)) return false;
+    if (RESERVED[kind].has(t.text)) return false;
+    if (Object.hasOwn(IN_PLACE, t.text) && IN_PLACE[t.text](tokens, i, kind)) return false;
+    // `1lower(5)`: a name to MySQL, and nothing where a number and a call would be two.
+    if (KNOWN_FUNCTIONS[kind].has(t.text) && !isPunct(tokens[i - 1], '0')) return false;
     return !(t.text === 'VARYING' && ['CHARACTER', 'CHAR', 'BIT'].includes(tokens[i - 1]?.text));
   });
   return at < 0 ? null : tokens[at].text.toLowerCase();
@@ -288,6 +318,8 @@ function unknownCall(kind: SqlKind, tokens: SqlToken[]): string | null {
 export function linkFilterProblem(kind: SqlKind, where: string): string | null {
   if (findVariableSpans(where).length) return VARIABLES;
   if (oddCharacter(where, ENGINE_LEXINGS[kind])) return ODD;
+  // A name with other letters that only looks like a known one in capitals: `mın(5)` is not MIN.
+  if ([...where.matchAll(/([\p{L}\p{N}_$]+)\s*\(/gu)].some(([, name]) => /[^\x00-\x7f]/.test(name) && !/[^\x00-\x7f]/.test(name.toUpperCase()))) return ODD;
   if (!tableFilterIsRead(where, kind)) return WRITES;
   try {
     tableFilterClause(kind, where, { strict: true });

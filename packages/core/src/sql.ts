@@ -639,15 +639,21 @@ const SQL_SERVER_STATEMENT_WORDS = new Map<string, readonly string[] | null>([
   ['ADD', ['SIGNATURE', 'COUNTER', 'SENSITIVITY']], ['OPEN', ['SYMMETRIC', 'MASTER']], ['CLOSE', ['SYMMETRIC', 'MASTER', 'ALL']], ['BULK', ['INSERT']],
 ]);
 
-/** The first word of a statement's tokens that starts another one on SQL Server, or null. */
+/** Words that go on with an expression, so the one before is a name: `where commit is null`. No statement starts with one or ends before one. */
+const AFTER_NAME = new Set(['FROM', 'IS', 'IN', 'AND', 'OR', 'ASC', 'DESC', 'LIKE', 'BETWEEN']);
+
+/** The first word of a statement's tokens that starts another one on SQL Server, or null. No statement starts inside parentheses there. */
 export function sqlServerStatementWord(tokens: SqlToken[]): string | null {
   const isPunct = (at: number, text: string) => tokens[at]?.kind === 'punct' && tokens[at].text === text;
   const found = tokens.find((t, i) => {
-    const follows = t.kind === 'word' ? SQL_SERVER_STATEMENT_WORDS.get(t.text) : undefined;
-    if (follows === undefined || (follows && !follows.includes(tokens[i + 1]?.text))) return false;
-    // A name: t.set, a AS set, set = 1, f(set), (set, b). And MySQL's TRUNCATE(x, 2).
+    const next = tokens[i + 1];
+    const follows = t.kind === 'word' && t.depth === 0 ? SQL_SERVER_STATEMENT_WORDS.get(t.text) : undefined;
+    if (follows === undefined || (follows && !follows.includes(next?.text))) return false;
+    // A name: t.set, a AS set, set = 1, set, b, set IS NULL. And MySQL's TRUNCATE(x, 2).
     if (isPunct(i - 1, '.') || (tokens[i - 1]?.kind === 'word' && tokens[i - 1].text === 'AS')) return false;
-    return !['=', '<', '>', '!', ',', ')'].some((c) => isPunct(i + 1, c)) && !(t.text === 'TRUNCATE' && isPunct(i + 1, '('));
+    if (t.text === 'USE' && ['INDEX', 'KEY'].includes(next?.text)) return false; // MySQL's hint; SQL Server reserves both words.
+    if (next?.kind === 'word' && AFTER_NAME.has(next.text)) return false;
+    return !['=', '<', '>', '!', ','].some((c) => isPunct(i + 1, c)) && !(t.text === 'TRUNCATE' && isPunct(i + 1, '('));
   });
   return found?.text ?? null;
 }
