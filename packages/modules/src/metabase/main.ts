@@ -16,7 +16,7 @@ import {
   newMetabaseConnection,
   normalizeMetabaseUrl,
   nowIso,
-  scriptIsReadOnly,
+  metabaseSqlIsReadOnly,
   type CommandContext,
   type DbQueryResult,
   type HostApi,
@@ -494,7 +494,7 @@ const queryRun = defineCommand({
   description:
     "Runs native SQL on one of Metabase's databases (see metabase.databases), as the database user Metabase connects with, and returns the rows. Metabase returns at most 2000 rows here (`truncated` says when it cut). A statement that writes is mutating.",
   scope: 'workspace',
-  mutating: ({ sql }) => !scriptIsReadOnly(sql),
+  mutating: ({ sql }) => !metabaseSqlIsReadOnly(sql),
   input: ConnectionInput.extend({ databaseId: z.number().int(), sql: z.string().min(1) }),
   handler: async ({ connectionId, databaseId, sql }, ctx): Promise<DbQueryResult> =>
     withConnection(ctx, connectionId, async (conn) => {
@@ -519,7 +519,7 @@ const exportCommand = defineCommand({
   description:
     "Exports every row of a saved question (`cardId`, with `parameters`), of native SQL (`databaseId` and `sql`) or of a table through the query builder (`tableId` and `databaseId`, with optional `orderBy` and `filters` as metabase.table.rows takes them) through Metabase's export, formatted as Metabase formats them. Pass exactly one of cardId, sql or tableId. Returns CSV or JSON as text, or writes the file to `path` (relative to the workspace); xlsx needs a path. Writing a file, or SQL that writes, is mutating.",
   scope: 'workspace',
-  mutating: (i) => Boolean(i.path) || (i.sql ? !scriptIsReadOnly(i.sql) : false),
+  mutating: (i) => Boolean(i.path) || (i.sql ? !metabaseSqlIsReadOnly(i.sql) : false),
   input: ConnectionInput.extend({
     format: z.enum(METABASE_EXPORT_FORMATS),
     path: z.string().optional().describe('Write to this file instead of returning the text; agents only inside the project folder (not .git or .quiver)'),

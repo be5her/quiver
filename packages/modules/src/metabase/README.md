@@ -50,8 +50,8 @@ Allowed:
 
 Decided per call:
 - `metabase_connection_save`: gated when it gives a connection with a stored API key another `url` (the key would be sent there), or a browser sign-in connection another `url` (your next sign-in would open its page); creating, renaming and other changes are allowed
-- `metabase_query_run`: `SELECT`, `SHOW` and `EXPLAIN` work, anything that writes is gated
-- `metabase_export`: exports a question (`cardId`), SQL (`sql`) or a table through filters (`tableId`); gated when it writes a file, or when its SQL writes; without a path it returns CSV or JSON as text. With mutations enabled an agent's file (its name with the extension added) must still be inside the workspace folder, links followed, not a link itself and never under `.git` or `.quiver` (in any spelling Windows opens the same, `.GIT`, `.quiver.`), checked before anything reaches Metabase and before the user is asked; the user exports anywhere
+- `metabase_query_run`: `SELECT`, `SHOW` and `EXPLAIN` work, anything that writes is gated. The database may be a SQL Server, which needs no `;` between statements, so a read that holds a word starting one there (`select 1 drop table t`, `explain delete from t`) is gated as well; as a name, quote the word
+- `metabase_export`: exports a question (`cardId`), SQL (`sql`) or a table through filters (`tableId`); gated when it writes a file, or when its SQL writes (by the same rule); without a path it returns CSV or JSON as text. With mutations enabled an agent's file (its name with the extension added) must still be inside the workspace folder, links followed, not a link itself and never under `.git` or `.quiver` (in any spelling Windows opens the same, `.GIT`, `.quiver.`), checked before anything reaches Metabase and before the user is asked; the user exports anywhere
 
 Gated:
 - `metabase_signout`, which ends a session every connection to that Metabase shares

@@ -196,6 +196,32 @@ export function scriptIsReadOnly(sql: string): boolean {
   return scriptAction(sql) === 'select';
 }
 
+/**
+ * The same for SQL that Metabase runs, on SQL Server too, which none of `LEXINGS` reads as it does: it needs no `;`
+ * between statements, and it takes a word it does not know at the start (EXPLAIN, SHOW) for a procedure, fails on that
+ * one and goes on with what follows.
+ */
+export function metabaseSqlIsReadOnly(sql: string): boolean {
+  // Metabase leaves out a [[…]] whose {{value}} is missing, also where it starts in one string and ends in another.
+  if (/\[\[[^]*\{\{/.test(sql)) return false;
+  if (scriptAction(sql, [...LEXINGS, ...SQL_SERVER_LEXINGS]) !== 'select') return false;
+  // Only the whole text, as the server gets it: a piece cut where another engine ends a name would read differently.
+  return SQL_SERVER_LEXINGS.every((lex) => {
+    const tokens = tokenizeSql(sql, lex);
+    // A backtick that is in no string, name or comment to it makes SQL Server refuse the whole text.
+    if (tokens.some((t) => t.kind === 'punct' && t.text === '`')) return true;
+    return tokenStatements(tokens).every((statement) => {
+      const words = statement.map((t) => (t.kind === 'word' ? t.text : ''));
+      if (words[0] === 'SELECT' || words[0] === 'WITH') return !sqlServerStatementWord(statement);
+      // SHOW CREATE TABLE t: with nothing after the name it creates nothing.
+      if (words[0] === 'SHOW' && words[1] === 'CREATE' && (words[2] === 'TABLE' || words[2] === 'VIEW') && statement.slice(3).every((t, i) => (i % 2 ? t.text === '.' : t.kind === 'word' || t.kind === 'ident'))) return true;
+      if (words.length === 3 && words.join(' ') === 'SHOW CHARACTER SET') return true;
+      // What a read after that word would do counts too: EXPLAIN SELECT * INTO t2 FROM t.
+      return !words.some((word) => NESTED_DML.has(word) || word === 'INTO') && !writesInRead(statement) && !sqlServerStatementWord(statement.slice(1));
+    });
+  });
+}
+
 // ---------- actions, for agent rules ----------
 
 /** What a SQL statement does, as an agent rule names it (`db.query.run#ddl`). */
@@ -236,6 +262,8 @@ export const WRITE_FUNCTIONS = new Set([
   'PG_REPLICATION_ORIGIN_CREATE', 'PG_REPLICATION_ORIGIN_DROP', 'PG_LOGICAL_EMIT_MESSAGE', 'PG_NOTIFY', 'PG_STAT_RESET', 'PG_STAT_RESET_SHARED',
   'PG_STAT_STATEMENTS_RESET', 'PG_FILE_WRITE', 'PG_FILE_UNLINK', 'PG_FILE_RENAME', 'PG_IMPORT_SYSTEM_COLLATIONS', 'LO_IMPORT', 'LO_EXPORT',
   'LO_UNLINK', 'LO_CREATE', 'LO_CREAT', 'LO_FROM_BYTEA', 'LO_PUT', 'LO_TRUNCATE', 'DBLINK', 'DBLINK_EXEC', 'DBLINK_CONNECT', 'DBLINK_SEND_QUERY',
+  // SQL Server, through Metabase: what they are given runs on another server.
+  'OPENQUERY', 'OPENROWSET', 'OPENDATASOURCE',
   'QUERY_TO_XML', 'QUERY_TO_XMLSCHEMA', 'QUERY_TO_XML_AND_XMLSCHEMA', 'LOAD_EXTENSION',
   // PostgreSQL: the server's files, large objects, dblink sessions, locks, sleeping, replication and backup state.
   'PG_READ_FILE', 'PG_READ_BINARY_FILE', 'PG_LS_DIR', 'PG_LS_LOGDIR', 'PG_LS_WALDIR', 'PG_LS_TMPDIR', 'PG_LS_ARCHIVE_STATUSDIR', 'PG_STAT_FILE',
@@ -251,7 +279,9 @@ export const WRITE_FUNCTIONS = new Set([
   'PG_LOG_BACKEND_MEMORY_CONTEXTS',
   // MySQL: the server's files, named locks, sleeping and busy loops, UDFs that run commands, waiting on replication.
   'LOAD_FILE', 'GET_LOCK', 'RELEASE_LOCK', 'RELEASE_ALL_LOCKS', 'SLEEP', 'BENCHMARK', 'SYS_EXEC', 'SYS_EVAL', 'WAIT_FOR_EXECUTED_GTID_SET', 'MASTER_POS_WAIT', 'SOURCE_POS_WAIT',
-  'WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS', 'SERVICE_GET_WRITE_LOCKS', 'SERVICE_GET_READ_LOCKS', 'SERVICE_RELEASE_LOCKS', 'MASTER_GTID_WAIT',
+  'ASYNCHRONOUS_CONNECTION_FAILOVER_ADD_SOURCE', 'ASYNCHRONOUS_CONNECTION_FAILOVER_DELETE_SOURCE', 'ASYNCHRONOUS_CONNECTION_FAILOVER_ADD_MANAGED', 'ASYNCHRONOUS_CONNECTION_FAILOVER_DELETE_MANAGED',
+  'ASYNCHRONOUS_CONNECTION_FAILOVER_RESET', 'GROUP_REPLICATION_SET_AS_PRIMARY', 'GROUP_REPLICATION_SWITCH_TO_SINGLE_PRIMARY_MODE', 'GROUP_REPLICATION_SWITCH_TO_MULTI_PRIMARY_MODE',
+  'GROUP_REPLICATION_SET_WRITE_CONCURRENCY', 'GROUP_REPLICATION_SET_COMMUNICATION_PROTOCOL', 'WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS', 'SERVICE_GET_WRITE_LOCKS', 'SERVICE_GET_READ_LOCKS', 'SERVICE_RELEASE_LOCKS', 'MASTER_GTID_WAIT',
   'PG_WAL_REPLAY_PAUSE', 'PG_WAL_REPLAY_RESUME', 'PG_COPY_PHYSICAL_REPLICATION_SLOT', 'PG_COPY_LOGICAL_REPLICATION_SLOT', 'PG_SYNC_REPLICATION_SLOTS',
   'PG_STAT_RESET_SUBSCRIPTION_STATS', 'PG_STAT_RESET_BACKEND_STATS', 'PG_LS_SUMMARIESDIR',
   'BRIN_SUMMARIZE_NEW_VALUES', 'BRIN_SUMMARIZE_RANGE', 'BRIN_DESUMMARIZE_RANGE', 'GIN_CLEAN_PENDING_LIST',
@@ -274,8 +304,15 @@ export interface SqlLexing {
   backticks: boolean;
   /** Square brackets quote an identifier. */
   brackets: boolean;
-  /** Dollar-quoted strings, nested block comments, and backslash escapes in E'…'. */
+  /** Dollar-quoted strings, nested block comments, `--` comments that a carriage return ends, and backslash escapes in E'…'. */
   postgres: boolean;
+  /**
+   * SQL Server: block comments nest, `]]` is a bracket inside a [name] and not its end, `1e` and `0x` are whole numbers
+   * (`1eDROP` is 1 and DROP), and a sign beyond ASCII that is no letter ends a word.
+   */
+  sqlServer?: boolean;
+  /** A carriage return ends a `--` comment, as a line feed does. */
+  returnEndsComments?: boolean;
   /** MySQL: `--` starts a comment only before whitespace or the end. */
   mysql: boolean;
   /**
@@ -298,6 +335,10 @@ export const LEXINGS: readonly SqlLexing[] = [
 
 /** The lexings the server of each kind may read a statement with (its settings decide which). */
 export const ENGINE_LEXINGS: Record<SqlKind, readonly SqlLexing[]> = { mysql: [LEXINGS[0], LEXINGS[1], LEXINGS[5], LEXINGS[6]], postgres: [LEXINGS[2], LEXINGS[3]], sqlite: [LEXINGS[4]] };
+
+/** How SQL Server reads a text; whether a carriage return alone ends its comments is not documented, so both ways count. Quiver has no connections to one, but a Metabase may. */
+const SQL_SERVER_LEXING: SqlLexing = { hashComments: false, backslashEscapes: false, backticks: false, brackets: true, postgres: false, sqlServer: true, mysql: false };
+const SQL_SERVER_LEXINGS: readonly SqlLexing[] = [SQL_SERVER_LEXING, { ...SQL_SERVER_LEXING, returnEndsComments: true }];
 
 /** How each server reads a statement out of the box: MySQL with backslash escapes, PostgreSQL with standard-conforming strings. */
 export const DEFAULT_LEXING: Record<SqlKind, SqlLexing> = { mysql: LEXINGS[0], postgres: LEXINGS[2], sqlite: LEXINGS[4] };
@@ -323,6 +364,8 @@ export interface SqlTokenNotes {
 
 const WORD_START = /[A-Za-z_\u0080-￿]/;
 const WORD_CHAR = /[A-Za-z0-9_$\u0080-￿]/;
+/** A sign beyond ASCII that stands in no name, such as £ or an invisible space. Half of a letter written with two characters counts as one. */
+const NO_LETTER = /[^\x00-\x7f\p{L}\p{M}\p{N}\p{Cs}]/u;
 const TAG_START = /[A-Za-z_\u0080-￿]/;
 const TAG_CHAR = /[A-Za-z0-9_\u0080-￿]/;
 
@@ -412,8 +455,8 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
       // MySQL takes `--` for a comment only before a space, a control character or the end: `1--1` is arithmetic, and
       // after a no-break space the rest of the line runs.
       if (notes) notes.comments++;
-      const end = sql.indexOf('\n', i);
-      i = end < 0 ? n : end + 1;
+      const end = lex.postgres || lex.returnEndsComments ? sql.slice(i).search(/[\r\n]/) : sql.slice(i).indexOf('\n');
+      i = end < 0 ? n : i + end + 1;
     } else if (ch === '/' && next === '*') {
       if (notes) notes.comments++;
       let nested = 1;
@@ -422,7 +465,7 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
         if (sql[j] === '*' && sql[j + 1] === '/') {
           nested--;
           j += 2;
-        } else if (lex.postgres && sql[j] === '/' && sql[j + 1] === '*') {
+        } else if ((lex.postgres || lex.sqlServer) && sql[j] === '/' && sql[j + 1] === '*') {
           nested++;
           j += 2;
         } else j++;
@@ -446,18 +489,23 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
       out.push(ident(i, end, '`', false));
       i = end;
     } else if (ch === '[' && lex.brackets) {
-      const end = quoted(i, ']', false, false);
+      const end = quoted(i, ']', false, Boolean(lex.sqlServer));
       out.push(ident(i, end, ']', false));
       i = end;
+    } else if (lex.sqlServer && /[0-9]/.test(ch)) {
+      // `1e` and `0x` are whole numbers there, also with nothing after them.
+      const end = numberEnd(sql, i);
+      i = end + ((sql.slice(i, end) === '0' ? /^(?:[xX]|[eE][+-]?)/ : /^[eE][+-]?/).exec(sql.slice(end, end + 2))?.[0].length ?? 0);
+      out.push({ kind: 'punct', text: '0', depth });
     } else if (ch === '$' && lex.postgres && !WORD_CHAR.test(sql[i - 1] ?? '') && dollarTagAt(sql, i) !== null) {
       const tag = dollarTagAt(sql, i)!;
       const end = sql.indexOf(tag, i + tag.length);
       if (end < 0 && notes) notes.unterminated = true;
       i = end < 0 ? n : end + tag.length;
       out.push({ kind: 'string', text: '', depth });
-    } else if (WORD_START.test(ch)) {
+    } else if (WORD_START.test(ch) && !(lex.sqlServer && NO_LETTER.test(ch))) {
       let j = i + 1;
-      while (j < n && WORD_CHAR.test(sql[j])) j++;
+      while (j < n && WORD_CHAR.test(sql[j]) && !(lex.sqlServer && NO_LETTER.test(sql[j]))) j++;
       out.push({ kind: 'word', text: sql.slice(i, j).toUpperCase(), depth });
       i = j;
     } else if (/[0-9]/.test(ch)) {
