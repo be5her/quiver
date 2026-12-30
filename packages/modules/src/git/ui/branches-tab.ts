@@ -1,7 +1,7 @@
 import { Component, computed, inject, input, linkedSignal, signal } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import type { GitBranch, GitTag } from '@quiver/core';
-import { Badge, Button, Checkbox, ContextMenu, EmptyState, Icon, IconButton, Input, Spinner, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Badge, Button, Checkbox, ContextMenu, EmptyState, Icon, IconButton, Input, Spinner, injectTabLink, invokeResource, linkText, tabSignal, type Tab, type TabComponent } from '@quiver/ui';
 import { ArrowDown, ArrowDownToLine, ArrowUp, Brush, Check, Cloud, CloudOff, Ellipsis, FolderGit2, GitBranch as GitBranchIcon, RefreshCw, Tag } from 'lucide';
 import { GitActions } from './git-actions';
 import { GitWorktreeActions } from './worktree-actions';
@@ -220,7 +220,7 @@ export class GitBranchesTab implements TabComponent {
   protected readonly tags = invokeResource<GitTag[]>('git.tag.list');
   protected readonly ago = ago;
 
-  protected readonly filterForm = form(signal({ text: '' }));
+  protected readonly filterForm = form(tabSignal(this.tab, (data) => ({ text: linkText(data['filter']) ?? '' })));
   private readonly filter = computed(() => this.filterForm.text().value());
   protected readonly filtering = computed(() => Boolean(this.filter().trim()));
   protected readonly view = signal<'list' | 'cleanup'>('list');
@@ -243,6 +243,7 @@ export class GitBranchesTab implements TabComponent {
   protected readonly cleaning = signal(false);
 
   constructor() {
+    injectTabLink(this.tab, () => ({ filter: this.filter().trim() }));
     // Commits, checkouts, fetches and tags all move refs.
     injectGitChanged((p) => {
       // Worktrees added, removed or switched change which branches are checked out elsewhere.

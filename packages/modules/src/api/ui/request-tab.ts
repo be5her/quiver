@@ -37,7 +37,9 @@ import {
   TabsState,
   Toasts,
   VariableInput,
+  askedSignal,
   injectHostEvent,
+  injectTabLink,
   invokeResource,
   type Tab,
   type TabComponent,
@@ -45,15 +47,15 @@ import {
 import { Code, Copy, Save, Send, Square } from 'lucide';
 import { ApiActions } from './api-actions';
 import { ApiVariables } from './api-variables';
+import { REQUEST_SECTIONS, type RequestSection } from './api-views';
 import { AuthEditor, type InheritedAuthInfo } from './auth-editor';
 import { BodyEditor } from './body-editor';
 import { CaptureEditor } from './capture-editor';
 import { CheckEditor } from './check-editor';
 import { CodeView } from './code-view';
+import { unsavedRequestLink } from './request-link';
 import { RequestSettings } from './request-settings';
 import { ResponsePane } from './response-pane';
-
-type Section = 'params' | 'headers' | 'body' | 'auth' | 'capture' | 'checks' | 'settings' | 'notes';
 
 /**
  * One request: name, method and URL, then params, headers, body and auth, and the last response.
@@ -120,7 +122,7 @@ export class RequestTab implements TabComponent {
   });
   protected readonly unsavedTitle =
     'Not saved in a collection. Every send is kept in the request history, with credentials typed into it masked there: closing the tab loses those. Save to collection… keeps the request as it is.';
-  protected readonly section = signal<Section>('params');
+  protected readonly section = askedSignal<RequestSection>(this.tab, (data) => REQUEST_SECTIONS.find((s) => s === data['section']), 'params');
   protected readonly response = signal<ApiResponse | null>(null);
   protected readonly sendError = signal<string | null>(null);
   protected readonly sending = signal(false);
@@ -177,6 +179,7 @@ export class RequestTab implements TabComponent {
   });
 
   constructor() {
+    injectTabLink(this.tab, () => (this.unsaved() ? unsavedRequestLink(this.request()) : { section: this.section() === 'params' ? undefined : this.section() }));
     // A history entry opened with its response shows that response until the next send.
     effect(() => {
       const kept = this.tab().data?.['response'] as ApiResponse | undefined;

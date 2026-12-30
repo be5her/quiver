@@ -1,7 +1,7 @@
 import { Service, inject, signal, untracked } from '@angular/core';
 import { toErrorPayload, type GitAccountInfo, type GitBranch, type GitBranchSyncResult, type GitCommit, type GitOperationResult, type GitStash, type GitStatus, type GitPullRequest, type GitTag, type TodoItem } from '@quiver/core';
 import { AppState, ContextMenu, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
-import { blameKey, blameTitle, errorReason, groupChanges, isPushRejected, remotesOf, splitPath, splitRemoteBranch, syncSummary, tracksRemote, type BlameAt, type DiffSource, type GitLogPage, type GitRemoteResult, type PrFilter } from './git-format';
+import { blameKey, blameTitle, errorReason, groupChanges, isPushRejected, remotesOf, splitPath, splitRemoteBranch, syncSummary, tracksRemote, type BlameAt, type DiffSource, type GitLogPage, type GitRemoteResult, type PrFilter, type PrView } from './git-format';
 import { GitWorktreeActions } from './worktree-actions';
 
 /** A ref to pick in `pickRef`: a branch or tag name, and how the list shows it. */
@@ -80,8 +80,10 @@ export class GitActions {
     if (asked.filter || asked.view) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, ...asked, nonce: Date.now() } });
   }
 
-  openPullRequest(pr: Pick<GitPullRequest, 'number' | 'title'>): void {
-    this.tabs.openTab(this.scope(), { type: 'git.pr', title: `#${pr.number} ${pr.title}`.trimEnd(), data: { id: pr.number } }, { singletonKey: `git.pr:${pr.number}` });
+  openPullRequest(pr: Pick<GitPullRequest, 'number' | 'title'>, view?: PrView): void {
+    const scope = this.scope();
+    const tab = this.tabs.openTab(scope, { type: 'git.pr', title: `#${pr.number} ${pr.title}`.trimEnd(), data: { id: pr.number } }, { singletonKey: `git.pr:${pr.number}` });
+    if (view) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, view, nonce: Date.now() } });
   }
 
   /** The conflict editor of one conflicted file. */

@@ -8,7 +8,7 @@ import {
   type MetabaseSession,
   type MetabaseTestResult,
 } from '@quiver/core';
-import { Button, HostBridge, Icon, Input, Label, Segment, Segmented, Spinner, TabsState, Toasts, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, HeldNotice, HostBridge, Icon, Input, Label, Segment, Segmented, Spinner, TabsState, Toasts, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { ChartColumnBig, KeyRound, LogIn, LogOut, PlugZap, SquareTerminal, Trash2 } from 'lucide';
 import { MetabaseActions } from './metabase-actions';
 import { connectionSessionText, mbSessionDot } from './metabase-format';
@@ -20,7 +20,7 @@ import { connectionSessionText, mbSessionDot } from './metabase-format';
  */
 @Component({
   selector: 'q-mb-connection-tab',
-  imports: [Button, Icon, Input, Label, Segment, Segmented, Spinner],
+  imports: [Button, HeldNotice, Icon, Input, Label, Segment, Segmented, Spinner],
   template: `
     @if (summary.error(); as error) {
       <div class="p-4 text-sm text-danger">{{ error.message }}</div>
@@ -31,8 +31,11 @@ import { connectionSessionText, mbSessionDot } from './metabase-format';
           <span class="font-medium text-sm shrink-0 truncate max-w-64">{{ c.name }}</span>
           <span class="text-xs text-muted truncate min-w-0" [title]="c.url">{{ where() }}</span>
           <span class="flex-1 min-w-4"></span>
-          <button qButton size="sm" variant="ghost" [icon]="icons.SquareTerminal" [disabled]="!c.url" (click)="metabase.openQuery(c)">New query</button>
+          <button qButton size="sm" variant="ghost" [icon]="icons.SquareTerminal" [disabled]="!c.url || tab().held === true" data-testid="mb-new-query" (click)="metabase.openQuery(c)">New query</button>
         </div>
+        @if (tab().held) {
+          <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Quiver has not asked {{ c.name }} whether you are signed in yet.</q-held-notice>
+        }
         <div class="flex-1 min-h-0 overflow-y-auto">
           <div class="max-w-xl flex flex-col gap-4 p-4">
             <div>
@@ -58,9 +61,9 @@ import { connectionSessionText, mbSessionDot } from './metabase-format';
                 <span class="text-sm" data-testid="mb-session">{{ sessionText() }}</span>
                 <span class="flex-1"></span>
                 @if (c.session.state === 'signed-in') {
-                  <button qButton size="sm" variant="ghost" [icon]="icons.LogOut" data-testid="mb-signout" (click)="signOut(c)">Sign out</button>
+                  <button qButton size="sm" variant="ghost" [icon]="icons.LogOut" [disabled]="tab().held === true" data-testid="mb-signout" (click)="signOut(c)">Sign out</button>
                 } @else {
-                  <button qButton size="sm" variant="primary" [icon]="icons.LogIn" [loading]="c.session.state === 'signing-in' || signingIn()" [disabled]="!c.url" data-testid="mb-signin" (click)="signIn(c)">Sign in</button>
+                  <button qButton size="sm" variant="primary" [icon]="icons.LogIn" [loading]="c.session.state === 'signing-in' || signingIn()" [disabled]="!c.url || tab().held === true" data-testid="mb-signin" (click)="signIn(c)">Sign in</button>
                 }
               </div>
               @if (c.session.error) {
@@ -104,7 +107,7 @@ import { connectionSessionText, mbSessionDot } from './metabase-format';
             }
 
             <div class="flex items-center gap-2 flex-wrap">
-              <button qButton size="sm" variant="secondary" [icon]="icons.PlugZap" [loading]="testing()" [disabled]="!c.url" data-testid="mb-test" (click)="test(c)">Test</button>
+              <button qButton size="sm" variant="secondary" [icon]="icons.PlugZap" [loading]="testing()" [disabled]="!c.url || tab().held === true" data-testid="mb-test" (click)="test(c)">Test</button>
               @if (testResult(); as r) {
                 <span class="text-xs" [class]="r.ok ? 'text-success' : 'text-danger'" data-testid="mb-test-result" [attr.data-ok]="r.ok">{{ r.message }}</span>
               }
@@ -162,7 +165,7 @@ export class MetabaseConnectionTab implements TabComponent {
     let checked = false;
     effect(() => {
       const c = this.summary.value();
-      if (checked || !c?.url) return;
+      if (checked || !c?.url || this.tab().held) return;
       checked = true;
       untracked(() => void this.checkSession(c.id));
     });
@@ -266,8 +269,9 @@ export class MetabaseConnectionTab implements TabComponent {
     }
   }
 
-  /** Ask the server whether this machine gets in; a change comes back as a session event, which reloads the summary. */
+  /** Ask the server whether this machine gets in; a change comes back as a session event, which reloads the summary. Not while the tab waits for Load. */
   private async checkSession(connectionId: string): Promise<void> {
+    if (this.tab().held) return;
     try {
       await this.host.invoke<MetabaseSession>('metabase.session', { connectionId });
     } catch {

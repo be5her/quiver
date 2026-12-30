@@ -1,10 +1,10 @@
 import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
 import { dbDataCollection, toErrorPayload, type DbConnectionSummary, type ErrorPayload, type RedisInfo, type RedisKeyInfo, type RedisScanResult } from '@quiver/core';
-import { Button, Dialogs, HostBridge, Icon, IconButton, Input, Spinner, Toasts, injectHostEvent, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, Dialogs, HeldNotice, HostBridge, Icon, IconButton, Input, Spinner, Toasts, injectHostEvent, injectTabLink, invokeResource, tabSignal, tabText, type Tab, type TabComponent } from '@quiver/ui';
 import { Plus, RefreshCw, Search } from 'lucide';
 import { DbError } from './db-error';
 import { AccessBadge } from './kind-icon';
-import { formatCount, formatTtl, formatUptime } from './db-format';
+import { formatCount, formatTtl, formatUptime, redisPatternLink } from './db-format';
 import { RedisKeyDetail } from './redis-key-detail';
 import { RedisTypeBadge } from './redis-type-badge';
 
@@ -30,9 +30,9 @@ const FIRST_VALUE: Record<string, (key: string) => string[]> = {
 /** A Redis connection's keys, scanned by pattern a page at a time, the server's vitals, and the selected key's value. */
 @Component({
   selector: 'q-redis-tab',
-  imports: [AccessBadge, Button, DbError, Icon, IconButton, Input, RedisKeyDetail, RedisTypeBadge, Spinner],
+  imports: [AccessBadge, Button, DbError, HeldNotice, Icon, IconButton, Input, RedisKeyDetail, RedisTypeBadge, Spinner],
   templateUrl: './redis-tab.html',
-  host: { class: 'flex h-full min-h-0' },
+  host: { class: 'flex flex-col h-full min-h-0' },
 })
 export class RedisTab implements TabComponent {
   private readonly host = inject(HostBridge);
@@ -45,15 +45,18 @@ export class RedisTab implements TabComponent {
   protected readonly icons = { Plus, RefreshCw, Search };
   protected readonly formatTtl = formatTtl;
   protected readonly connectionId = computed(() => String(this.tab().data?.['connectionId'] ?? ''));
-  protected readonly pattern = signal('*');
+  /** Opened by a link and not loaded yet: nothing here connects. */
+  protected readonly held = computed(() => this.tab().held === true);
+  protected readonly pattern = tabSignal(this.tab, tabText('pattern', '*'));
   protected readonly keys = signal<RedisKeyInfo[]>([]);
   protected readonly cursor = signal<string | null>(null);
   protected readonly scanning = signal(false);
   protected readonly scanError = signal<ErrorPayload | null>(null);
-  protected readonly selected = signal<string | null>(null);
+  protected readonly selected = tabSignal<string | null>(this.tab, (data) => tabText('key')(data) || null);
   protected readonly count = computed(() => `${formatCount(this.keys().length)} keys${this.cursor() ? '+' : ''}`);
   protected readonly connection = invokeResource<DbConnectionSummary>('db.connection.get', () => ({ id: this.connectionId() }), { refreshOn: ['db-connections'] });
   protected readonly info = invokeResource<RedisInfo>('db.redis.info', () => ({ connectionId: this.connectionId() }), {
+    enabled: () => !this.held(),
     refreshOn: () => [dbDataCollection(this.connectionId())],
     // Through Grafana, signing in (here, in another tab or in Logs) makes the info readable.
     refreshOnEvents: ['grafana.changed'],
@@ -75,12 +78,14 @@ export class RedisTab implements TabComponent {
   });
 
   constructor() {
+    injectTabLink(this.tab, () => ({ pattern: redisPatternLink(this.pattern()), key: this.selected() ?? undefined }));
     effect(() => {
       this.connectionId();
+      if (this.held()) return;
       untracked(() => void this.scan(true));
     });
     // A write from a query tab, an agent or the key detail: scan the same pattern again.
-    injectHostEvent('store.changed', (p) => p.workspaceId === this.scope() && p.collection === dbDataCollection(this.connectionId()) && void this.scan(true));
+    injectHostEvent('store.changed', (p) => !this.held() && p.workspaceId === this.scope() && p.collection === dbDataCollection(this.connectionId()) && void this.scan(true));
   }
 
   protected typed(event: Event): void {

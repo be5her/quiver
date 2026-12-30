@@ -1,6 +1,6 @@
-import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
+import { Component, computed, effect, inject, input, signal } from '@angular/core';
 import type { DbSchemaMatch } from '@quiver/core';
-import { Autofocus, EmptyState, Icon, Input, Spinner, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Autofocus, EmptyState, HeldNotice, Icon, Input, Spinner, TabsState, injectTabLink, invokeResource, tabSignal, tabText, type Tab, type TabComponent } from '@quiver/ui';
 import { Columns3, Search, Table2 } from 'lucide';
 import { DbActions } from './db-actions';
 import { tabDatabase } from './db-format';
@@ -22,22 +22,26 @@ interface Group {
 /** Find a table or a column by name across every SQL connection of the workspace; a hit opens its table. */
 @Component({
   selector: 'q-db-search-tab',
-  imports: [Autofocus, EmptyState, Icon, Input, KindIcon, Spinner],
+  imports: [Autofocus, EmptyState, HeldNotice, Icon, Input, KindIcon, Spinner],
   templateUrl: './search-tab.html',
   host: { class: 'flex flex-col h-full min-h-0' },
 })
 export class SearchTab implements TabComponent {
   private readonly db = inject(DbActions);
+  private readonly tabs = inject(TabsState);
 
   readonly tab = input.required<Tab>();
   readonly scope = input.required<string>();
 
   protected readonly icons = { Columns3, Search, Table2 };
-  protected readonly query = signal('');
+  /** Opened by a link and not loaded yet: no connection is asked. */
+  protected readonly held = computed(() => this.tab().held === true);
+  /** Also handed in from outside (the palette, a connection's menu). */
+  protected readonly query = tabSignal(this.tab, tabText('query'));
   /** The query, settled: what the host is asked for. */
   private readonly debounced = signal('');
   protected readonly results = invokeResource<SearchResult>('db.schema.search', () => ({ query: this.debounced(), limit: 300 }), {
-    enabled: () => this.debounced().trim().length > 0,
+    enabled: () => !this.held() && this.debounced().trim().length > 0,
     refreshOn: ['db-connections'],
   });
   protected readonly groups = computed<Group[]>(() => {
@@ -53,11 +57,7 @@ export class SearchTab implements TabComponent {
   protected readonly total = computed(() => this.results.value()?.matches.length ?? 0);
 
   constructor() {
-    // A query handed in from outside (the palette, a connection's menu) lands in the box.
-    effect(() => {
-      const initial = this.tab().data?.['query'];
-      if (typeof initial === 'string' && initial) untracked(() => this.query.set(initial));
-    });
+    injectTabLink(this.tab, () => ({ query: this.query().trim() }));
     effect((onCleanup) => {
       const value = this.query();
       const timer = setTimeout(() => this.debounced.set(value), 250);
@@ -67,6 +67,12 @@ export class SearchTab implements TabComponent {
 
   protected typed(event: Event): void {
     this.query.set((event.target as HTMLInputElement).value);
+  }
+
+  /** Enter does what Load does; otherwise the search follows the typing by itself. */
+  protected entered(): void {
+    this.debounced.set(this.query());
+    if (this.held()) this.tabs.updateTab(this.scope(), this.tab().id, { held: false });
   }
 
   protected open(match: DbSchemaMatch): void {

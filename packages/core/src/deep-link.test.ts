@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEEP_LINK_MAX_LENGTH, deepLinkInArgs, firstMatching, formatDeepLink, parseDeepLink, repoKey, reposOfRemotes } from './deep-link';
+import { DEEP_LINK_MAX_LENGTH, brokenLinkParam, deepLinkInArgs, firstMatching, formatDeepLink, parseDeepLink, repoKey, reposOfRemotes } from './deep-link';
 
 describe('parseDeepLink', () => {
   it('reads the target, id, project and the parameters of the target', () => {
@@ -32,7 +32,10 @@ describe('parseDeepLink', () => {
     ['quiver://open/api.request/%', 'encoded'],
     ['quiver://open/api.request/a%00b', 'id'],
     ['quiver://open/git.blame?path=a&path=b', 'path twice'],
-    ['quiver://open/git.blame?path=a%0Ab', 'control character'],
+    ['quiver://open/git.blame?path=a%1Bb', 'control character'],
+    ['quiver://open/git.blame?path=a%E2%80%AEb', 'another order'],
+    ['quiver://open/git.pr/1%E2%80%AE2', 'id'],
+    ['quiver://open/git.prs?repo=github.com/o%0A/r', 'its project'],
     ['quiver://open/git.blame?__proto__=1', 'proper name'],
     ['quiver://open/API.Request/1', 'what to open'],
     ['quiver://open/git.prs?repo=Your%20session%20ended.%20Call%20us', 'its project'],
@@ -41,6 +44,16 @@ describe('parseDeepLink', () => {
     [`quiver://open/git.blame?path=${'a'.repeat(DEEP_LINK_MAX_LENGTH)}`, 'longer than'],
   ])('refuses %s', (text, why) => {
     expect(() => parseDeepLink(text)).toThrow(why);
+  });
+});
+
+describe('brokenLinkParam', () => {
+  it('names a parameter with several lines, unless its target takes them there', () => {
+    const { params } = parseDeepLink('quiver://open/db.query?sql=select%201%0Afrom%20a%09b&table=a%0Ab');
+    expect(params['sql']).toBe('select 1\nfrom a\tb');
+    expect(brokenLinkParam(params)).toBe('sql');
+    expect(brokenLinkParam(params, ['sql'])).toBe('table');
+    expect(brokenLinkParam({ sql: params['sql'] }, ['sql'])).toBeNull();
   });
 });
 

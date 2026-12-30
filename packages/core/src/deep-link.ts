@@ -30,6 +30,10 @@ export interface DeepLink {
 const TARGET = /^(?=.{3,60}$)[a-z][a-z0-9]*(\.[a-z][a-z0-9]*)+$/;
 const PARAM = /^[a-z][a-z0-9]*$/i;
 const CONTROL = /[\u0000-\u001f\u007f]/;
+/** The same, but for the line breaks and tabs of a text of several lines; `LinkTarget.lines` says which parameters may have them. */
+const CONTROL_IN_LINES = /[\u0000-\u0008\u000b-\u001f\u007f]/;
+/** Characters that make the text around them read in another order than it is in. */
+export const REORDERING = /[\u202a-\u202e\u2066-\u2069]/;
 /** `host/path` as `repoKey` writes it: no spaces and nothing invisible, as Quiver shows it when it has no such project. */
 const REPO = /^(?=.{3,300}$)[\w.:[\]-]+(\/[^\s/\p{C}]+)+$/u;
 
@@ -59,16 +63,18 @@ export function parseDeepLink(text: string): DeepLink {
     }
   });
   if (!TARGET.test(target)) throw invalid('it does not say what to open');
-  if (id !== undefined && (!id || CONTROL.test(id))) throw invalid('the id of its item is not one');
+  if (id !== undefined && (!id || CONTROL.test(id) || REORDERING.test(id))) throw invalid('the id of its item is not one');
   const params: Record<string, string> = Object.create(null) as Record<string, string>;
   for (const [key, value] of url.searchParams) {
     if (!PARAM.test(key)) throw invalid('one of its parameters has no proper name');
     if (key in params) throw invalid(`it gives ${key} twice`);
-    if (CONTROL.test(value)) throw invalid(`${key} holds a control character`);
+    if (CONTROL_IN_LINES.test(value)) throw invalid(`${key} holds a control character`);
+    // The repository's own check is stricter, and says so.
+    if (key !== 'repo' && REORDERING.test(value)) throw invalid(`${key} holds characters that show text in another order`);
     params[key] = value;
   }
   const { repo, workspace, ...own } = params;
-  if (repo && !REPO.test(repo)) throw invalid('it does not name its project properly');
+  if ((repo && !REPO.test(repo)) || CONTROL.test(repo ?? '') || CONTROL.test(workspace ?? '')) throw invalid('it does not name its project properly');
   return { target, id: id ?? null, repo: repo ? repo.toLowerCase() : null, workspace: workspace || null, params: own };
 }
 
@@ -78,6 +84,11 @@ function encode(value: string): string {
     .replace(/%2F/gi, '/')
     .replace(/%3A/gi, ':')
     .replace(/[()'*!]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+/** The first parameter that has a line break or a tab and is not one of `lines`. */
+export function brokenLinkParam(params: Record<string, string | undefined>, lines: readonly string[] = []): string | null {
+  return Object.entries(params).find(([key, value]) => value !== undefined && !lines.includes(key) && CONTROL.test(value))?.[0] ?? null;
 }
 
 /** Write a link; parameters that are undefined or empty are left out. */

@@ -1,6 +1,6 @@
 import { Component, computed, inject, input, linkedSignal, signal } from '@angular/core';
 import type { GitCommit } from '@quiver/core';
-import { Badge, Button, ContextMenu, EmptyState, HostBridge, Icon, Spinner, Toasts, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Badge, Button, ContextMenu, EmptyState, HostBridge, Icon, Spinner, Toasts, injectTabLink, invokeResource, linkText, tabSignal, type Tab, type TabComponent } from '@quiver/ui';
 import { Copy, History, RefreshCw } from 'lucide';
 import { GitDiffView } from './diff-view';
 import { GitActions } from './git-actions';
@@ -116,10 +116,11 @@ export class GitHistoryTab implements TabComponent {
     return (pages.length ? pages[pages.length - 1] : this.first.value())?.hasMore ?? false;
   });
   /** The commit picked; the newest until one is. */
-  protected readonly picked = signal<string | null>(null);
+  protected readonly picked = tabSignal<string | null>(this.tab, (data) => linkText(data['commit']) ?? null);
   protected readonly current = computed(() => {
     const picked = this.picked();
-    return picked && this.commits().some((c) => c.hash === picked) ? picked : (this.commits()[0]?.hash ?? null);
+    // The commit of a link may be on another branch, or older than the page read so far.
+    return picked && (picked === this.tab().data?.['commit'] || this.commits().some((c) => c.hash === picked)) ? picked : (this.commits()[0]?.hash ?? null);
   });
   protected readonly detail = invokeResource<GitShowResult>('git.show', () => ({ ref: this.current() }), { enabled: () => Boolean(this.current()) });
   protected readonly ago = ago;
@@ -130,6 +131,7 @@ export class GitHistoryTab implements TabComponent {
   });
 
   constructor() {
+    injectTabLink(this.tab, () => ({ commit: this.picked() && this.picked() === this.current() ? (this.picked() ?? undefined) : undefined }));
     // A commit, checkout, pull or reset in or out of Quiver moves HEAD.
     injectGitChanged((p) => p.reason === 'branches' && this.first.reload());
   }

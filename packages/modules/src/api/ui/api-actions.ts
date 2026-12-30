@@ -18,6 +18,7 @@ import {
   type ImportFormat,
 } from '@quiver/core';
 import { AppState, ContextMenu, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, TreeState, type ContextMenuItem } from '@quiver/ui';
+import type { RequestSection } from './api-views';
 
 /** What an `api.import.*` command reports. */
 interface ImportSummary {
@@ -48,6 +49,14 @@ export class ApiActions {
       { type: 'api.request', title: request.name, data: draft ? { id: request.id, draft } : { id: request.id } },
       { singletonKey: `api.request:${request.id}` },
     );
+  }
+
+  /** The tab of a saved request, on one of its sections. */
+  openRequestSection(request: Pick<ApiRequest, 'id' | 'name'>, section: RequestSection): void {
+    this.openRequestTab(request);
+    const scope = untracked(this.app.scope);
+    const tab = untracked(() => this.tabs.scope(scope)).tabs.find((t) => t.type === 'api.request' && t.data?.['id'] === request.id);
+    if (tab) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, section, nonce: Date.now() } });
   }
 
   /** The schema explorer of the endpoint a request points at. */
@@ -284,23 +293,23 @@ export class ApiActions {
 
   openRunTab(collection: Pick<ApiCollection, 'id' | 'name'>, runId?: string): void {
     const scope = untracked(this.app.scope);
-    const tab = this.tabs.openTab(scope, { type: 'api.run', title: `Run: ${collection.name}`, data: { collectionId: collection.id } }, { singletonKey: `api.run:${collection.id}` });
-    if (runId) this.tabs.updateTab(scope, tab.id, { data: { collectionId: collection.id, runId } });
+    const tab = this.tabs.openTab(scope, { type: 'api.run', title: `Run: ${collection.name}`, data: { key: collection.id, collectionId: collection.id } }, { singletonKey: `api.run:${collection.id}` });
+    if (runId) this.tabs.updateTab(scope, tab.id, { data: { key: collection.id, collectionId: collection.id, runId } });
   }
 
   /** The workspace's client certificates. */
   openCertificates(): void {
-    this.tabs.openTab(untracked(this.app.scope), { type: 'api.certificates', title: 'Client certificates', data: {} }, { singletonKey: 'api.certificates' });
+    this.tabs.openTab(untracked(this.app.scope), { type: 'api.certificates', title: 'Client certificates', data: { key: 'certificates' } }, { singletonKey: 'api.certificates:certificates' });
   }
 
   /** The workspace's cookie jar. */
   openCookieJar(): void {
-    this.tabs.openTab(untracked(this.app.scope), { type: 'api.cookies', title: 'Cookie jar', data: {} }, { singletonKey: 'api.cookies' });
+    this.tabs.openTab(untracked(this.app.scope), { type: 'api.cookies', title: 'Cookie jar', data: { key: 'cookies' } }, { singletonKey: 'api.cookies:cookies' });
   }
 
   /** The full request history in a tab of its own. */
   openHistoryTab(): void {
-    this.tabs.openTab(untracked(this.app.scope), { type: 'api.history', title: 'Request history', data: {} }, { singletonKey: 'api.history' });
+    this.tabs.openTab(untracked(this.app.scope), { type: 'api.history', title: 'Request history', data: { key: 'history' } }, { singletonKey: 'api.history:history' });
   }
 
   /** A past request opens as an unsaved draft, with the credentials that were typed into it still masked. */
@@ -321,8 +330,8 @@ export class ApiActions {
   /** Kept responses of a saved request side by side: the newest two, or the given ones. */
   openDiff(request: { id: string; name: string }, right?: string, left?: string): void {
     const scope = untracked(this.app.scope);
-    const tab = this.tabs.openTab(scope, { type: 'api.diff', title: `Compare: ${request.name}`, data: { requestId: request.id } }, { singletonKey: `api.diff:${request.id}` });
-    this.tabs.updateTab(scope, tab.id, { data: { requestId: request.id, ...(right ? { right } : {}), ...(left ? { left } : {}) } });
+    const tab = this.tabs.openTab(scope, { type: 'api.diff', title: `Compare: ${request.name}`, data: { key: request.id, requestId: request.id } }, { singletonKey: `api.diff:${request.id}` });
+    this.tabs.updateTab(scope, tab.id, { data: { key: request.id, requestId: request.id, ...(right ? { right } : {}), ...(left ? { left } : {}) } });
   }
 
   /** Keeps a past request as a new saved request, at the root, masks and all. */

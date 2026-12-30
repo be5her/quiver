@@ -1,11 +1,11 @@
-import { Component, computed, effect, inject, input, linkedSignal, signal, untracked } from '@angular/core';
-import { toErrorPayload } from '@quiver/core';
-import { Button, Checkbox, CodeEditor, HostBridge, Select, type Tab, type TabComponent } from '@quiver/ui';
+import { Component, computed, effect, inject, input, signal, untracked } from '@angular/core';
+import { DEFAULT_DNS_TYPES, DNS_RECORD_TYPES, toErrorPayload, writeLinkValues, type DnsRecordType } from '@quiver/core';
+import { Button, Checkbox, CodeEditor, HostBridge, Select, injectTabLink, linkText, tabSignal, tabText, type LinkParams, type Tab, type TabComponent } from '@quiver/ui';
 import { DnsLookup } from './dns-lookup';
 import { NetScan } from './net-scan';
 import { QrOutput, type QrResult } from './qr-output';
 import { RandomString } from './random-string';
-import { TOOLS, coerce, type ToolOption, type ToolSummary } from './tools';
+import { SCAN_PORTS_TEXT, TOOLS, changedForm, changedOptions, coerce, type ToolOption, type ToolSummary } from './tools';
 
 type OptionValue = string | boolean | number;
 
@@ -23,9 +23,24 @@ export class ToolTab implements TabComponent {
   readonly scope = input.required<string>();
 
   protected readonly tool = computed(() => TOOLS.find((t) => t.id === this.tab().data?.['id']));
-  protected readonly input = signal('');
+  protected readonly input = tabSignal(this.tab, tabText('input'));
   protected readonly second = signal('');
-  protected readonly options = linkedSignal<Record<string, OptionValue>>(() => Object.fromEntries((this.tool()?.options ?? []).map((o) => [o.key, o.default])));
+  protected readonly options = tabSignal<Record<string, OptionValue>>(this.tab, (data) => ({
+    ...Object.fromEntries((TOOLS.find((t) => t.id === data['id'])?.options ?? []).map((o) => [o.key, o.default])),
+    ...(data['options'] as Record<string, OptionValue> | undefined),
+  }));
+  /** The forms of the tools that have a view of their own. */
+  protected readonly dns = tabSignal(this.tab, (data) => ({ name: linkText(data['input']) ?? '', server: linkText(this.given(data)['server']) ?? '' }));
+  protected readonly dnsTypes = tabSignal<DnsRecordType[]>(this.tab, (data) => {
+    // Empty is a choice: none of them.
+    const asked = this.given(data)['types'];
+    return typeof asked === 'string' ? DNS_RECORD_TYPES.filter((t) => asked.split(',').includes(t)) : [...DEFAULT_DNS_TYPES];
+  });
+  /** An empty box of ports is a choice too: only ping. */
+  protected readonly scan = tabSignal(this.tab, (data) => {
+    const ports = this.given(data)['ports'];
+    return { target: linkText(data['input']) ?? '', ports: typeof ports === 'string' ? ports : SCAN_PORTS_TEXT };
+  });
   protected readonly output = signal('');
   protected readonly error = signal<string | null>(null);
   protected readonly summary = signal<ToolSummary | null>(null);
@@ -38,6 +53,7 @@ export class ToolTab implements TabComponent {
   });
 
   constructor() {
+    injectTabLink(this.tab, () => this.link());
     // Live tools run shortly after every change to the inputs or the options.
     effect((onCleanup) => {
       this.input();
@@ -47,6 +63,24 @@ export class ToolTab implements TabComponent {
       const timer = setTimeout(() => void this.run(), 150);
       onCleanup(() => clearTimeout(timer));
     });
+  }
+
+  private given(data: Record<string, unknown>): Record<string, unknown> {
+    return (data['options'] ?? {}) as Record<string, unknown>;
+  }
+
+  /** What the tool is filled in with. A token and a key stay out of it, and so does what is generated. */
+  private link(): LinkParams {
+    const tool = this.tool();
+    if (tool?.render === 'dns') {
+      const { name, server } = this.dns();
+      return { input: name.trim(), options: writeLinkValues(changedForm({ server, types: DNS_RECORD_TYPES.filter((t) => this.dnsTypes().includes(t)).join(',') })) };
+    }
+    if (tool?.render === 'netscan') {
+      const { target, ports } = this.scan();
+      return { input: target.trim(), options: writeLinkValues(changedForm({ ports })) };
+    }
+    return tool ? { input: tool.inputKey && tool.inputKey !== 'token' ? this.input() : undefined, options: writeLinkValues(changedOptions(tool, this.options())) } : {};
   }
 
   protected asQr(result: Record<string, unknown>): QrResult {

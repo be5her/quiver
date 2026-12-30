@@ -1,4 +1,4 @@
-import { DB_QUERY_CANCELLED, QuiverError, assertOneStatement, qualifiedName, quoteIdentifier, splitStatements, tableFilterClause, type DbColumn, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
+import { DB_QUERY_CANCELLED, ENGINE_LEXINGS, QuiverError, assertOneStatement, qualifiedName, quoteIdentifier, splitStatements, switchesDatabase, tableFilterClause, type DbColumn, type DbForeignKey, type DbIndex, type DbQueryResult, type DbTable, type DbTableColumns, type DbTableDetail, type DbTableRows } from '@quiver/core';
 import { Types } from 'mysql2';
 import { createConnection, type Connection, type FieldPacket } from 'mysql2/promise';
 import { explainTlsFailure, mysqlDial, type DialConnection } from './tls';
@@ -245,9 +245,10 @@ export class MySqlDriver implements Driver {
       const [rows, fields] = await this.query(statement);
       const durationMs = performance.now() - started;
       results.push(...toResults(statement, rows, fields, options.maxRows, durationMs));
-      if (/^\s*USE\s/i.test(statement)) {
-        const m = /^\s*USE\s+`?([^`\s;]+)`?/i.exec(statement);
-        if (m) this.currentDb = m[1];
+      if (switchesDatabase(statement, ENGINE_LEXINGS.mysql)) {
+        // The server knows which one, however the statement is written; a wrong guess would send later queries there.
+        const [now] = await this.query('SELECT DATABASE()');
+        this.currentDb = ((now as unknown[][])[0]?.[0] as string | null | undefined) ?? null;
       }
     }
     return results;

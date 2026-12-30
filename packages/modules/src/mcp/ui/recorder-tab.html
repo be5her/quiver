@@ -58,11 +58,11 @@
     <div class="flex-1 min-w-0 flex flex-col min-h-0">
       <div class="flex items-center gap-2 px-2 h-9 border-b border-edge shrink-0">
         <input qInput [value]="filter()" (input)="typed($event)" placeholder="Filter by tool, agent or arguments" class="h-7 text-xs" data-testid="mcp-recorder-filter" />
-        @if (agents().length > 1) {
-          <select qSelect [value]="agent()" class="h-7 text-xs w-40" title="Agent" (change)="pickAgent($event)">
-            <option value="">All agents</option>
+        @if (agents().length > 1 || agent()) {
+          <select qSelect class="h-7 text-xs w-40" title="Agent" (change)="pickAgent($event)">
+            <option value="" [selected]="!agent()">All agents</option>
             @for (a of agents(); track a) {
-              <option [value]="a">{{ a }}</option>
+              <option [value]="a" [selected]="a === agent()">{{ a }}</option>
             }
           </select>
         }

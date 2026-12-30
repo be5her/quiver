@@ -1,4 +1,4 @@
-import { Service, signal, untracked } from '@angular/core';
+import { Service, computed, linkedSignal, signal, untracked, type Signal, type WritableSignal } from '@angular/core';
 import { moveItem, newId } from '@quiver/core';
 
 export interface Tab {
@@ -26,10 +26,44 @@ export interface TabScope {
 /** Shared frozen instance, so a scope that has no tabs yet reads the same value every time. */
 const EMPTY_SCOPE: TabScope = Object.freeze({ tabs: [], activeTabId: null, hydrated: false }) as TabScope;
 
-/** Stable identity for "one tab per item" behaviour. */
+/**
+ * Stable identity for "one tab per item" behaviour. `data.copy` tells a further tab of the same item apart: one a link
+ * opened beside a tab that shows something else of it (`DeepLinks.openTab`).
+ */
 export function singletonKey(tab: Pick<Tab, 'type' | 'data'>): string {
   const key = tab.data && ('id' in tab.data ? tab.data.id : (tab.data.key ?? ''));
-  return `${tab.type}:${String(key ?? '')}`;
+  const copy = tab.data?.copy;
+  return `${tab.type}:${String(key ?? '')}${typeof copy === 'string' ? `#${copy}` : ''}`;
+}
+
+/**
+ * A control of a tab that starts as the tab's data says (what a link asked for), and is the user's from then on. Other
+ * changes to the tab, such as its title or `held`, leave it alone.
+ */
+export function tabSignal<T>(tab: Signal<Tab>, read: (data: Record<string, unknown>) => T): WritableSignal<T> {
+  const given = computed(() => read(tab().data ?? {}), { equal: (a, b) => JSON.stringify(a) === JSON.stringify(b) });
+  return linkedSignal(given);
+}
+
+/**
+ * A control of a tab that is opened once and holds the user's edits, so a link or a menu changes it in place. Each ask
+ * comes with a new `data.nonce`; one that `read` finds nothing in leaves the control as it is.
+ */
+export function askedSignal<T>(tab: Signal<Tab>, read: (data: Record<string, unknown>) => T | undefined, fallback: T): WritableSignal<T> {
+  return linkedSignal<unknown, T>({
+    source: () => tab().data?.['nonce'],
+    computation: (_nonce, previous) => untracked(() => read(tab().data ?? {})) ?? previous?.value ?? fallback,
+  });
+}
+
+/** The text a tab's data holds under `key`, for `tabSignal`. */
+export function tabText(key: string, fallback = ''): (data: Record<string, unknown>) => string {
+  return (data) => (typeof data[key] === 'string' ? data[key] : fallback);
+}
+
+/** The one of `options` a tab's data holds under `key`, for `tabSignal`. */
+export function tabChoice<const T extends string>(key: string, options: readonly T[], fallback: T): (data: Record<string, unknown>) => T {
+  return (data) => options.find((option) => option === data[key]) ?? fallback;
 }
 
 /** The open tabs of every scope (each workspace, plus the global scope). */

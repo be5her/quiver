@@ -1,6 +1,6 @@
 import { Service, inject, untracked } from '@angular/core';
 import { hasSchemaFilter, newId, schemaNoun, type DbConnectionSummary, type DbKind, type SavedQuery } from '@quiver/core';
-import { AppState, CopyConnection, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, TreeState, type ContextMenuItem } from '@quiver/ui';
+import { AppState, CopyConnection, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, TreeState, singletonKey, type ContextMenuItem } from '@quiver/ui';
 import { DbConnectionOrder } from './connection-order';
 import { firstLine } from './db-format';
 import { DbSchemaFilterState } from './schema-filter-state';
@@ -64,12 +64,17 @@ export class DbActions {
 
   /** A table's tab; `where` presets its filter (foreign-key navigation, "filter by this value"). An open tab takes the new filter. */
   openTableTab(connectionId: string, table: string, database: string | null, options: { where?: string } = {}): void {
-    const id = `${connectionId}:${database ?? ''}:${table}`;
-    const key = `db.table:${id}`;
+    const data = this.tableData(connectionId, table, database);
+    const key = singletonKey({ type: 'db.table', data });
     const scope = this.scope();
-    const existing = untracked(() => this.tabs.scope(scope)).tabs.find((t) => t.type === 'db.table' && t.data?.['id'] === id);
+    const existing = untracked(() => this.tabs.scope(scope)).tabs.find((t) => singletonKey(t) === key);
     if (existing && options.where !== undefined) this.tabs.updateTab(scope, existing.id, { data: { ...existing.data, where: options.where, whereAt: Date.now() } });
-    this.tabs.openTab(scope, { type: 'db.table', title: table, data: { id, connectionId, table, database, where: options.where ?? null, whereAt: Date.now() } }, { singletonKey: key });
+    this.tabs.openTab(scope, { type: 'db.table', title: table, data: { ...data, where: options.where ?? null } }, { singletonKey: key });
+  }
+
+  /** What the tab of a table is opened with, to which a link adds what it shows. */
+  tableData(connectionId: string, table: string, database: string | null): Record<string, unknown> {
+    return { id: `${connectionId}:${database ?? ''}:${table}`, connectionId, table, database, where: null, whereAt: Date.now() };
   }
 
   openRedisTab(conn: { id: string; name: string }): void {
@@ -82,7 +87,7 @@ export class DbActions {
 
   openSearchTab(query = ''): void {
     const scope = this.scope();
-    const existing = untracked(() => this.tabs.scope(scope)).tabs.find((t) => t.type === 'db.search');
+    const existing = untracked(() => this.tabs.scope(scope)).tabs.find((t) => singletonKey(t) === 'db.search:search');
     if (existing && query) this.tabs.updateTab(scope, existing.id, { data: { ...existing.data, query } });
     this.tabs.openTab(scope, { type: 'db.search', title: 'Schema search', data: { id: 'search', query } }, { singletonKey: 'db.search:search' });
   }

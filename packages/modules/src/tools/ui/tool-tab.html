@@ -1,7 +1,7 @@
 @if (tool()?.render === 'dns') {
-  <q-dns-lookup class="flex-1 min-h-0" />
+  <q-dns-lookup [(query)]="dns" [(types)]="dnsTypes" class="flex-1 min-h-0" />
 } @else if (tool()?.render === 'netscan') {
-  <q-net-scan class="flex-1 min-h-0" />
+  <q-net-scan [(range)]="scan" class="flex-1 min-h-0" />
 } @else if (tool()?.render === 'random') {
   <q-random-string class="flex-1 min-h-0" />
 } @else if (tool(); as tool) {

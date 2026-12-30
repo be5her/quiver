@@ -30,6 +30,7 @@ import {
   TabsState,
   Toasts,
   injectHostEvent,
+  injectTabLink,
   invokeResource,
   type SQLNamespace,
   type Tab,
@@ -141,6 +142,11 @@ export class QueryTab implements TabComponent, OnInit {
   });
   protected readonly hasSchemas = computed(() => this.kind() === 'mysql' || this.kind() === 'postgres');
   protected readonly databases = invokeResource<string[]>('db.schema.databases', () => ({ connectionId: this.connectionId() }), { enabled: () => this.hasSchemas() && !this.held() });
+  /** The database picked while the list does not have it (yet), so the picker still says where the query runs. */
+  protected readonly unlisted = computed(() => {
+    const database = this.database();
+    return database && !this.databases.value()?.includes(database) ? database : null;
+  });
   private readonly columns = invokeResource<DbTableColumns[]>('db.schema.columns', () => ({ connectionId: this.connectionId(), database: this.database() }), {
     enabled: () => !this.held() && (this.kind() === 'mysql' ? Boolean(this.database() || this.connection()?.database) : this.sqlKind() !== null),
     refreshOn: () => (this.connectionId() ? [`db-data:${this.connectionId()}`] : []),
@@ -178,6 +184,8 @@ export class QueryTab implements TabComponent, OnInit {
   protected readonly redisHint = computed(() => (this.kind() === 'redis' ? redisHintAt(this.text(), Math.min(this.cursor(), this.text().length)) : null));
 
   constructor() {
+    // As it is now: the tab's data follows a moment later. A saved query is linked by its id.
+    injectTabLink(this.tab, () => (this.queryId ? {} : { connection: this.connectionId() ?? undefined, database: this.database() ?? undefined, sql: this.text().trim() }));
     // Fall back to the first connection so a fresh tab is immediately runnable.
     effect(() => {
       const first = this.connectionOptions()[0];

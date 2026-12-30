@@ -17,6 +17,7 @@ import type {
   MetabaseSession,
   MetabaseTable,
 } from '@quiver/core';
+import { linkedPane, loadLinked } from '../link-checks';
 import { closeServer, definePart, outcomeOf, pullChange, secretBindings, until, type Outcome } from '../part';
 
 export default definePart({
@@ -252,7 +253,8 @@ export default definePart({
     check('metabase: signing out ends the session on Metabase and on this machine', seen.logouts === logouts0 + 1 && afterSignOut.code === 'SIGN_IN_REQUIRED', { logouts: seen.logouts - logouts0, afterSignOut });
 
     return {
-      ui: async ({ js, see, wait, shot }) => {
+      ui: async (u) => {
+        const { js, see, wait, shot } = u;
         // Tabs that are not showing stay in the page, hidden: only what is visible counts.
         const v = (selector: string) => `[...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.offsetParent !== null)`;
         const withText = (selector: string, text: string) => `[...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.offsetParent !== null && e.textContent.includes(${JSON.stringify(text)}))`;
@@ -334,6 +336,15 @@ export default definePart({
         const keyField = await js(`${v('[data-testid=mb-apikey]')}?.value`);
         check('ui: metabase: the connection tab says a key is stored and does not show it', stored && keyField === '', { stored, keyField });
         await shot('29g-metabase-connection-apikey-light');
+
+        const cards = seen.cards.length;
+        const loadedLink = await loadLinked(t, u, 'metabase.question', browser.id, { question: '2', values: 'customer=Ada' }, () => seen.cards.length === cards);
+        const pane = linkedPane('metabase.question');
+        const answered = await see(`/^\\D*\\d+\\b/.test(${pane}?.querySelector('[data-testid=mb-rowcount]')?.textContent ?? '') && ${pane}.textContent.includes('Ada')`);
+        await wait(200);
+        const filledIn = await js(`${pane}?.querySelector('[data-testid=mb-param-customer]')?.value`);
+        check('ui: metabase: a link to a question with a value waits for Load, then runs it once with that value', loadedLink && answered && filledIn === 'Ada' && seen.cards.length === cards + 1, { loadedLink, answered, filledIn, ran: seen.cards.slice(cards) });
+        await shot('29i-metabase-question-from-link-light');
       },
     };
   },

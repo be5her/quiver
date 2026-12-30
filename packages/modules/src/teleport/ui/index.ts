@@ -1,6 +1,9 @@
 import { inject } from '@angular/core';
-import { AppState, defineModuleUI } from '@quiver/ui';
+import { KUBE_CLUSTER_NAME, KUBE_OPERATIONS, QuiverError, kubeQueryErrors, type KubeOperation, type TeleportStatus } from '@quiver/core';
+import { AppState, DeepLinks, HostBridge, LinkValuesSchema, defineModuleUI, linkTarget, linkText } from '@quiver/ui';
 import { ShieldCheck } from 'lucide';
+import { z } from 'zod';
+import { FIRST_VALUES, kubeLinkParams, toQuery, valuesOfLink, type KubeValues } from './kube-query-model';
 import { TeleportActions } from './teleport-actions';
 import { TeleportRenewalStatusItem } from './teleport-renewal-status-item';
 
@@ -30,5 +33,49 @@ export const teleportModuleUI = defineModuleUI({
       { id: 'teleport.logout.ui', title: 'Teleport: log out of all clusters', group: 'Teleport', keywords: ['tsh'], run: () => teleport.logoutFromPalette() },
       { id: 'teleport.show', title: 'Teleport: clusters, databases and pins', group: 'Teleport', run: () => app.setActiveModule('teleport') },
     ];
+  },
+  links: () => {
+    const host = inject(HostBridge);
+    const links = inject(DeepLinks);
+    const operations = KUBE_OPERATIONS.map((o) => o.id) as [KubeOperation, ...KubeOperation[]];
+    return {
+      // A read of a Kubernetes cluster, filled in; tsh is not started until the user loads the tab, and Run runs it.
+      'teleport.kube': linkTarget({
+        item: false,
+        global: true,
+        connects: true,
+        params: z.object({
+          proxy: z.string().min(1),
+          cluster: z.string().max(253).regex(KUBE_CLUSTER_NAME, 'it is not the name of a cluster'),
+          operation: z.enum(operations, 'a link only carries operations that read').optional(),
+          values: LinkValuesSchema.optional(),
+        }),
+        find: async (_id, _workspaceId, { proxy, operation, values }) => {
+          // Loading the tab talks to the proxy, so it has to be one the user added, not one the link brings.
+          const { clusters } = await host.invoke<TeleportStatus>('teleport.status', {}, null);
+          if (!clusters.some((c) => c.proxy === proxy)) throw new QuiverError('NOT_FOUND', `It is for a Teleport cluster Quiver does not know: ${proxy}. Add it in the Teleport sidebar, then open the link again.`);
+          const given = valuesOfLink(operation ?? 'list', values ?? {});
+          const errors = kubeQueryErrors(toQuery(operation ?? 'list', given));
+          const wrong = Object.keys(given).find((key) => errors[key]);
+          if (wrong) throw new QuiverError('INVALID_INPUT', `The ${wrong} it gives is not right: ${errors[wrong]}`);
+          return { id: '' };
+        },
+        open: (_item, { proxy, cluster, operation, values }) => {
+          // Always with values, so that the tab does not fill in the namespace last used here, which the link does not name.
+          links.openTab({ type: 'teleport.kube', title: cluster, held: true, data: { id: `${proxy}|${cluster}`, proxy, cluster, operation, values: valuesOfLink(operation ?? 'list', values ?? {}) } });
+        },
+        ofTab: (data) => {
+          const operation = (linkText(data['operation']) ?? 'list') as KubeOperation;
+          const values = (data['values'] ?? FIRST_VALUES) as KubeValues;
+          return {
+            params: {
+              proxy: linkText(data['proxy']),
+              cluster: linkText(data['cluster']),
+              ...kubeLinkParams(operation, values),
+            },
+          };
+        },
+      }),
+    };
   },
 });

@@ -6,7 +6,7 @@
       <span class="text-muted/60">/</span>
     </span>
   }
-  <span class="text-sm font-medium truncate">@if (database()) {<span class="text-muted">{{ database() }}.</span>}{{ table() }}</span>
+  <span class="text-sm font-medium truncate" [title]="(database() ? database() + '.' : '') + table()">@if (database()) {<span class="text-muted">{{ database() }}.</span>}{{ table() }}</span>
   @if (connection()?.production) {
     <span qBadge class="text-danger border-danger/40" title="Production connection: writes are confirmed first">PROD</span>
   }
@@ -17,8 +17,23 @@
   <button qSegment="data">Data</button>
   <button qSegment="structure">Structure</button>
 </q-segmented>
+@if (held()) {
+  <q-held-notice [tab]="tab()" [scope]="scope()">
+    Opened from a link. Quiver has not connected to {{ connection()?.name ?? 'the database' }} yet.
+    Load shows the {{ view() === 'structure' ? 'structure' : 'rows' }} of <span class="font-mono text-fg break-all">{{ database() ? database() + '.' : '' }}{{ table() }}</span>
+    @if (view() !== 'structure') {
+      @if (where(); as filter) {
+        where <span class="font-mono text-fg break-all">{{ filter }}</span>
+      }
+      @if (sort(); as order) {
+        ordered by <span class="font-mono text-fg break-all">{{ order.column }}</span>{{ order.direction === 'desc' ? ', descending' : '' }}
+      }
+    }
+  </q-held-notice>
+}
 <div class="flex-1 min-h-0">
-  @if (view() === 'data') {
+  @if (held()) {
+  } @else if (view() === 'data') {
     <q-table-data-view
       [connectionId]="connectionId()"
       [connectionName]="connection()?.name ?? ''"
@@ -30,6 +45,7 @@
       [production]="connection()?.production ?? false"
       [initialWhere]="where()"
       [whereAt]="whereAt()"
+      [initialSort]="sort()"
       (refresh)="detail.reload()"
     />
   } @else {

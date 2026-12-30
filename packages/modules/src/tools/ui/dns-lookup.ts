@@ -1,4 +1,4 @@
-import { Component, computed, inject, signal } from '@angular/core';
+import { Component, computed, inject, model, signal } from '@angular/core';
 import { FormField, form } from '@angular/forms/signals';
 import { DEFAULT_DNS_TYPES, DNS_RECORD_TYPES, formatDnsData, groupDnsRecords, toErrorPayload, type DnsRecord, type DnsRecordType } from '@quiver/core';
 import { Button, HostBridge, Input } from '@quiver/ui';
@@ -167,8 +167,10 @@ export class DnsLookup {
   private readonly host = inject(HostBridge);
 
   protected readonly allTypes = DNS_RECORD_TYPES;
-  protected readonly lookupForm = form(signal({ name: '', server: '' }));
-  protected readonly picked = signal(new Set<DnsRecordType>(DEFAULT_DNS_TYPES));
+  readonly query = model({ name: '', server: '' });
+  readonly types = model<DnsRecordType[]>([...DEFAULT_DNS_TYPES]);
+  protected readonly lookupForm = form(this.query);
+  protected readonly picked = computed(() => new Set(this.types()));
   protected readonly running = signal(false);
   protected readonly error = signal<string | null>(null);
   protected readonly result = signal<DnsLookupResult | null>(null);
@@ -202,12 +204,8 @@ export class DnsLookup {
   }
 
   protected toggle(type: DnsRecordType): void {
-    this.picked.update((set) => {
-      const next = new Set(set);
-      if (next.has(type)) next.delete(type);
-      else next.add(type);
-      return next;
-    });
+    const picked = this.picked();
+    this.types.set(DNS_RECORD_TYPES.filter((t) => (t === type ? !picked.has(t) : picked.has(t))));
   }
 
   protected async lookup(): Promise<void> {
@@ -215,7 +213,7 @@ export class DnsLookup {
     if (!name.trim() || this.running()) return;
     this.running.set(true);
     try {
-      const types = DNS_RECORD_TYPES.filter((t) => this.picked().has(t));
+      const types = this.types();
       const payload: Record<string, unknown> = { name, types };
       if (server.trim()) payload['server'] = server.trim();
       this.result.set(await this.host.invoke<DnsLookupResult>('tools.dns.lookup', payload, null));

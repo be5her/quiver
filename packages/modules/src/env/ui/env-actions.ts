@@ -3,7 +3,9 @@ import type { EnvFileSummary, Environment } from '@quiver/core';
 import { AppState, Dialogs, HostBridge, TabsState, Toasts } from '@quiver/ui';
 import { ApiActions } from '../../api/ui';
 
-export type FileView = 'keys' | 'text' | 'compare' | 'history';
+/** The sections of an env file's tab; the first is how it opens. */
+export const FILE_VIEWS = ['keys', 'text', 'compare', 'history'] as const;
+export type FileView = (typeof FILE_VIEWS)[number];
 
 /** Opens, creates and deletes env files, switches profiles, and moves keys to and from Quiver environments. */
 @Service()
@@ -18,8 +20,8 @@ export class EnvActions {
   /** Open (or focus) the tab of a file; `view` steers it to a section. */
   openFileTab(file: { path: string; name: string }, view?: FileView): void {
     const scope = untracked(this.app.scope);
-    const tab = this.tabs.openTab(scope, { type: 'env.file', title: file.path, data: { path: file.path, view } }, { singletonKey: `env.file:${file.path}` });
-    if (view) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, path: file.path, view, nonce: Date.now() } });
+    const tab = this.tabs.openTab(scope, { type: 'env.file', title: file.path, data: { key: file.path, path: file.path, view } }, { singletonKey: `env.file:${file.path}` });
+    if (view) this.tabs.updateTab(scope, tab.id, { data: { ...tab.data, key: file.path, path: file.path, view, nonce: Date.now() } });
   }
 
   /** Create an env file, optionally copied from another one (an example, usually). */

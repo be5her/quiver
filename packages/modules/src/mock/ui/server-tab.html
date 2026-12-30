@@ -38,7 +38,7 @@
           <q-mock-routes-view [routes]="d.routes" (routesChange)="patch({ routes: $event })" [(selected)]="routeId" />
         }
         @case ('requests') {
-          <q-mock-requests-view [server]="server" (createRoute)="addRouteFromRequest($event)" />
+          <q-mock-requests-view [server]="server" [(filter)]="filter" (createRoute)="addRouteFromRequest($event)" />
         }
         @case ('settings') {
           <q-mock-settings-view [form]="serverForm" (remove)="mock.deleteServer(server)" />

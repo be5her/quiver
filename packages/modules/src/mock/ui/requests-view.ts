@@ -1,4 +1,4 @@
-import { Component, computed, effect, inject, input, output, signal, untracked } from '@angular/core';
+import { Component, computed, effect, inject, input, model, output, signal, untracked } from '@angular/core';
 import type { MockCapturedRequest, MockServerSummary } from '@quiver/core';
 import { EmptyState, HostBridge, Icon, IconButton, Input, METHOD_COLORS, Toasts, formatBytes, formatMs, injectHostEvent, invokeResource, statusColor } from '@quiver/ui';
 import { RefreshCw, Trash2 } from 'lucide';
@@ -30,7 +30,7 @@ export class MockRequestsView {
   private readonly serverId = computed(() => this.server().id);
   protected readonly items = invokeResource<MockCapturedRequest[]>('mock.request.list', () => ({ serverId: this.serverId(), limit: 300 }));
   protected readonly selectedId = signal<string | null>(null);
-  protected readonly filter = signal('');
+  readonly filter = model('');
   protected readonly filtered = computed(() => {
     const items = this.items.value() ?? [];
     const needle = this.filter().trim().toLowerCase();

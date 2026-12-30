@@ -55,6 +55,12 @@ export function formatAgo(iso: string, now = Date.now()): string {
   return new Date(at).toLocaleDateString();
 }
 
+/** The pattern of a Redis tab as its link has it: left out when it is every key. */
+export function redisPatternLink(pattern: string | undefined): string | undefined {
+  const text = pattern?.trim();
+  return text === '*' ? undefined : text;
+}
+
 export function firstLine(text: string, max = 48): string {
   const line = text.trim().split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith('--')) ?? '';
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
@@ -69,3 +75,9 @@ export function tabDatabase(kind: DbKind, database: string | null): string | nul
 export function redisQuote(arg: string): string {
   return /[\s"'\\]/.test(arg) || arg === '' ? `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"` : arg;
 }
+
+/** What the tab of a table shows. */
+export const TABLE_VIEWS = ['data', 'structure'] as const;
+
+/** Which runs the query history lists, besides all of them. */
+export const HISTORY_OUTCOMES = ['ok', 'failed'] as const;

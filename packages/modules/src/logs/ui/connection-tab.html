@@ -13,13 +13,17 @@
         <button qButton size="sm" variant="primary" [icon]="icons.LogIn" [disabled]="!c.grafanaUrl" (click)="signInAndRun()">Sign in</button>
       }
       @if (configured()) {
-        <button qIconButton [label]="settingsOpen() ? 'Back to the logs' : 'Connection settings'" size="sm" data-testid="logs-settings" (click)="settingsOpen() ? closeSetup() : settingsOpen.set(true)">
+        <button qIconButton [label]="settingsOpen() ? 'Back to the logs' : 'Connection settings'" size="sm" data-testid="logs-settings" [disabled]="held()" (click)="settingsOpen() ? closeSetup() : settingsOpen.set(true)">
           <svg [qIcon]="settingsOpen() ? icons.X : icons.Settings2" class="size-3.5"></svg>
         </button>
       }
     </div>
 
-    @if (showSetup()) {
+    @if (held()) {
+      <q-held-notice [tab]="tab()" [scope]="scope()">
+        Opened from a link. Load asks {{ c.name }} for <span class="font-mono text-fg break-all">{{ composed() }}</span>, {{ rangeLabel() }}, at most {{ limit().toLocaleString() }} entries
+      </q-held-notice>
+    } @else if (showSetup()) {
       <q-logs-setup class="flex-1 min-h-0" [conn]="c" (saved)="setupSaved($event)" (done)="closeSetup()" />
     } @else {
       <div class="flex items-center gap-2 px-3 pt-2 pb-1.5 shrink-0">

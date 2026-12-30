@@ -3,6 +3,7 @@ import path from 'node:path';
 import { contentText, expandUriTemplate } from '@quiver/core';
 import type { McpConfigFile, McpLogEntry, McpPromptResult, McpReadResourceResult, McpRecordingFile, McpRecordingStatus, McpServerSummary, McpTool, McpToolCallOutcome } from '@quiver/core';
 import { definePart, outcomeOf, runSections, scratchProject, until } from '../part';
+import { linkedPane } from '../link-checks';
 import agents from './mcp/agents';
 import permissions from './mcp/permissions';
 
@@ -292,6 +293,10 @@ const inspector = definePart({
         await shot('21b-mcp-recorder-light');
         await click('[data-testid=mcp-recorder-end]');
         const over = await see(`document.querySelector('[data-testid=mcp-recorder-save]') && !document.querySelector('[data-testid=mcp-recording-status]')`);
+        // A link filters by an agent; one that called nothing here is still named, or the list would seem empty for no reason.
+        t.host.openLink('quiver://open/mcp.recorder?agent=somebody');
+        const agentShown = await see(`[...(${linkedPane('mcp.recorder')}?.querySelectorAll('select') ?? [])].some((s) => s.value === 'somebody')`);
+        check('ui: a link to the call recorder shows the agent it filters by', agentShown, { agentShown });
         check("ui: the recorder starts from the sidebar and shows REC in the status bar, lists the agent's calls as they arrive with their arguments and result, and offers to save them once ended", recording && rows && detail && over, { recording, rows, detail, over });
         await run('mcp.recording.clear', {}, null);
       },

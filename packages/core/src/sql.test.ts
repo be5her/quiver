@@ -502,6 +502,8 @@ describe('the table browser filter', () => {
     expect(scriptAction('SELECT 1 /* , SLEEP(5) */')).toBe('select');
     expect(scriptAction('SELECT 1--1 + SLEEP(5)')).toBe('other');
     expect(scriptAction('SELECT 1 -- + SLEEP(5)')).toBe('select');
+    // A no-break space looks like one, but MySQL reads on.
+    expect(scriptAction('SELECT 1 --\u00a0+ SLEEP(5)')).toBe('other');
     expect(tokenizeSql('SELECT 1--1', LEXINGS[0]).map((t) => t.text)).toEqual(['SELECT', '0', '-', '-', '0']);
     expect(tokenizeSql('SELECT 1--1', LEXINGS[2]).map((t) => t.text)).toEqual(['SELECT', '0']);
     expect(tableFilterProblem('mysql', 'a = 1 /*!50000 OR 1 = 1 */')).not.toBeNull();

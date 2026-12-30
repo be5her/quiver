@@ -1,5 +1,5 @@
-import { logLevelTone, prettyJson, type LogLevelTone, type LogsSession } from '@quiver/core';
-import type { CodeLanguage } from '@quiver/ui';
+import { logLevelTone, prettyJson, type LogLevelTone, type LogsFilter, type LogsSession } from '@quiver/core';
+import { linkText, type CodeLanguage, type LinkParams } from '@quiver/ui';
 
 const TONE_TEXT: Record<LogLevelTone, string> = {
   error: 'text-rose-600 dark:text-rose-400',
@@ -87,4 +87,27 @@ export function formatMessage(text: string): { text: string; language: CodeLangu
 /** One line for the list: whitespace runs folded, long messages cut. */
 export function oneLine(text: string): string {
   return text.replace(/\s+/g, ' ').slice(0, 1000);
+}
+
+/** What the tab of a connection asks for; it lives in the tab's `data.state`, so it comes back with it. */
+export interface LogsTabState {
+  query: string;
+  filters: LogsFilter[];
+  range: string;
+  limit: number;
+}
+
+/** The most entries to fetch, as the tab offers them. */
+export const LOGS_LIMITS = [100, 500, 1000, 5000] as const;
+
+export const LOGS_DEFAULTS: LogsTabState = { query: '*', filters: [], range: '15m', limit: 500 };
+
+/** What of a search its link has: everything that is not as a tab starts. */
+export function logsLinkParams({ query, filters, range, limit }: Partial<LogsTabState>): LinkParams {
+  return {
+    query: query === LOGS_DEFAULTS.query ? undefined : linkText(query),
+    filters: filters?.length ? JSON.stringify(filters.map(({ field, value, exclude }) => ({ field, value, ...(exclude ? { exclude } : {}) }))) : undefined,
+    range: range === LOGS_DEFAULTS.range ? undefined : linkText(range),
+    limit: limit === LOGS_DEFAULTS.limit ? undefined : linkText(limit),
+  };
 }

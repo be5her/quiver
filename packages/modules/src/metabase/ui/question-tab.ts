@@ -1,6 +1,6 @@
 import { Component, computed, effect, inject, input, linkedSignal, signal, untracked } from '@angular/core';
-import { toErrorPayload, type DbQueryResult, type ErrorPayload, type MetabaseCard, type MetabaseDatabase, type MetabaseParameter, type MetabaseParameterValue } from '@quiver/core';
-import { Button, HostBridge, Icon, Input, Label, Spinner, TabsState, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { toErrorPayload, writeLinkValues, type DbQueryResult, type ErrorPayload, type MetabaseCard, type MetabaseConnectionSummary, type MetabaseDatabase, type MetabaseParameter, type MetabaseParameterValue } from '@quiver/core';
+import { Button, HeldNotice, HostBridge, Icon, Input, Label, Spinner, TabsState, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
 import { FileChartColumn, Play } from 'lucide';
 import type { MetabaseExportSource } from './export-menu';
 import { MetabaseError } from './metabase-error';
@@ -13,9 +13,16 @@ import { MetabaseResult } from './metabase-result';
  */
 @Component({
   selector: 'q-mb-question-tab',
-  imports: [Button, Icon, Input, Label, MetabaseError, MetabaseResult, Spinner],
+  imports: [Button, HeldNotice, Icon, Input, Label, MetabaseError, MetabaseResult, Spinner],
   template: `
-    @if (card.error(); as error) {
+    @if (held()) {
+      <q-held-notice [tab]="tab()" [scope]="scope()">
+        Opened from a link. Load runs question {{ cardId() }} on {{ connection.value()?.name ?? 'Metabase' }}
+        @for (v of given(); track v[0]; let first = $first) {
+          {{ first ? 'with' : '' }} <span class="font-mono text-fg break-all">{{ v[0] }} = {{ v[1] || '(empty)' }}</span>
+        }
+      </q-held-notice>
+    } @else if (card.error(); as error) {
       <q-mb-error [error]="error" [connectionId]="connectionId()" (retry)="card.reload()" />
     } @else if (card.value(); as c) {
       <div class="flex items-center gap-2 px-3 h-10 border-b border-edge shrink-0">
@@ -48,6 +55,9 @@ import { MetabaseResult } from './metabase-result';
           <p class="text-[11px] text-muted pb-1.5">Empty parameters are left out. Enter runs.</p>
         </div>
       }
+      @if (unknown().length) {
+        <p class="px-3 py-1.5 border-b border-edge shrink-0 text-xs text-warning" data-testid="mb-unknown-params">This question has no parameter {{ unknown().join(', ') }}: the rows are not filtered by it.</p>
+      }
       <q-mb-result [connectionId]="connectionId()" [result]="result()" [error]="error()" [running]="running()" [exportName]="c.name" [exportSource]="exportSource()" (retry)="run()" />
     } @else {
       <div class="flex items-center justify-center h-full w-full"><svg qSpinner></svg></div>
@@ -64,8 +74,11 @@ export class MetabaseQuestionTab implements TabComponent {
 
   protected readonly icons = { FileChartColumn, Play };
   protected readonly connectionId = computed(() => String(this.tab().data?.['connectionId'] ?? ''));
-  private readonly cardId = computed(() => Number(this.tab().data?.['cardId']));
-  protected readonly card = invokeResource<MetabaseCard>('metabase.card.get', () => ({ connectionId: this.connectionId(), cardId: this.cardId() }));
+  protected readonly cardId = computed(() => Number(this.tab().data?.['cardId']));
+  /** Opened by a link and not loaded yet: Metabase is asked nothing. */
+  protected readonly held = computed(() => this.tab().held === true);
+  protected readonly connection = invokeResource<MetabaseConnectionSummary>('metabase.connection.get', () => ({ id: this.connectionId() }), { refreshOn: ['metabase-connections'] });
+  protected readonly card = invokeResource<MetabaseCard>('metabase.card.get', () => ({ connectionId: this.connectionId(), cardId: this.cardId() }), { enabled: () => !this.held() });
   private readonly databases = invokeResource<MetabaseDatabase[]>('metabase.databases', () => ({ connectionId: this.connectionId() }), { enabled: () => this.card.value()?.databaseId != null });
   protected readonly databaseName = computed(() => {
     const id = this.card.value()?.databaseId;
@@ -75,6 +88,13 @@ export class MetabaseQuestionTab implements TabComponent {
   protected readonly values = linkedSignal<string, Record<string, string>>({
     source: () => this.tab().id,
     computation: () => untracked(() => ({ ...((this.tab().data?.['state'] as { parameters?: Record<string, string> } | undefined)?.parameters ?? {}) })),
+  });
+  /** What a link gives, before the question is there to name its parameters. */
+  protected readonly given = computed(() => Object.entries(this.values()));
+  /** Values for parameters the question does not have (any more). */
+  protected readonly unknown = computed(() => {
+    const c = this.card.value();
+    return c ? Object.keys(this.values()).filter((slug) => !c.parameters.some((p) => p.slug === slug)) : [];
   });
   protected readonly running = signal(false);
   protected readonly result = signal<DbQueryResult | null>(null);
@@ -87,6 +107,17 @@ export class MetabaseQuestionTab implements TabComponent {
   });
 
   constructor() {
+    // The values that differ from the question's own, so whoever opens the link sees the same rows, and those the link
+    // that opened this tab gave, so that it finds the tab again.
+    injectTabLink(this.tab, () => {
+      const c = this.card.value();
+      if (!c) return {};
+      const values = this.values();
+      const given = (this.tab().data?.['given'] ?? []) as string[];
+      const changed = c.parameters.filter((p) => given.includes(p.slug) || (values[p.slug] ?? '').trim() !== parameterDefault(p).trim());
+      return { values: writeLinkValues(Object.fromEntries(changed.map((p) => [p.slug, (values[p.slug] ?? '').trim()]))) };
+    });
+
     // Parameters not typed yet start at the question's defaults, and the question runs once.
     let ran = false;
     effect(() => {

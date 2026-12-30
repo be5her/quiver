@@ -6,6 +6,7 @@ import { copyChecks, copyDialogChecks, outcomeIn, withAgentsAllowed, type CopySu
 import { SMOKE_CERTS } from '../fake-network';
 import { startFakePostgres } from '../fake-postgres';
 import { startFakeRedis } from '../fake-redis';
+import { linkedPane, loadLinked, refusedLinks } from '../link-checks';
 import { askedOutcome, definePart, outcomeOf, pullChange, scratchProject, secretBindings, type Outcome, type SmokeContext } from '../part';
 
 const PG_PASSWORD = 'pg-secret';
@@ -711,7 +712,7 @@ export default definePart({
         const ran = await see(`${visible('q-query-tab [role=gridcell]')}.some((c) => c.textContent.trim() === 'Linus T')`);
         await shot('06-query-light');
         await click(first('[data-testid=db-history-open]'));
-        const listed = await see(`${first('[data-testid=db-history-entry]')}?.title === 'SELECT * FROM users LIMIT 100;'`);
+        const listed = await see(`${first('[data-testid=db-history-entry]')}?.title === 'SELECT * FROM "users" LIMIT 100;'`);
         await shot('05f-history-tab-light');
         // The history, then the query beside it, so later parts don't meet a second "Query" tab.
         await closeTab();
@@ -816,6 +817,17 @@ export default definePart({
         check('ui: Copy path gives a row by its connection, database, schema, table and composite key', copied, copiedPath);
 
         await copyDialogChecks(t, u, { ...copySubject(pg), row: row('fake postgres'), shot: '08m-db-copy-connection' });
+
+        // A link to rows nobody saved: it waits, then asks for just those, and the filter is there to change.
+        await run('db.query.run', { ...onSqlite, query: 'CREATE TABLE link_rows (n INTEGER PRIMARY KEY, word TEXT); INSERT INTO link_rows (word) VALUES (\'one\'), (\'two\'), (\'three\')' }, ws.id);
+        const table = linkedPane('db.table');
+        const cellsOf = `[...(${table}?.querySelectorAll('[role=gridcell]') ?? [])].map((c) => c.textContent.trim()).filter((c) => ['one', 'two', 'three'].includes(c)).join()`;
+        const loadedLink = await loadLinked(t, u, 'db.table', sqlite.id, { table: 'link_rows', where: 'n > 1', sort: 'n', order: 'desc' }, async () => (await js(cellsOf)) === '');
+        const narrowedRows = await see(`${cellsOf} === 'three,two'`);
+        await shot('08n-db-table-from-link-light');
+        const refused = await refusedLinks(t, u, [{ target: 'db.table', id: sqlite.id, params: { table: 'link_rows', where: '1=1; DELETE FROM link_rows' } }, { target: 'db.query', params: { connection: sqlite.id, sql: 'DELETE FROM link_rows' } }]);
+        const kept = (await rowsOf('link_rows', { orderBy: 'n' })).rows.length;
+        check('ui: a link to a table with a filter and an order waits for Load and then shows those rows, and one that would delete is refused', loadedLink && narrowedRows && refused.every((m) => m.includes('may only read') || m.includes('filter')) && kept === 3, { loadedLink, narrowedRows, cells: await js(cellsOf), refused, kept });
       },
     };
   },

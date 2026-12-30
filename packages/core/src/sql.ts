@@ -230,7 +230,7 @@ const EXPLAINED_STARTS = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REPLA
  * defines itself can do anything; a SELECT calling one is still `select`, so a read-only database user is the only
  * real guarantee.
  */
-const WRITE_FUNCTIONS = new Set([
+export const WRITE_FUNCTIONS = new Set([
   'NEXTVAL', 'SETVAL', 'SET_CONFIG', 'PG_TERMINATE_BACKEND', 'PG_CANCEL_BACKEND', 'PG_RELOAD_CONF', 'PG_ROTATE_LOGFILE', 'PG_SWITCH_WAL',
   'PG_CREATE_RESTORE_POINT', 'PG_PROMOTE', 'PG_CREATE_PHYSICAL_REPLICATION_SLOT', 'PG_CREATE_LOGICAL_REPLICATION_SLOT', 'PG_DROP_REPLICATION_SLOT',
   'PG_REPLICATION_ORIGIN_CREATE', 'PG_REPLICATION_ORIGIN_DROP', 'PG_LOGICAL_EMIT_MESSAGE', 'PG_NOTIFY', 'PG_STAT_RESET', 'PG_STAT_RESET_SHARED',
@@ -408,8 +408,9 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
       i += sql[i + 2] === '!' ? 3 : 4;
       while (i < n && /[0-9]/.test(sql[i])) i++;
       executable = true;
-    } else if ((ch === '-' && next === '-' && (!lex.mysql || i + 2 >= n || /[\s\x00-\x1f]/.test(sql[i + 2]))) || (lex.hashComments && ch === '#')) {
-      // MySQL takes `--` for a comment only before whitespace (or a control character) or the end: `1--1` is arithmetic.
+    } else if ((ch === '-' && next === '-' && (!lex.mysql || i + 2 >= n || /[\x00-\x20]/.test(sql[i + 2]))) || (lex.hashComments && ch === '#')) {
+      // MySQL takes `--` for a comment only before a space, a control character or the end: `1--1` is arithmetic, and
+      // after a no-break space the rest of the line runs.
       if (notes) notes.comments++;
       const end = sql.indexOf('\n', i);
       i = end < 0 ? n : end + 1;
@@ -461,8 +462,15 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
       i = j;
     } else if (/[0-9]/.test(ch)) {
       // `1INTO` is the number 1 and the word INTO.
-      out.push({ kind: 'punct', text: '0', depth });
+      const start = i;
       i = numberEnd(sql, i);
+      // MySQL gives up on `1.e` or `1.e-` and goes on right after it, as if nothing had been there: the second `-` of
+      // `1.e-- x` starts no comment, and `SLEEP 1.e(5)` calls SLEEP. Not `t.1e`, where 1e is a name.
+      const fraction = sql.slice(start, i).includes('.') || (sql[start - 1] === '.' && !/[\w$\u0080-￿`"]/.test(sql[start - 2] ?? ''));
+      if (lex.mysql && fraction && /[eE]/.test(sql[i] ?? '')) {
+        i += /[+-]/.test(sql[i + 1] ?? '') ? 2 : 1;
+        if (sql[start - 1] === '.') out.pop();
+      } else out.push({ kind: 'punct', text: '0', depth });
     } else {
       if (ch === ')') depth = Math.max(0, depth - 1);
       out.push({ kind: 'punct', text: ch, depth });
@@ -482,6 +490,17 @@ export function tokenStatements(tokens: SqlToken[]): SqlToken[][] {
     else out[out.length - 1].push(t);
   }
   return out.filter((s) => s.length > 0);
+}
+
+/** Every statement of a script as each of `lexings` reads it: of the whole text, and of each piece the drivers send. */
+export function readStatements(sql: string, lexings: readonly SqlLexing[] = LEXINGS): SqlToken[][] {
+  const texts = new Set([sql, ...splitStatements(sql)]);
+  return lexings.flatMap((lex) => [...texts].flatMap((text) => tokenStatements(tokenizeSql(text, lex))));
+}
+
+/** Whether a script has a `USE`, however it is written: the connection, which every tab shares, is on another database after it. */
+export function switchesDatabase(sql: string, lexings: readonly SqlLexing[] = LEXINGS): boolean {
+  return readStatements(sql, lexings).some((statement) => topLevel(statement)[0]?.text === 'USE');
 }
 
 function topLevel(tokens: SqlToken[]): SqlToken[] {
@@ -542,7 +561,7 @@ function writesInRead(tokens: SqlToken[]): boolean {
  * locks rows is `other`, and so is a CTE's change that also does. A plain EXPLAIN runs nothing, so what it explains
  * does not count; an EXPLAIN ANALYZE is judged by the statement it runs (`verbAction`).
  */
-function tokensAction(tokens: SqlToken[]): SqlAction {
+export function tokensAction(tokens: SqlToken[]): SqlAction {
   const action = verbAction(tokens);
   const verb = topLevel(tokens)[0]?.text;
   if (action === 'ddl' || action === 'other' || !verb || DML_ACTIONS[verb] || EXPLAIN_VERBS.has(verb)) return action;
@@ -612,6 +631,38 @@ export function scriptAction(sql: string, lexings: readonly SqlLexing[] = LEXING
     }
   }
   return worst;
+}
+
+// ---------- SQL Server, through Metabase ----------
+
+/**
+ * Words that start a statement on SQL Server, which needs no `;` before one: `SELECT 1 DROP TABLE t` is two. A word after
+ * the second is one only when that follows it.
+ */
+const SQL_SERVER_STATEMENT_WORDS = new Map<string, readonly string[] | null>([
+  ...['CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'GRANT', 'REVOKE', 'DENY', 'EXEC', 'EXECUTE', 'USE', 'SET', 'DECLARE', 'BACKUP', 'RESTORE', 'KILL', 'SHUTDOWN', 'DBCC', 'RECONFIGURE', 'WAITFOR'].map((w) => [w, null] as const),
+  ...['WHILE', 'CHECKPOINT', 'REVERT', 'SETUSER', 'WRITETEXT', 'UPDATETEXT', 'BEGIN', 'COMMIT', 'ROLLBACK', 'RECEIVE', 'RAISERROR', 'THROW', 'GOTO', 'DEALLOCATE'].map((w) => [w, null] as const),
+  ['DISABLE', ['TRIGGER']], ['ENABLE', ['TRIGGER']], ['SAVE', ['TRAN', 'TRANSACTION']], ['SEND', ['ON']], ['MOVE', ['CONVERSATION']], ['GET', ['CONVERSATION']], ['END', ['CONVERSATION']],
+  ['ADD', ['SIGNATURE', 'COUNTER', 'SENSITIVITY']], ['OPEN', ['SYMMETRIC', 'MASTER']], ['CLOSE', ['SYMMETRIC', 'MASTER', 'ALL']], ['BULK', ['INSERT']],
+]);
+
+/** Words that go on with an expression, so the one before is a name: `where commit is null`. No statement starts with one or ends before one. */
+const AFTER_NAME = new Set(['FROM', 'WHERE', 'IS', 'IN', 'AND', 'OR', 'ASC', 'DESC', 'LIKE', 'BETWEEN']);
+
+/** The first word of a statement's tokens that starts another one on SQL Server, or null. No statement starts inside parentheses there. */
+export function sqlServerStatementWord(tokens: SqlToken[]): string | null {
+  const isPunct = (at: number, text: string) => tokens[at]?.kind === 'punct' && tokens[at].text === text;
+  const found = tokens.find((t, i) => {
+    const next = tokens[i + 1];
+    const follows = t.kind === 'word' && t.depth === 0 ? SQL_SERVER_STATEMENT_WORDS.get(t.text) : undefined;
+    if (follows === undefined || (follows && !follows.includes(next?.text))) return false;
+    // A name: t.set, a AS set, set = 1, set, b, set IS NULL. And MySQL's TRUNCATE(x, 2).
+    if (isPunct(i - 1, '.') || (tokens[i - 1]?.kind === 'word' && tokens[i - 1].text === 'AS')) return false;
+    if (t.text === 'USE' && next?.kind === 'word' && ['INDEX', 'KEY'].includes(next.text)) return false; // MySQL's hint; SQL Server reserves both words.
+    if (next?.kind === 'word' && AFTER_NAME.has(next.text)) return false;
+    return !['=', '<', '>', '!', ',', ':', '+', '/', '%', '|'].some((c) => isPunct(i + 1, c)) && !(t.text === 'TRUNCATE' && isPunct(i + 1, '('));
+  });
+  return found?.text ?? null;
 }
 
 // ---------- the table browser's filter ----------

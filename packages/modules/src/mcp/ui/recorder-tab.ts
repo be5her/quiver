@@ -1,6 +1,6 @@
 import { Component, ElementRef, afterRenderEffect, computed, inject, input, signal, viewChild } from '@angular/core';
 import { mcpAgentLabel, type McpRecordedCallSummary, type McpRecordingStatus } from '@quiver/core';
-import { AppState, Badge, Button, Checkbox, EmptyState, Icon, IconButton, Input, Select, Spinner, formatBytes, formatMs, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { AppState, Badge, Button, Checkbox, EmptyState, Icon, IconButton, Input, Select, Spinner, formatBytes, formatMs, injectTabLink, invokeResource, tabSignal, tabText, type Tab, type TabComponent } from '@quiver/ui';
 import { ArrowDownToLine, Circle, Download, Pause, Play, Square, Trash2, TriangleAlert } from 'lucide';
 import { McpCallDetail } from './call-detail';
 import { agentColor, plural, recordingDot } from './mcp-format';
@@ -41,15 +41,16 @@ export class McpRecorderTab implements TabComponent {
   });
   protected readonly server = this.app.mcpStatus;
   protected readonly selectedId = signal<string | null>(null);
-  protected readonly filter = signal('');
-  protected readonly agent = signal('');
-  protected readonly failedOnly = signal(false);
+  protected readonly filter = tabSignal(this.tab, tabText('filter'));
+  protected readonly agent = tabSignal(this.tab, tabText('agent'));
+  protected readonly failedOnly = tabSignal(this.tab, (data) => data['failed'] === '1');
   /** Whether the list sticks to the newest call; scrolling up stops it. */
   protected readonly follow = signal(true);
 
   protected readonly status = computed(() => this.recording.value()?.status ?? IDLE);
   protected readonly calls = computed(() => this.recording.value()?.calls ?? []);
-  protected readonly agents = computed(() => [...new Set(this.calls().map((c) => c.agent.name))].sort());
+  /** Those that called, and the one filtered by, which may not have. */
+  protected readonly agents = computed(() => [...new Set([...this.calls().map((c) => c.agent.name), ...(this.agent() ? [this.agent()] : [])])].sort());
   protected readonly filtered = computed(() => {
     const needle = this.filter().trim().toLowerCase();
     const agent = this.agent();
@@ -70,6 +71,7 @@ export class McpRecorderTab implements TabComponent {
   );
 
   constructor() {
+    injectTabLink(this.tab, () => ({ filter: this.filter().trim(), agent: this.agent(), failed: this.failedOnly() ? '1' : undefined }));
     afterRenderEffect({
       write: () => {
         this.calls().length;

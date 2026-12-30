@@ -1,6 +1,6 @@
 import { Component, DestroyRef, computed, inject, input, signal } from '@angular/core';
 import { relativeTime, type JarCookie } from '@quiver/core';
-import { Button, Dialogs, EmptyState, HostBridge, IconButton, Icon, Toasts, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, Dialogs, EmptyState, HostBridge, IconButton, Icon, Toasts, injectTabLink, invokeResource, tabSignal, tabText, type Tab, type TabComponent } from '@quiver/ui';
 import { Trash2 } from 'lucide';
 
 interface DomainGroup {
@@ -25,7 +25,7 @@ export class CookieJarTab implements TabComponent {
 
   protected readonly icons = { Trash2 };
   protected readonly jar = invokeResource<JarCookie[]>('api.cookie.list', () => ({}), { refreshOn: ['cookies'] });
-  protected readonly filter = signal('');
+  protected readonly filter = tabSignal(this.tab, tabText('filter'));
   protected readonly groups = computed<DomainGroup[]>(() => {
     const q = this.filter().trim().toLowerCase();
     const byDomain = new Map<string, JarCookie[]>();
@@ -39,6 +39,7 @@ export class CookieJarTab implements TabComponent {
   private readonly now = signal(Date.now());
 
   constructor() {
+    injectTabLink(this.tab, () => ({ filter: this.filter().trim() }));
     const timer = setInterval(() => this.now.set(Date.now()), 30_000);
     inject(DestroyRef).onDestroy(() => clearInterval(timer));
   }

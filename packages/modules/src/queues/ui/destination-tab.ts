@@ -1,6 +1,6 @@
 import { Component, DestroyRef, computed, inject, input, linkedSignal, signal, untracked } from '@angular/core';
 import type { QueueDestination, QueueMessage } from '@quiver/core';
-import { Button, HeldNotice, HostBridge, Icon, Segment, Segmented, Spinner, TabsState, injectTabLink, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, HeldNotice, HostBridge, Icon, Segment, Segmented, Spinner, TabsState, injectTabLink, invokeResource, linkText, tabChoice, tabSignal, type Tab, type TabComponent } from '@quiver/ui';
 import { Eraser, Inbox, RefreshCw, Trash2 } from 'lucide';
 import { QueuesGroupLag } from './group-lag';
 import { QueuesLiveTail } from './live-tail';
@@ -8,7 +8,7 @@ import { QueuesPeekView } from './peek-view';
 import { QueuesProducer, type ProducerPreset } from './producer';
 import { DESTINATION_VIEWS, QueuesActions } from './queues-actions';
 import { concernsDestination, injectQueuesChanged } from './queues-events';
-import { KIND_BADGE, destinationWord, kindClass, type QueueConnectionSummary } from './queues-format';
+import { KIND_BADGE, PEEK_LIMIT, PEEK_LIMITS, destinationWord, kindClass, peeksFreely, type QueueConnectionSummary } from './queues-format';
 import { QueuesTails } from './queues-tails';
 
 const VIEWS = DESTINATION_VIEWS;
@@ -31,8 +31,8 @@ type View = (typeof VIEWS)[number];
           <span class="text-xs text-muted truncate min-w-0" data-testid="queues-destination-info">{{ infoText() }}</span>
           <span class="flex-1 min-w-4"></span>
           <button qButton size="sm" variant="ghost" [icon]="icons.RefreshCw" [loading]="info.isLoading()" [disabled]="held()" (click)="info.reload()">Refresh</button>
-          <button qButton size="sm" variant="ghost" [icon]="icons.Eraser" [disabled]="missing()" data-testid="queues-purge" (click)="actions.purge(c, destination())">Purge</button>
-          <button qButton size="sm" variant="danger" [icon]="icons.Trash2" [disabled]="missing()" data-testid="queues-delete-destination" (click)="actions.deleteDestination(c, destination())">Delete</button>
+          <button qButton size="sm" variant="ghost" [icon]="icons.Eraser" [disabled]="missing() || held()" data-testid="queues-purge" (click)="actions.purge(c, destination())">Purge</button>
+          <button qButton size="sm" variant="danger" [icon]="icons.Trash2" [disabled]="missing() || held()" data-testid="queues-delete-destination" (click)="actions.deleteDestination(c, destination())">Delete</button>
         </div>
         <q-segmented [(value)]="view" class="shrink-0 px-1">
           <button qSegment="messages" data-testid="queues-view-messages">Messages</button>
@@ -43,12 +43,19 @@ type View = (typeof VIEWS)[number];
           }
         </q-segmented>
         @if (held()) {
-          <q-held-notice [tab]="tab()" [scope]="scope()">Opened from a link. Quiver has not contacted {{ c.name }} yet.</q-held-notice>
+          <q-held-notice [tab]="tab()" [scope]="scope()">
+            Opened from a link. Quiver has not contacted {{ c.name }} yet. Load asks it about <span class="font-mono text-fg break-all">{{ destination() }}</span>
+            @if (view() === 'messages') {
+              and {{ free() ? 'reads' : 'leaves reading to Peek:' }} the {{ peekFrom() === 'earliest' ? 'oldest' : 'newest' }} {{ peekLimit() }} messages{{ peekPartition() === undefined ? '' : ' of partition ' + peekPartition() }}
+            } @else if (view() === 'groups') {
+              and the consumer groups that read it
+            }
+          </q-held-notice>
         } @else {
           <div class="flex-1 min-h-0 flex flex-col">
             @switch (view()) {
               @case ('messages') {
-                <q-queues-peek-view [connectionId]="c.id" [destination]="destination()" [kind]="c.kind" [info]="info.value()" (produceAgain)="produceAgain($event)" />
+                <q-queues-peek-view [(limit)]="peekLimit" [(from)]="peekFrom" [(partition)]="peekPartition" [connectionId]="c.id" [destination]="destination()" [kind]="c.kind" [info]="info.value()" (produceAgain)="produceAgain($event)" />
               }
               @case ('groups') {
                 @if (c.kind === 'kafka') {
@@ -106,6 +113,10 @@ export class QueuesDestinationTab implements TabComponent {
       return VIEWS.find((v) => v === asked) ?? previous?.value ?? 'messages';
     },
   });
+  /** How the messages are read; a link can ask for it. */
+  protected readonly peekLimit = tabSignal(this.tab, (data) => PEEK_LIMITS.find((n) => n === data['limit']) ?? PEEK_LIMIT);
+  protected readonly peekFrom = tabSignal(this.tab, tabChoice('from', ['latest', 'earliest'], 'latest'));
+  protected readonly peekPartition = tabSignal<number | undefined>(this.tab, (data) => (typeof data['partition'] === 'number' ? data['partition'] : undefined));
   /**
    * The tail is created the first time it is shown and then kept, so it runs while another view is on screen; a tail
    * held while the workspace was off screen brings it back at once.
@@ -118,6 +129,8 @@ export class QueuesDestinationTab implements TabComponent {
   protected readonly producerVisited = linkedSignal<View, boolean>({ source: this.view, computation: (view, previous) => (previous?.value ?? false) || view === 'produce' });
   protected readonly tailRunning = signal(false);
   protected readonly preset = signal<ProducerPreset | null>(null);
+  /** Reading the messages leaves no mark on them, so it needs no click of its own. */
+  protected readonly free = computed(() => peeksFreely(this.connection.value()?.kind ?? 'kafka'));
   protected readonly badge = computed(() => {
     const c = this.connection.value();
     return c ? KIND_BADGE[c.kind] : '';
@@ -145,7 +158,16 @@ export class QueuesDestinationTab implements TabComponent {
   });
 
   constructor() {
-    injectTabLink(this.tab, () => ({ view: this.view() }));
+    // The other views have none of how messages are read, also when the tab was opened with it.
+    injectTabLink(this.tab, () => {
+      const messages = this.view() === 'messages';
+      return {
+        view: this.view(),
+        from: messages && this.peekFrom() === 'earliest' ? 'earliest' : undefined,
+        limit: messages && this.peekLimit() !== PEEK_LIMIT ? String(this.peekLimit()) : undefined,
+        partition: messages ? linkText(this.peekPartition()) : undefined,
+      };
+    });
     injectQueuesChanged((p) => {
       if (p.reason !== 'consumer' && concernsDestination(p, this.connectionId(), this.destination())) this.info.reload();
     });

@@ -1,12 +1,11 @@
 import { Component, computed, inject, input, linkedSignal, resource, signal } from '@angular/core';
 import { toErrorPayload, type ApiRequest, type GraphqlSchemaDoc } from '@quiver/core';
-import { Button, CodeEditor, EmptyState, HostBridge, Input, Segment, Segmented, Spinner, Toasts, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, CodeEditor, EmptyState, HostBridge, Input, Segment, Segmented, Spinner, Toasts, injectTabLink, linkText, tabChoice, tabSignal, tabText, type Tab, type TabComponent } from '@quiver/ui';
 import { isEnumType, isInputObjectType, isInterfaceType, isObjectType, isScalarType, isUnionType, type GraphQLNamedType, type GraphQLSchema } from 'graphql';
 import { RefreshCw } from 'lucide';
+import { SCHEMA_VIEWS } from './api-views';
 import { schemaFromDoc } from './graphql-schema';
 import { SchemaTypeDetail } from './schema-type-detail';
-
-type View = 'explore' | 'sdl';
 
 interface Group {
   title: string;
@@ -57,9 +56,9 @@ export class SchemaTab implements TabComponent {
   protected readonly doc = linkedSignal<GraphqlSchemaDoc | null | undefined>(() => (this.cached.hasValue() ? this.cached.value() : this.cached.status() === 'error' ? null : undefined));
   protected readonly error = computed(() => (this.cached.status() === 'error' ? toErrorPayload(this.cached.error()).message : null));
   protected readonly fetching = signal(false);
-  protected readonly view = signal<View>('explore');
-  protected readonly selected = signal<string | null>(null);
-  protected readonly search = signal('');
+  protected readonly view = tabSignal(this.tab, tabChoice('view', SCHEMA_VIEWS, 'explore'));
+  protected readonly selected = tabSignal<string | null>(this.tab, (data) => linkText(data['type']) ?? null);
+  protected readonly search = tabSignal(this.tab, tabText('search'));
   protected readonly schema = computed(() => schemaFromDoc(this.doc()));
   private readonly groups = computed(() => {
     const schema = this.schema();
@@ -81,6 +80,10 @@ export class SchemaTab implements TabComponent {
     const doc = this.doc();
     return doc ? new Date(doc.fetchedAt).toLocaleString() : '';
   });
+
+  constructor() {
+    injectTabLink(this.tab, () => ({ view: this.view() === 'sdl' ? 'sdl' : undefined, type: this.view() === 'explore' ? (this.selected() ?? undefined) : undefined, search: this.view() === 'explore' ? this.search().trim() : undefined }));
+  }
 
   protected typed(event: Event): void {
     this.search.set((event.target as HTMLInputElement).value);

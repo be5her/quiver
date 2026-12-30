@@ -1,10 +1,10 @@
 import { inject, untracked } from '@angular/core';
 import { GitArgSchema } from '@quiver/core';
-import { AppState, defineModuleUI, linkTarget } from '@quiver/ui';
+import { AppState, DeepLinks, HostBridge, defineModuleUI, linkTarget, linkText } from '@quiver/ui';
 import { GitBranch } from 'lucide';
 import { z } from 'zod';
 import { GitActions } from './git-actions';
-import { PR_FILTERS, diffLink, diffOfLink, type DiffSource } from './git-format';
+import { PR_FILTERS, PR_VIEWS, diffLink, diffOfLink, type DiffSource, type GitShowResult } from './git-format';
 import { GitStatusItem } from './git-status-item';
 import { GitWorktreeActions } from './worktree-actions';
 
@@ -56,12 +56,15 @@ export const gitModuleUI = defineModuleUI({
   },
   links: () => {
     const git = inject(GitActions);
+    const host = inject(HostBridge);
+    const links = inject(DeepLinks);
     return {
       'git.pr': linkTarget({
         item: true,
         id: z.string().regex(/^[1-9]\d{0,8}$/, 'it is not the number of a pull request'),
         // The tab takes the title once it has read the pull request.
-        open: ({ id }) => git.openPullRequest({ number: Number(id), title: '' }),
+        params: z.object({ view: z.enum(PR_VIEWS).optional() }),
+        open: ({ id }, { view }) => git.openPullRequest({ number: Number(id), title: '' }, view),
         ofTab: (data) => (typeof data['id'] === 'number' ? { id: String(data['id']) } : null),
       }),
       'git.prs': linkTarget({
@@ -69,6 +72,20 @@ export const gitModuleUI = defineModuleUI({
         params: z.object({ filter: z.enum(PR_FILTERS).optional() }),
         open: (_item, { filter }) => git.openPullRequests(filter ? { filter } : { view: 'list' }),
         ofTab: () => ({}),
+      }),
+      'git.history': linkTarget({
+        item: false,
+        params: z.object({ commit: GitArgSchema.optional() }),
+        // The whole hash, so the list marks its row, and an answer when this clone does not have the commit.
+        find: async (_id, workspaceId, { commit }) => ({ id: commit ? (await host.invoke<GitShowResult>('git.show', { ref: commit, statOnly: true }, workspaceId)).commit.hash : '' }),
+        open: ({ id }) => links.openTab({ type: 'git.history', title: 'History', data: { id: 'history', commit: id || undefined } }),
+        ofTab: (data) => ({ params: { commit: linkText(data['commit']) } }),
+      }),
+      'git.branches': linkTarget({
+        item: false,
+        params: z.object({ filter: z.string().optional() }),
+        open: (_item, { filter }) => links.openTab({ type: 'git.branches', title: 'Branches', data: { id: 'branches', filter } }),
+        ofTab: (data) => ({ params: { filter: linkText(data['filter']) } }),
       }),
       'git.blame': linkTarget({
         item: false,

@@ -28,7 +28,7 @@ import {
   type KubeStreamRead,
   type TeleportKubeCluster,
 } from '@quiver/core';
-import { Button, Dialogs, HostBridge, Icon, IconButton, Select, Spinner, Toasts, injectHostEvent, invokeResource, type Tab, type TabComponent } from '@quiver/ui';
+import { Button, Dialogs, HeldNotice, HostBridge, Icon, IconButton, Select, Spinner, Toasts, injectHostEvent, injectTabLink, invokeResource, tabSignal, type Tab, type TabComponent } from '@quiver/ui';
 import { Boxes, Copy, Info, Play, ShieldAlert, Square, Terminal, Zap } from 'lucide';
 import { KubeActionConfirm, type KubeActionConfirmed } from './kube-action-confirm';
 import { KubeFieldBox } from './kube-field-box';
@@ -37,7 +37,7 @@ import { KubeForwardsPanel } from './kube-forwards-panel';
 import { KubeHistoryPanel } from './kube-history-panel';
 import { kubeLookups } from './kube-lookups';
 import { KubeOutputPanel } from './kube-output-panel';
-import { toAction, toQuery, type KubeValues } from './kube-query-model';
+import { FIRST_VALUES, kubeLinkParams, summarizeQuery, toAction, toQuery, type KubeValues } from './kube-query-model';
 
 /** Lines kept in the output panel while following logs; older ones scroll away. */
 const FOLLOW_BUFFER = 5000;
@@ -56,7 +56,7 @@ interface HistoryData {
  */
 @Component({
   selector: 'q-kube-query-tab',
-  imports: [Button, Icon, IconButton, KubeActionConfirm, KubeFieldBox, KubeFieldEditor, KubeForwardsPanel, KubeHistoryPanel, KubeOutputPanel, Select, Spinner],
+  imports: [Button, HeldNotice, Icon, IconButton, KubeActionConfirm, KubeFieldBox, KubeFieldEditor, KubeForwardsPanel, KubeHistoryPanel, KubeOutputPanel, Select, Spinner],
   templateUrl: './kube-query-tab.html',
   host: { class: 'flex h-full min-h-0', 'data-testid': 'kube-query', '[attr.data-cluster]': 'cluster()' },
 })
@@ -74,8 +74,10 @@ export class KubeQueryTab implements TabComponent {
   protected readonly proxy = computed(() => String(this.tab().data?.['proxy'] ?? ''));
   protected readonly cluster = computed(() => String(this.tab().data?.['cluster'] ?? ''));
   /** A read operation or a write action; the two catalogues share no ids. */
-  protected readonly operation = signal<KubeOperation | KubeActionId>('list');
-  protected readonly values = signal<KubeValues>({ resource: 'pods' });
+  protected readonly operation = tabSignal<KubeOperation | KubeActionId>(this.tab, (data) => kubeOperationInfo(String(data['operation']))?.id ?? 'list');
+  protected readonly values = tabSignal<KubeValues>(this.tab, (data) => (data['values'] as KubeValues | undefined) ?? FIRST_VALUES);
+  /** Opened by a link and not loaded yet: tsh is not started. */
+  protected readonly held = computed(() => this.tab().held === true);
   /** Fields the user changed; their errors show before the field has a value. */
   private readonly touched = signal<Record<string, boolean>>({});
   protected readonly running = signal<{ runId: string; streaming: boolean } | null>(null);
@@ -88,9 +90,9 @@ export class KubeQueryTab implements TabComponent {
   protected readonly confirming = signal<KubeActionPreview | null>(null);
   private next = 0;
 
-  protected readonly lookups = kubeLookups(this.proxy, this.cluster);
+  protected readonly lookups = kubeLookups(this.proxy, this.cluster, () => this.tab().held === true);
   protected readonly history = invokeResource<HistoryData>('teleport.kube.history.list', () => ({ proxy: this.proxy(), cluster: this.cluster() }), { workspaceId: null });
-  private readonly kubes = invokeResource<TeleportKubeCluster[]>('teleport.kube.list', () => ({ proxy: this.proxy() }), { workspaceId: null, refreshOnEvents: ['teleport.changed'] });
+  private readonly kubes = invokeResource<TeleportKubeCluster[]>('teleport.kube.list', () => ({ proxy: this.proxy() }), { workspaceId: null, refreshOnEvents: ['teleport.changed'], enabled: () => !this.held() });
   protected readonly isProtected = computed(() => Boolean(this.kubes.value()?.find((k) => k.name === this.cluster())?.protected));
 
   protected readonly isAction = computed(() => isKubeActionId(this.operation()));
@@ -120,11 +122,11 @@ export class KubeQueryTab implements TabComponent {
   // The host builds the preview from the same argv it would spawn: tsh path, template, kubeconfig and context.
   private readonly previewed = invokeResource<KubePreview>('teleport.kube.preview', () => ({ proxy: this.proxy(), cluster: this.cluster(), query: this.query() }), {
     workspaceId: null,
-    enabled: () => this.valid() && !this.isAction(),
+    enabled: () => !this.held() && this.valid() && !this.isAction(),
   });
   private readonly actionPreviewed = invokeResource<KubeActionPreview>('teleport.kube.action.preview', () => ({ proxy: this.proxy(), cluster: this.cluster(), action: this.action() }), {
     workspaceId: null,
-    enabled: () => this.valid() && this.isAction(),
+    enabled: () => !this.held() && this.valid() && this.isAction(),
   });
   protected readonly preview = computed<KubePreview | undefined>(() => (!this.valid() ? undefined : this.isAction() ? this.actionPreviewed.value() : this.previewed.value()));
   /** What the box shows: the kubectl part. The exact line (tsh path, --kubeconfig, --context) is its tooltip and what Copy copies. */
@@ -138,6 +140,11 @@ export class KubeQueryTab implements TabComponent {
     // A CronJob trigger gets its job name from the host's preview; every other action builds here.
     const resolved = action.action === 'cronjob-trigger' && !action.params.jobName ? this.actionPreviewed.value()?.action : action;
     return resolved ? formatCommandLine(['kubectl', ...buildKubeActionArgs(resolved.action, resolved.params)]) : null;
+  });
+  /** What is filled in while there is no command to show yet, for a link that leaves out something it takes. */
+  protected readonly asked = computed(() => {
+    const query = this.query();
+    return query ? summarizeQuery(query) : '';
   });
   protected readonly infoTitle = computed(() =>
     [
@@ -174,12 +181,19 @@ export class KubeQueryTab implements TabComponent {
   protected readonly hasResult = computed(() => Boolean(this.result()) || Boolean(this.error()));
 
   constructor() {
-    // The namespace last used on this cluster comes back from its history, once.
+    // An action goes in too, and is refused: a link only carries operations that read.
+    injectTabLink(this.tab, () => {
+      const operation = this.operation();
+      return isKubeActionId(operation) ? { operation, values: undefined } : { operation: undefined, values: undefined, ...kubeLinkParams(operation, this.values()) };
+    });
+
+    // The namespace last used on this cluster comes back from its history, once; a link means its own, or none.
     let seeded = false;
     effect(() => {
       const data = this.history.value();
       if (seeded || !data) return;
       seeded = true;
+      if (untracked(this.tab).data?.['values']) return;
       const ns = data.lastNamespace;
       if (ns) untracked(() => this.values.update((v) => (v['namespace'] ? v : { ...v, namespace: ns })));
     });

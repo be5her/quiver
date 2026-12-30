@@ -1,6 +1,6 @@
 import { Service, inject, untracked } from '@angular/core';
 import type { LogsConnectionSummary, LogsSession } from '@quiver/core';
-import { AppState, CopyConnection, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
+import { AppState, CopyConnection, DeepLinks, Dialogs, HostBridge, TabsState, Toasts, type ContextMenuItem } from '@quiver/ui';
 
 /** Opens, creates and deletes logs connections, and signs in and out of their Grafana. */
 @Service()
@@ -10,6 +10,7 @@ export class LogsActions {
   private readonly tabs = inject(TabsState);
   private readonly dialogs = inject(Dialogs);
   private readonly copier = inject(CopyConnection);
+  private readonly links = inject(DeepLinks);
   private readonly toasts = inject(Toasts);
 
   /** Open (or focus) the tab of a connection. */
@@ -22,6 +23,7 @@ export class LogsActions {
     return [
       { label: 'Open connection', testId: 'logs-menu-open', select: () => this.openConnectionTab(conn) },
       this.copier.menuItem({ command: 'logs.connection.copy', id: conn.id, name: conn.name }),
+      this.links.menuItem({ target: 'logs.connection', id: conn.id }),
       'separator',
       { label: 'Delete connection', testId: 'logs-menu-delete', danger: true, select: () => void this.deleteConnection(conn) },
     ];

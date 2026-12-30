@@ -1,4 +1,4 @@
-import { Component, booleanAttribute, computed, effect, inject, input, output, signal, untracked } from '@angular/core';
+import { Component, booleanAttribute, computed, effect, inject, input, linkedSignal, output, signal, untracked } from '@angular/core';
 import { buildTableEdits, dbDataCollection, quoteIdentifier, sqlLiteral, tableDatabase, type DbTableApplyResult, type DbTableDetail, type DbTableEdit, type DbTableRows, type SqlKind } from '@quiver/core';
 import { Button, CodeEditor, HostBridge, Icon, IconButton, Spinner, Toasts, invokeResource, type SQLNamespace } from '@quiver/ui';
 import { Check, ChevronLeft, ChevronRight, Code, Plus, RefreshCw, Undo2 } from 'lucide';
@@ -50,14 +50,15 @@ export class TableDataView {
   /** A filter handed in from outside (foreign-key navigation); `whereAt` changes to apply the same text again. */
   readonly initialWhere = input<string | null>(null);
   readonly whereAt = input<number>(0);
+  readonly initialSort = input<GridSort | null>(null);
   /** Refresh: the rows are read again here, the table's details (its key may have changed) by whoever holds them. */
   readonly refresh = output<void>();
 
   protected readonly icons = { Check, ChevronLeft, ChevronRight, Code, Plus, RefreshCw, Undo2 };
   protected readonly offset = signal(0);
-  protected readonly sort = signal<GridSort | null>(null);
+  readonly sort = linkedSignal(this.initialSort);
   protected readonly where = signal('');
-  protected readonly applied = signal('');
+  readonly applied = signal('');
   protected readonly rows = invokeResource<DbTableRows>('db.table.rows', () => ({
     connectionId: this.connectionId(),
     table: this.table(),

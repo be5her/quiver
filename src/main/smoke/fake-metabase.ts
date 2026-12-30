@@ -9,7 +9,7 @@ export interface FakeMetabase {
    * What the module did: sign-ins completed, sessions ended, native SQL run, query-builder (MBQL) bodies sent to
    * `/api/dataset` and its exports, requests made with the key, export formats asked for.
    */
-  seen: { logins: number; logouts: number; sql: string[]; mbql: MbqlBody[]; apiKeyCalls: number; exports: string[] };
+  seen: { logins: number; logouts: number; sql: string[]; cards: number[]; mbql: MbqlBody[]; apiKeyCalls: number; exports: string[] };
   close(): Promise<void>;
 }
 
@@ -221,7 +221,7 @@ function mbqlRows(body: MbqlBody): { table: FakeTable; rows: unknown[][] } | { e
  */
 export async function startFakeMetabase(): Promise<FakeMetabase> {
   const sessions = new Set<string>();
-  const seen: FakeMetabase['seen'] = { logins: 0, logouts: 0, sql: [], mbql: [], apiKeyCalls: 0, exports: [] };
+  const seen: FakeMetabase['seen'] = { logins: 0, logouts: 0, sql: [], cards: [], mbql: [], apiKeyCalls: 0, exports: [] };
 
   const cookieOf = (req: IncomingMessage, name: string) =>
     (req.headers.cookie ?? '')
@@ -339,6 +339,7 @@ export async function startFakeMetabase(): Promise<FakeMetabase> {
     if (cardQuery && method === 'POST') {
       const id = Number(cardQuery[1]);
       if (!CARDS[id]) return json(res, 404, { message: 'Not found.' });
+      seen.cards.push(id);
       const body = JSON.parse(raw || '{}') as { parameters?: { id?: string; value?: unknown }[] };
       return json(res, 202, dataset(cardRows(id, body.parameters ?? [])));
     }

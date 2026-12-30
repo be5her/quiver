@@ -1,4 +1,4 @@
-import { kubeActionInfo, kubeActionTarget, kubeOperationInfo, type KubeAction, type KubeActionId, type KubeHistoryEntry, type KubeOperation, type KubeQuery } from '@quiver/core';
+import { kubeActionInfo, kubeActionTarget, kubeOperationInfo, writeLinkValues, type KubeAction, type KubeActionId, type KubeHistoryEntry, type KubeOperation, type KubeQuery } from '@quiver/core';
 
 /** What the form holds, keyed by field: text as typed, ticked flags, a tail count. */
 export type KubeValues = Record<string, string | number | boolean | undefined>;
@@ -15,6 +15,28 @@ export function toQuery(operation: KubeOperation, values: KubeValues): KubeQuery
     else params[field.key] = v;
   }
   return { operation, params } as KubeQuery;
+}
+
+/** What the form starts with: the pods. */
+export const FIRST_VALUES: KubeValues = { resource: 'pods' };
+
+/** What the form of a read operation holds, as text for a link: the fields it has, without the empty ones. */
+export function valuesToLink(operation: KubeOperation, values: KubeValues): Record<string, string> {
+  return Object.fromEntries(Object.entries(toQuery(operation, values).params).map(([key, value]) => [key, String(value)]));
+}
+
+/** The operation and the values of a link: left out as far as the tab starts with them. */
+export function kubeLinkParams(operation: KubeOperation, values: KubeValues): { operation?: string; values?: string } {
+  const given = valuesToLink(operation, values);
+  if (operation !== 'list') return { operation, values: writeLinkValues(given) };
+  return { values: Object.keys(given).length === 1 && given['resource'] === FIRST_VALUES['resource'] ? undefined : writeLinkValues(given) };
+}
+
+/** The form of a read operation from the text of a link. Names the operation has no field for are left out; a list without a type is of pods. */
+export function valuesOfLink(operation: KubeOperation, values: Record<string, string>): KubeValues {
+  const fields = kubeOperationInfo(operation)?.fields ?? [];
+  const given = Object.fromEntries(fields.flatMap(({ key, kind }) => (values[key] === undefined ? [] : [[key, kind === 'flag' || kind === 'allNamespaces' ? values[key] === 'true' : values[key]]])));
+  return operation === 'list' ? { ...FIRST_VALUES, ...given } : given;
 }
 
 /** Number fields of actions: typed as text, sent as integers when they are one. */

@@ -30,10 +30,10 @@ export const realtimeModuleUI = defineModuleUI({
     return {
       'realtime.connection': linkTarget({
         item: true,
-        params: z.object({ view: z.enum(CONNECTION_VIEWS).optional() }),
+        params: z.object({ view: z.enum(CONNECTION_VIEWS).optional(), filter: z.string().optional() }),
         find: (id, workspaceId) => host.invoke<RealtimeConnectionSummary>('realtime.connection.get', { id }, workspaceId),
         // Saved messages are a WebSocket's only.
-        open: (conn, { view }) => realtime.openConnectionTab(conn, view === 'saved' && conn.kind !== 'websocket' ? undefined : view),
+        open: (conn, { view, filter }) => realtime.openConnectionTab(conn, view === 'saved' && conn.kind !== 'websocket' ? undefined : (view ?? (filter ? 'messages' : undefined)), filter ?? (view === 'messages' ? '' : undefined)),
         ofTab: tabId,
       }),
     };

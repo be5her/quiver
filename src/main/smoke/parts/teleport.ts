@@ -23,6 +23,7 @@ import type {
   TeleportTunnel,
 } from '@quiver/core';
 import { teleportSignInPartition } from '@quiver/core';
+import { linkedPane, loadLinked, refusedLinks } from '../link-checks';
 import { askedOutcome, definePart, outcomeOf, processAlive, until, type Outcome, type SmokeContext, type UiContext } from '../part';
 
 // Journeys against a fake tsh (fake-tsh.ts), whose every call is a process: log in to two clusters, use a database, query
@@ -563,7 +564,8 @@ async function signInInside(t: SmokeContext, connections: { first: string; secon
 }
 
 /** The sidebar, then the query view of one Kubernetes cluster: a query, a followed log, actions behind their confirmation, a port forward. */
-async function window(t: SmokeContext, { js, wait, see, shot }: UiContext): Promise<void> {
+async function window(t: SmokeContext, u: UiContext): Promise<void> {
+  const { js, wait, see, shot } = u;
   const { host, check, run, ws } = t;
   const { second, prod, status, kubectl, forwards } = tools(t);
   const find = (testid: string) => `document.querySelector('[data-testid=${testid}]')`;
@@ -684,6 +686,31 @@ async function window(t: SmokeContext, { js, wait, see, shot }: UiContext): Prom
     'ui: the Port forwards panel starts a forward, shows its local port and stops it',
     Boolean(shown?.includes('services/api:80') && shown.includes(`:${forward?.localPort}`)) && banner === 'fake port-forward services/api:80 in payments' && gone && (await forwards()).length === 0,
     { shown, banner, gone },
+  );
+  await js(`document.querySelector('[role=tab][aria-selected=true] [aria-label="Close tab"]')?.click()`);
+  await wait(200);
+
+  // The link of a read of a cluster: nothing of tsh or kubectl runs for it before Load, and the query itself takes Run.
+  const ran = (await kubectl()).length;
+  const target = { proxy: prod.proxy, cluster: prod.cluster };
+  const loadedLink = await loadLinked(t, u, 'teleport.kube', undefined, { ...target, values: 'namespace=payments' }, async () => (await kubectl()).length === ran);
+  const pane = linkedPane('teleport.kube');
+  const previewed = await see(`${pane}?.querySelector('[data-testid=kube-preview]')?.textContent.includes('kubectl get pods --namespace payments')`);
+  await shot('11g-kube-from-link');
+  const notRun = (await js(`${pane}?.querySelector('[data-testid=kube-output]')?.textContent.includes('api-7d9f-abc12') ?? false`)) === false;
+  const refused = await refusedLinks(t, u, [{ target: 'teleport.kube', params: { ...target, operation: 'scale', values: 'name=api&replicas=0' } }]);
+  // One that names no namespace does not take the one last used on this machine: the sender saw something else.
+  const loadedBare = await loadLinked(t, u, 'teleport.kube', undefined, { ...target, values: 'resource=services' });
+  const bare = await see(`${pane}?.querySelector('[data-testid=kube-preview]')?.textContent.includes('kubectl get services')`);
+  await wait(300);
+  const preview = String(await js(`${pane}?.querySelector('[data-testid=kube-preview]')?.textContent.trim()`));
+  const noNamespace = loadedBare && bare && !preview.includes('payments');
+  await js(`document.querySelector('[role=tab][aria-selected=true] [aria-label="Close tab"]')?.click()`);
+  await wait(200);
+  check(
+    'ui: a link to a query of a Kubernetes cluster waits for Load, which fills in what it names and leaves Run to the user; one with an action is refused',
+    loadedLink && previewed && notRun && noNamespace && refused[0]!.includes('operations that read'),
+    { loadedLink, previewed, notRun, preview, refused },
   );
   await js(`document.querySelector('[role=tab][aria-selected=true] [aria-label="Close tab"]')?.click()`);
   await wait(200);

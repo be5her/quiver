@@ -47,6 +47,8 @@ export * from './grafana-redis';
 export * from './redis-commands';
 export * from './redis-completion';
 export * from './sql';
+export * from './link-text';
+export * from './plain-sql';
 export * from './db-url';
 export * from './db-export';
 export * from './db-path';
