@@ -517,16 +517,18 @@ describe('the table browser filter', () => {
 
   it('goes on after the sign of a number MySQL gives up on, so 1.e-- starts no comment', () => {
     for (const number of ['1.e', '1.5E', '.5e']) expect([number, scriptAction(`SELECT ${number}-- 1 INTO OUTFILE '/tmp/x'`)]).toEqual([number, 'other']);
+    for (const sql of ['SELECT SLEEP 1.e(1)', 'SELECT SLEEP 1.e-(1)', "SELECT GET_LOCK 1.5e+('a', 1)", "SELECT LOAD_FILE .5e('/etc/passwd')"]) expect([sql, scriptAction(sql)]).toEqual([sql, 'other']);
     for (const sql of ['SELECT 1.5e-3 -- INTO x', 'SELECT t.1e-- INTO x', 'SELECT 1e-- INTO x', 'SELECT 1.e--- INTO x', 'SELECT 1.e+-- INTO x']) expect([sql, tokenizeSql(sql, LEXINGS[0]).some((t) => t.text === 'INTO')]).toEqual([sql, false]);
   });
 
   it('reads SQL for Metabase as SQL Server does too', () => {
     for (const sql of ['SELECT 1 DROP TABLE t', "SELECT 1 EXEC ('drop table t')", 'SELECT 1 AS [a]] `] DROP TABLE t', 'SELECT 1 AS [a]] (] DROP TABLE t', "SELECT 1 AS [a]] '] DELETE FROM t --'", "EXPLAIN SELECT * FROM OPENQUERY(other, 'DELETE t')", 'SHOW TABLES SELECT * INTO u FROM t',
-      'SELECT 1 GOTO x', '(SELECT 1) DROP TABLE t', 'SELECT 1 IF 1 = 1 COMMIT ELSE SELECT 2', 'EXPLAIN DELETE FROM t', 'SHOW CREATE USER x', 'SHOW CREATE TABLE t (a int)', 'SHOW TABLES DROP TABLE t', 'USE master DROP DATABASE x',
+      'USE master SELECT * INTO copy FROM users', 'SELECT 1eDROP TABLE t', 'SELECT 1e+DROP TABLE t', 'SELECT 0xTRUNCATE TABLE t', 'SELECT 0xSHUTDOWN', 'SELECT £1DROP TABLE t', 'SELECT 1 a\u200bDROP TABLE t', 'SELECT 1\u0085DROP TABLE t', 'SELECT 1 USE [index] SELECT 2',
+      "SELECT '[[ {{x}} ' ]]'; DROP TABLE t --'", 'SELECT 1 GOTO x', '(SELECT 1) DROP TABLE t', 'SELECT 1 IF 1 = 1 COMMIT ELSE SELECT 2', 'EXPLAIN DELETE FROM t', 'SHOW CREATE USER x', 'SHOW CREATE TABLE t (a int)', 'SHOW TABLES DROP TABLE t', 'USE master DROP DATABASE x',
       "SELECT [a'] DROP TABLE t --']", "/* /* */ ' */ DROP TABLE [a'b] --'", 'SELECT 1 AS [a; SELECT `] DROP TABLE t --`]', 'SELECT 1 /* /* */ ; SELECT ` */ */ DROP TABLE t --`', 'SELECT 1 -- x\r DROP TABLE t', "SELECT * FROM OPENQUERY(other, 'DELETE t')", 'UPDATE t SET a = 1']) {
       expect([sql, metabaseSqlIsReadOnly(sql)]).toEqual([sql, false]);
     }
-    for (const sql of ['SELECT * FROM [dbo].[Order set] WITH (NOLOCK)', 'SHOW TABLES', 'SELECT commit FROM t WHERE set IS NULL ORDER BY backup DESC', 'SELECT CONVERT(a, CHAR CHARACTER SET utf8mb4) FROM t', 'SHOW CREATE TABLE `a`.`t`', 'SHOW CREATE TABLE a.t', 'EXPLAIN SELECT * FROM t', 'DESCRIBE t', 'SELECT `drop`, `a--b` FROM `p.d.t`', "SELECT 'drop table t', t.set, a AS use FROM t USE INDEX (i)",
+    for (const sql of ['SELECT * FROM [dbo].[Order set] WITH (NOLOCK)', 'SHOW CHARACTER SET', "SHOW CHARACTER SET LIKE 'utf8%'", 'SELECT begin::date FROM e', "SELECT '[[1, 2], [3]]', 0xFF, 1e5, 1.5e-3 FROM [جدول]", 'SELECT اسم FROM t', 'SHOW TABLES', 'SELECT commit FROM t WHERE set IS NULL ORDER BY backup DESC', 'SELECT CONVERT(a, CHAR CHARACTER SET utf8mb4) FROM t', 'SHOW CREATE TABLE `a`.`t`', 'SHOW CREATE TABLE a.t', 'EXPLAIN SELECT * FROM t', 'DESCRIBE t', 'SELECT `drop`, `a--b` FROM `p.d.t`', "SELECT 'drop table t', t.set, a AS use FROM t USE INDEX (i)",
       'WITH a AS (SELECT 1) SELECT CASE WHEN x = 1 THEN 2 END FROM a; SELECT 2;', "SELECT * FROM t WHERE a LIKE '%\\_%' -- it's"]) {
       expect([sql, metabaseSqlIsReadOnly(sql)]).toEqual([sql, true]);
     }

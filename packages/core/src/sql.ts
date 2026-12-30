@@ -202,6 +202,8 @@ export function scriptIsReadOnly(sql: string): boolean {
  * one and goes on with what follows.
  */
 export function metabaseSqlIsReadOnly(sql: string): boolean {
+  // Metabase leaves out a [[…]] whose {{value}} is missing, also where it starts in one string and ends in another.
+  if (/\[\[[^]*\{\{/.test(sql)) return false;
   if (scriptAction(sql, [...LEXINGS, ...SQL_SERVER_LEXINGS]) !== 'select') return false;
   // Only the whole text, as the server gets it: a piece cut where another engine ends a name would read differently.
   return SQL_SERVER_LEXINGS.every((lex) => {
@@ -213,6 +215,7 @@ export function metabaseSqlIsReadOnly(sql: string): boolean {
       if (words[0] === 'SELECT' || words[0] === 'WITH') return !sqlServerStatementWord(statement);
       // SHOW CREATE TABLE t: with nothing after the name it creates nothing.
       if (words[0] === 'SHOW' && words[1] === 'CREATE' && (words[2] === 'TABLE' || words[2] === 'VIEW') && statement.slice(3).every((t, i) => (i % 2 ? t.text === '.' : t.kind === 'word' || t.kind === 'ident'))) return true;
+      if (words.length === 3 && words.join(' ') === 'SHOW CHARACTER SET') return true;
       // What a read after that word would do counts too: EXPLAIN SELECT * INTO t2 FROM t.
       return !words.some((word) => NESTED_DML.has(word) || word === 'INTO') && !writesInRead(statement) && !sqlServerStatementWord(statement.slice(1));
     });
@@ -301,12 +304,13 @@ export interface SqlLexing {
   backticks: boolean;
   /** Square brackets quote an identifier. */
   brackets: boolean;
-  /** SQL Server: `]]` is a bracket inside such a name, not its end. */
-  bracketsDoubled?: boolean;
   /** Dollar-quoted strings, nested block comments, `--` comments that a carriage return ends, and backslash escapes in E'…'. */
   postgres: boolean;
-  /** Block comments nest, as PostgreSQL's do. */
-  nestedComments?: boolean;
+  /**
+   * SQL Server: block comments nest, `]]` is a bracket inside a [name] and not its end, `1e` and `0x` are whole numbers
+   * (`1eDROP` is 1 and DROP), and a sign beyond ASCII that is no letter ends a word.
+   */
+  sqlServer?: boolean;
   /** A carriage return ends a `--` comment, as a line feed does. */
   returnEndsComments?: boolean;
   /** MySQL: `--` starts a comment only before whitespace or the end. */
@@ -333,7 +337,7 @@ export const LEXINGS: readonly SqlLexing[] = [
 export const ENGINE_LEXINGS: Record<SqlKind, readonly SqlLexing[]> = { mysql: [LEXINGS[0], LEXINGS[1], LEXINGS[5], LEXINGS[6]], postgres: [LEXINGS[2], LEXINGS[3]], sqlite: [LEXINGS[4]] };
 
 /** How SQL Server reads a text; whether a carriage return alone ends its comments is not documented, so both ways count. Quiver has no connections to one, but a Metabase may. */
-const SQL_SERVER_LEXING: SqlLexing = { hashComments: false, backslashEscapes: false, backticks: false, brackets: true, bracketsDoubled: true, postgres: false, nestedComments: true, mysql: false };
+const SQL_SERVER_LEXING: SqlLexing = { hashComments: false, backslashEscapes: false, backticks: false, brackets: true, postgres: false, sqlServer: true, mysql: false };
 const SQL_SERVER_LEXINGS: readonly SqlLexing[] = [SQL_SERVER_LEXING, { ...SQL_SERVER_LEXING, returnEndsComments: true }];
 
 /** How each server reads a statement out of the box: MySQL with backslash escapes, PostgreSQL with standard-conforming strings. */
@@ -360,6 +364,8 @@ export interface SqlTokenNotes {
 
 const WORD_START = /[A-Za-z_\u0080-￿]/;
 const WORD_CHAR = /[A-Za-z0-9_$\u0080-￿]/;
+/** A sign beyond ASCII that stands in no name, such as £ or an invisible space. Half of a letter written with two characters counts as one. */
+const NO_LETTER = /[^\x00-\x7f\p{L}\p{M}\p{N}\p{Cs}]/u;
 const TAG_START = /[A-Za-z_\u0080-￿]/;
 const TAG_CHAR = /[A-Za-z0-9_\u0080-￿]/;
 
@@ -458,7 +464,7 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
         if (sql[j] === '*' && sql[j + 1] === '/') {
           nested--;
           j += 2;
-        } else if ((lex.postgres || lex.nestedComments) && sql[j] === '/' && sql[j + 1] === '*') {
+        } else if ((lex.postgres || lex.sqlServer) && sql[j] === '/' && sql[j + 1] === '*') {
           nested++;
           j += 2;
         } else j++;
@@ -482,29 +488,36 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
       out.push(ident(i, end, '`', false));
       i = end;
     } else if (ch === '[' && lex.brackets) {
-      const end = quoted(i, ']', false, Boolean(lex.bracketsDoubled));
+      const end = quoted(i, ']', false, Boolean(lex.sqlServer));
       out.push(ident(i, end, ']', false));
       i = end;
+    } else if (lex.sqlServer && /[0-9]/.test(ch)) {
+      // `1e` and `0x` are whole numbers there, also with nothing after them.
+      const end = numberEnd(sql, i);
+      i = end + ((sql.slice(i, end) === '0' ? /^(?:[xX]|[eE][+-]?)/ : /^[eE][+-]?/).exec(sql.slice(end, end + 2))?.[0].length ?? 0);
+      out.push({ kind: 'punct', text: '0', depth });
     } else if (ch === '$' && lex.postgres && !WORD_CHAR.test(sql[i - 1] ?? '') && dollarTagAt(sql, i) !== null) {
       const tag = dollarTagAt(sql, i)!;
       const end = sql.indexOf(tag, i + tag.length);
       if (end < 0 && notes) notes.unterminated = true;
       i = end < 0 ? n : end + tag.length;
       out.push({ kind: 'string', text: '', depth });
-    } else if (WORD_START.test(ch)) {
+    } else if (WORD_START.test(ch) && !(lex.sqlServer && NO_LETTER.test(ch))) {
       let j = i + 1;
-      while (j < n && WORD_CHAR.test(sql[j])) j++;
+      while (j < n && WORD_CHAR.test(sql[j]) && !(lex.sqlServer && NO_LETTER.test(sql[j]))) j++;
       out.push({ kind: 'word', text: sql.slice(i, j).toUpperCase(), depth });
       i = j;
     } else if (/[0-9]/.test(ch)) {
       // `1INTO` is the number 1 and the word INTO.
-      out.push({ kind: 'punct', text: '0', depth });
       const start = i;
       i = numberEnd(sql, i);
-      // MySQL gives up on `1.e-` after the sign and goes on from there, so the second `-` of `1.e-- x` is a minus and
-      // x is code. Not in `t.1e-- x`, where 1e is a name.
+      // MySQL gives up on `1.e` or `1.e-` and goes on right after it, as if nothing had been there: the second `-` of
+      // `1.e-- x` starts no comment, and `SLEEP 1.e(5)` calls SLEEP. Not `t.1e`, where 1e is a name.
       const fraction = sql.slice(start, i).includes('.') || (sql[start - 1] === '.' && !/[\w$\u0080-￿`"]/.test(sql[start - 2] ?? ''));
-      if (lex.mysql && fraction && /^[eE][+-]/.test(sql.slice(i, i + 2))) i += 2;
+      if (lex.mysql && fraction && /[eE]/.test(sql[i] ?? '')) {
+        i += /[+-]/.test(sql[i + 1] ?? '') ? 2 : 1;
+        if (sql[start - 1] === '.') out.pop();
+      } else out.push({ kind: 'punct', text: '0', depth });
     } else {
       if (ch === ')') depth = Math.max(0, depth - 1);
       out.push({ kind: 'punct', text: ch, depth });
@@ -670,7 +683,7 @@ const SQL_SERVER_STATEMENT_WORDS = new Map<string, readonly string[] | null>([
 ]);
 
 /** Words that go on with an expression, so the one before is a name: `where commit is null`. No statement starts with one or ends before one. */
-const AFTER_NAME = new Set(['FROM', 'IS', 'IN', 'AND', 'OR', 'ASC', 'DESC', 'LIKE', 'BETWEEN']);
+const AFTER_NAME = new Set(['FROM', 'WHERE', 'IS', 'IN', 'AND', 'OR', 'ASC', 'DESC', 'LIKE', 'BETWEEN']);
 
 /** The first word of a statement's tokens that starts another one on SQL Server, or null. No statement starts inside parentheses there. */
 export function sqlServerStatementWord(tokens: SqlToken[]): string | null {
@@ -681,9 +694,9 @@ export function sqlServerStatementWord(tokens: SqlToken[]): string | null {
     if (follows === undefined || (follows && !follows.includes(next?.text))) return false;
     // A name: t.set, a AS set, set = 1, set, b, set IS NULL. And MySQL's TRUNCATE(x, 2).
     if (isPunct(i - 1, '.') || (tokens[i - 1]?.kind === 'word' && tokens[i - 1].text === 'AS')) return false;
-    if (t.text === 'USE' && ['INDEX', 'KEY'].includes(next?.text)) return false; // MySQL's hint; SQL Server reserves both words.
+    if (t.text === 'USE' && next?.kind === 'word' && ['INDEX', 'KEY'].includes(next.text)) return false; // MySQL's hint; SQL Server reserves both words.
     if (next?.kind === 'word' && AFTER_NAME.has(next.text)) return false;
-    return !['=', '<', '>', '!', ','].some((c) => isPunct(i + 1, c)) && !(t.text === 'TRUNCATE' && isPunct(i + 1, '('));
+    return !['=', '<', '>', '!', ',', ':', '+', '/', '%', '|'].some((c) => isPunct(i + 1, c)) && !(t.text === 'TRUNCATE' && isPunct(i + 1, '('));
   });
   return found?.text ?? null;
 }
