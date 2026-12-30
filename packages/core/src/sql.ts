@@ -230,7 +230,7 @@ const EXPLAINED_STARTS = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REPLA
  * defines itself can do anything; a SELECT calling one is still `select`, so a read-only database user is the only
  * real guarantee.
  */
-const WRITE_FUNCTIONS = new Set([
+export const WRITE_FUNCTIONS = new Set([
   'NEXTVAL', 'SETVAL', 'SET_CONFIG', 'PG_TERMINATE_BACKEND', 'PG_CANCEL_BACKEND', 'PG_RELOAD_CONF', 'PG_ROTATE_LOGFILE', 'PG_SWITCH_WAL',
   'PG_CREATE_RESTORE_POINT', 'PG_PROMOTE', 'PG_CREATE_PHYSICAL_REPLICATION_SLOT', 'PG_CREATE_LOGICAL_REPLICATION_SLOT', 'PG_DROP_REPLICATION_SLOT',
   'PG_REPLICATION_ORIGIN_CREATE', 'PG_REPLICATION_ORIGIN_DROP', 'PG_LOGICAL_EMIT_MESSAGE', 'PG_NOTIFY', 'PG_STAT_RESET', 'PG_STAT_RESET_SHARED',
@@ -462,8 +462,15 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
       i = j;
     } else if (/[0-9]/.test(ch)) {
       // `1INTO` is the number 1 and the word INTO.
-      out.push({ kind: 'punct', text: '0', depth });
+      const start = i;
       i = numberEnd(sql, i);
+      // MySQL gives up on `1.e` or `1.e-` and goes on right after it, as if nothing had been there: the second `-` of
+      // `1.e-- x` starts no comment, and `SLEEP 1.e(5)` calls SLEEP. Not `t.1e`, where 1e is a name.
+      const fraction = sql.slice(start, i).includes('.') || (sql[start - 1] === '.' && !/[\w$\u0080-￿`"]/.test(sql[start - 2] ?? ''));
+      if (lex.mysql && fraction && /[eE]/.test(sql[i] ?? '')) {
+        i += /[+-]/.test(sql[i + 1] ?? '') ? 2 : 1;
+        if (sql[start - 1] === '.') out.pop();
+      } else out.push({ kind: 'punct', text: '0', depth });
     } else {
       if (ch === ')') depth = Math.max(0, depth - 1);
       out.push({ kind: 'punct', text: ch, depth });
@@ -640,7 +647,7 @@ const SQL_SERVER_STATEMENT_WORDS = new Map<string, readonly string[] | null>([
 ]);
 
 /** Words that go on with an expression, so the one before is a name: `where commit is null`. No statement starts with one or ends before one. */
-const AFTER_NAME = new Set(['FROM', 'IS', 'IN', 'AND', 'OR', 'ASC', 'DESC', 'LIKE', 'BETWEEN']);
+const AFTER_NAME = new Set(['FROM', 'WHERE', 'IS', 'IN', 'AND', 'OR', 'ASC', 'DESC', 'LIKE', 'BETWEEN']);
 
 /** The first word of a statement's tokens that starts another one on SQL Server, or null. No statement starts inside parentheses there. */
 export function sqlServerStatementWord(tokens: SqlToken[]): string | null {
@@ -651,9 +658,9 @@ export function sqlServerStatementWord(tokens: SqlToken[]): string | null {
     if (follows === undefined || (follows && !follows.includes(next?.text))) return false;
     // A name: t.set, a AS set, set = 1, set, b, set IS NULL. And MySQL's TRUNCATE(x, 2).
     if (isPunct(i - 1, '.') || (tokens[i - 1]?.kind === 'word' && tokens[i - 1].text === 'AS')) return false;
-    if (t.text === 'USE' && ['INDEX', 'KEY'].includes(next?.text)) return false; // MySQL's hint; SQL Server reserves both words.
+    if (t.text === 'USE' && next?.kind === 'word' && ['INDEX', 'KEY'].includes(next.text)) return false; // MySQL's hint; SQL Server reserves both words.
     if (next?.kind === 'word' && AFTER_NAME.has(next.text)) return false;
-    return !['=', '<', '>', '!', ','].some((c) => isPunct(i + 1, c)) && !(t.text === 'TRUNCATE' && isPunct(i + 1, '('));
+    return !['=', '<', '>', '!', ',', ':', '+', '/', '%', '|'].some((c) => isPunct(i + 1, c)) && !(t.text === 'TRUNCATE' && isPunct(i + 1, '('));
   });
   return found?.text ?? null;
 }

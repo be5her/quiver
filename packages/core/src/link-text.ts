@@ -2,6 +2,7 @@ import type { DbKind, SqlKind } from './models/db';
 import {
   ENGINE_LEXINGS,
   LEXINGS,
+  WRITE_FUNCTIONS,
   parseRedisCommands,
   readStatements,
   redisScriptIsReadOnly,
@@ -50,7 +51,7 @@ const REACHING_FUNCTIONS = new Set(
 );
 const REACHING_NAMES = /^(SYSTEM\$|KEYRING_KEY_|GROUP_REPLICATION_|ICEBERG|DELTALAKE|HUDI|PAIMON|FN_DUMP_|FN_DBLOG|FN_XE_|AI_|ASYNCHRONOUS_CONNECTION_FAILOVER_)/;
 /** A function named for what it changes, such as Vertica's DROP_PARTITIONS or one of somebody's. */
-const WRITING_NAMES = /^(DROP|PURGE|TRUNCATE|DELETE|INSERT|UPDATE|ALTER|CREATE|EXPORT|RESTORE|KILL|GRANT|REVOKE)_/;
+const WRITING_NAMES = /^(DROP|PURGE|TRUNCATE|DELETE|INSERT|UPDATE|ALTER|EXPORT|RESTORE|KILL|GRANT|REVOKE)_/;
 /** Oracle's packages and types, whose functions are called with a dot: `HTTPURITYPE.CREATEURI(…)`. */
 const REACHING_PACKAGES = /^(DBMS_.*|UTL_.*|APEX_WEB_SERVICE|APEX_EXEC|HTTPURITYPE|DBURITYPE|XDBURITYPE|URIFACTORY)$/;
 
@@ -68,14 +69,14 @@ function runsCode(tokens: SqlToken[]): boolean {
   return tokens.some((t, i) => (isWord(t, 'USING') && ['string', 'ident'].includes(tokens[i + 1]?.kind)) || (isWord(t, 'AS') && isWord(tokens[i + 1], 'PROCEDURE') && isPunct(tokens[i + 2], '(')));
 }
 
-/** Words that end the list of tables they stand after, and no engine lets a table be called without quotes. */
-const AFTER_TABLES = new Set(['GROUP', 'ORDER', 'SELECT']);
 /** Words that go on with something else until a comma or a JOIN, where another table could stand: some can be the alias of one. */
-const BESIDE_TABLES = new Set(['ON', 'WHERE', 'PREWHERE', 'HAVING', 'QUALIFY', 'WINDOW', 'LIMIT', 'OFFSET', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'MINUS', 'START', 'CONNECT']);
+const BESIDE_TABLES = new Set(['ON', 'WHERE', 'PREWHERE', 'HAVING', 'QUALIFY', 'WINDOW', 'LIMIT', 'OFFSET', 'FETCH', 'UNION', 'INTERSECT', 'EXCEPT', 'MINUS', 'START', 'CONNECT', 'FOR']);
 /** DuckDB's statements that take a table, or a file, without FROM. */
 const TABLE_STATEMENTS = new Set(['PIVOT', 'PIVOT_WIDER', 'PIVOT_LONGER', 'UNPIVOT', 'SUMMARIZE', 'DESCRIBE', 'DESC', 'SHOW', 'TABLE']);
 /** Functions with a FROM between their arguments, which names no table. */
 const FROM_ARGUMENTS = new Set(['TRIM', 'EXTRACT', 'SUBSTRING', 'SUBSTR', 'OVERLAY', 'POSITION']);
+/** DuckDB opens `FROM sales.csv` without quotes too. */
+const FILE_ENDINGS = new Set(['CSV', 'TSV', 'PARQUET', 'JSON', 'JSONL', 'NDJSON']);
 const FILE_NAME = /[\\/]|\.(CSV|TSV|TXT|PARQUET|JSON|JSONL|NDJSON|ARROW|AVRO|ORC|DB|DUCKDB|SQLITE|XLSX)(\.\w+)?$/;
 
 /**
@@ -83,8 +84,10 @@ const FILE_NAME = /[\\/]|\.(CSV|TSV|TXT|PARQUET|JSON|JSONL|NDJSON|ARROW|AVRO|ORC
  * with `text.\`/path\`` and Snowflake with `@stage`. In a list of tables a string has no other place than after AS, OF or =.
  */
 function readsFile(tokens: SqlToken[]): boolean {
-  interface Level { from: boolean; list: boolean; condition: boolean }
-  const opensTable = (t: SqlToken | undefined) => isWord(t, 'FROM') || isWord(t, 'JOIN') || ['(', ',', ':'].some((c) => isPunct(t, c));
+  interface Level { from: boolean; list: boolean; condition: boolean; bracket?: boolean }
+  const opensTable = (t: SqlToken | undefined) => isWord(t, 'FROM') || isWord(t, 'JOIN') || ['(', ',', ':'].some((c) => isPunct(t, c)) || (t !== undefined && t === opener);
+  // The word of a statement that takes a table without FROM, where one can start.
+  let opener: SqlToken | undefined;
   const globs = (at: number) => isWord(tokens[at], 'GLOB') && isPunct(tokens[at + 1], '(');
   const levels: Level[] = [{ from: true, list: false, condition: false }];
   return tokens.some((t, i) => {
@@ -92,7 +95,12 @@ function readsFile(tokens: SqlToken[]): boolean {
     const before = tokens[i - 1];
     const inList = here.list && !here.condition;
     if (before?.kind === 'word' && TABLE_STATEMENTS.has(before.text) && (t.kind === 'string' || isPunct(t, '[') || globs(i) || (t.kind === 'ident' && FILE_NAME.test(t.text)))) return true;
-    if (isPunct(t, '(')) {
+    if (isPunct(t, '[')) {
+      if (inList && opensTable(before)) return true;
+      levels.push({ from: true, list: false, condition: false, bracket: true });
+    } else if (isPunct(t, ']')) {
+      while (levels.length > 1 && !levels.pop()?.bracket);
+    } else if (isPunct(t, '(')) {
       const starts = ['SELECT', 'WITH', 'FROM', 'VALUES'].some((word) => isWord(tokens[i + 1], word));
       // `FROM (a JOIN b)`: tables too, unlike the arguments of `FROM f(a)`.
       const groups = inList && !starts && opensTable(before);
@@ -101,19 +109,24 @@ function readsFile(tokens: SqlToken[]): boolean {
       if (levels.length > 1) levels.pop();
     } else if (isWord(t, 'FROM')) {
       const distinct = isWord(before, 'DISTINCT') && (isWord(tokens[i - 2], 'IS') || (isWord(tokens[i - 2], 'NOT') && isWord(tokens[i - 3], 'IS')));
-      const period = isWord(before, 'SYSTEM_TIME') && isWord(tokens[i - 2], 'FOR');
+      const period = here.list && isWord(before, 'SYSTEM_TIME') && isWord(tokens[i - 2], 'FOR') && !isPunct(tokens[i - 3], '.');
       if (period) here.condition = true;
       else if (here.from && !distinct) Object.assign(here, { list: true, condition: false });
-    } else if (isWord(t, 'TABLE') && !isPunct(before, '.') && (tokens[i + 1]?.kind === 'word' || tokens[i + 1]?.kind === 'ident')) Object.assign(here, { list: true, condition: false });
-    else if (isWord(t, 'JOIN') || isPunct(t, ',')) here.condition = false;
+    } else if (t.kind === 'word' && TABLE_STATEMENTS.has(t.text) && (!before || isPunct(before, '(') || ['UNION', 'ALL', 'DISTINCT', 'INTERSECT', 'EXCEPT', 'MINUS', ...TABLE_STATEMENTS].some((word) => isWord(before, word)))) {
+      opener = t;
+      Object.assign(here, { list: true, condition: false });
+    }
+    else if (isWord(t, 'JOIN')) Object.assign(here, { list: true, condition: false });
+    else if (isPunct(t, ',')) here.condition = false;
     else if (t.kind === 'word' && BESIDE_TABLES.has(t.text)) here.condition = true;
-    else if (t.kind === 'word' && AFTER_TABLES.has(t.text)) here.list = false;
+    // Spark lets a table be called order or select: `FROM t AS order, …`.
+    else if ((isWord(t, 'GROUP') || isWord(t, 'ORDER')) && isWord(tokens[i + 1], 'BY')) here.list = false;
+    else if (isWord(t, 'SELECT') && !isWord(before, 'AS') && !isPunct(tokens[i + 1], ',')) here.list = false;
     else if (inList) {
-      if (t.kind === 'string') return !isPunct(before, '=') && !['AS', 'OF', 'TIMESTAMP'].some((word) => isWord(before, word));
+      if (t.kind === 'string') return !isPunct(before, '=') && !isWord(before, 'AS') && !isWord(before, 'OF');
       // Snowflake's `@stage`, and `t@link` of Oracle, a table of another server.
       if (isPunct(t, '@')) return true;
-      if (isPunct(t, '[')) return opensTable(before);
-      return globs(i) || (t.kind === 'ident' && !isWord(before, 'AS') && FILE_NAME.test(t.text));
+      return globs(i) || (t.kind === 'word' && isPunct(before, '.') && FILE_ENDINGS.has(t.text) && !isPunct(tokens[i + 1], '.')) || (t.kind === 'ident' && !isWord(before, 'AS') && FILE_NAME.test(t.text));
     }
     return false;
   });
@@ -137,11 +150,12 @@ function reaches(tokens: SqlToken[]): string | null {
     if (t.kind !== 'word' && t.kind !== 'ident') return false;
     if (t.text === 'NEXT' && tokens[i + 1]?.text === 'VALUE' && tokens[i + 2]?.text === 'FOR') return true;
     // In square brackets, which are a list to some: `[s.nextval]`.
-    if (t.kind === 'ident' && /\.NEXTVAL$|^NEXT\s+VALUE\s+FOR\s/.test(t.text)) return true;
+    if (t.kind === 'ident' && /\.\s*NEXTVAL\b|\bNEXT\s+VALUE\s+FOR\b/.test(t.text)) return true;
     if (t.text === 'NEXTVAL' && isPunct(tokens[i - 1], '.')) return true;
     if (REACHING_PACKAGES.test(t.text) && isPunct(tokens[i + 1], '.')) return true;
     // Some servers take a letter with an accent for the plain one: MySQL 5.7 calls LOAD_FILE by LÖAD_FILE.
-    const reaching = REACHING_FUNCTIONS.has(t.text) || REACHING_NAMES.test(t.text) || WRITING_NAMES.test(t.text) || /[^\x00-\x7f]/.test(t.text);
+    const name = t.text.normalize('NFD').replace(/\p{M}/gu, '');
+    const reaching = REACHING_FUNCTIONS.has(name) || REACHING_NAMES.test(name) || WRITING_NAMES.test(name) || (name !== t.text && WRITE_FUNCTIONS.has(name));
     return reaching && isCall(tokens, i) && !isNamed(tokens, i);
   });
   return at < 0 ? null : tokens[at].text;
@@ -275,7 +289,7 @@ const IN_PLACE: Record<string, (tokens: SqlToken[], at: number, kind: SqlKind) =
 const BEFORE_VALUE = new Set([
   ...SHARED_RESERVED, ...RESERVED.postgres, ...Object.keys(IN_PLACE), 'IS', 'SIMILAR', 'ANALYSE', 'ANALYZE', 'ASC', 'CAST', 'CHECK', 'COLUMN', 'CONSTRAINT', 'CREATE', 'DEFAULT', 'DESC', 'DO', 'FETCH', 'FOREIGN',
   'GRANT', 'INITIALLY', 'INTO', 'ONLY', 'ORDER', 'PRIMARY', 'REFERENCES', 'RETURNING', 'TABLE', 'UNIQUE', 'WINDOW', 'WITH', 'SETOF', 'OVERLAPS', 'TABLESAMPLE', 'MATCH', 'FIRST', 'NEXT', 'ROWS', 'RANGE', 'GROUPS',
-  'OPERATOR', 'KEY',
+  'OPERATOR',
 ]);
 
 /** Whether the token before `at` ends a value, so what comes at `at` goes on with it and is no function: `a NOT LIKE (b)`. */
@@ -293,8 +307,8 @@ function afterValue(tokens: SqlToken[], at: number): boolean {
   }
   if (before.kind === 'punct') return before.text === ']' || before.text === '0';
   if (isWord(before, 'NOT')) return afterValue(tokens, at - 1);
-  // `JSON_OBJECT('a' VALUE f())`; at the start of a condition it is a column.
-  if (isWord(before, 'VALUE')) return !afterValue(tokens, at - 1);
+  // `JSON_OBJECT(KEY 'a' VALUE f())`; anywhere else they are columns.
+  if (isWord(before, 'KEY') || isWord(before, 'VALUE')) return !isWord(tokens[tokens.findLastIndex((t, i) => i < at && isPunct(t, '(') && t.depth === before.depth - 1) - 1], 'JSON_OBJECT');
   return before.kind !== 'word' || !BEFORE_VALUE.has(before.text);
 }
 
@@ -321,6 +335,9 @@ export function linkFilterProblem(kind: SqlKind, where: string): string | null {
   // A name with other letters that only looks like a known one in capitals: `mın(5)` is not MIN.
   if ([...where.matchAll(/([\p{L}\p{N}_$]+)\s*\(/gu)].some(([, name]) => /[^\x00-\x7f]/.test(name) && !/[^\x00-\x7f]/.test(name.toUpperCase()))) return ODD;
   if (!tableFilterIsRead(where, kind)) return WRITES;
+  // A name can start with a digit to MySQL, so `1and(5)` is a call and not two words.
+  const joined = kind === 'mysql' && /(?<![\w$.])\d+[A-Za-z_$][\w$]*\s*\(/.exec(where.includes('\\') ? where : where.replace(/'[^']*'|"[^"]*"|`[^`]*`/g, "''"));
+  if (joined) return `calls ${joined[0].slice(0, -1).trim()}(), and a link's filter may only call the usual functions that read`;
   try {
     tableFilterClause(kind, where, { strict: true });
   } catch (err) {

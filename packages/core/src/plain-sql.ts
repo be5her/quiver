@@ -18,10 +18,12 @@ const BACKTICK_NAME = /^(?:[^'"[\]\\;${}\n\r/-]|-(?!-)|\/(?![/*]))+$/;
 /** Of square brackets: a name on SQL Server and SQLite, a list or a subscript elsewhere. Neither may end anywhere but at the `]`. */
 const BRACKETS = /^(?:[\p{L}\p{M}\p{N}_\s,.():+*%&?!=<>|@-]|\/(?![/*])|'[^'\\]*'|"[^"\\]*")*$/u;
 const BRACKET_NAME = /^[\p{L}\p{M}\p{N}_ .-]+$/u;
-/** How a comment may start: a sign there can make it more than one, as MySQL's `/*!` and the hints of `/*+` are. */
-const COMMENT_START = /^(?:[\s\p{L}\p{N}*='"([_-]|$)/u;
-/** A hint, which Spark reads as code: names and numbers in parentheses, and nothing that could end elsewhere. */
-const PLAIN_HINT = /^\+[\w\s(),.@]*$/;
+/** How a comment may start: a sign there can make it more than one, as MySQL's `/*!`, TiDB's `/*T!` and the hints of `/*+` are. */
+const COMMENT_START = /^(?:[\s\p{L}\p{N}*='"([_,.;-]|$)/u;
+/** A hint, which Spark reads as code: names and numbers in parentheses, no call in them, and nothing that could end elsewhere. */
+const PLAIN_HINT = /^\+[\w\s,.@]*(?:\([\w\s,.@]*\)[\w\s,.@]*)*$/;
+/** Words that change data, and are none in a list or a subscript: those of the column [Last Update (UTC)]. */
+const CHANGES = new Set(['INSERT', 'UPDATE', 'DELETE', 'MERGE', 'INTO']);
 
 const ODD = 'has a space or a character that not every database reads as it looks. Type it again';
 const differs = (what: string) => `has ${what}, which not every database reads the same way`;
@@ -70,10 +72,9 @@ function scan(text: string, base: number): SqlToken[] | string {
       if (BRACKET_NAME.test(inside)) tokens.push({ kind: 'ident', text: inside.toUpperCase(), depth });
       else {
         // What it holds is code where this is a list, so the calls in it count.
-        const list = scan(inside, depth);
+        const list = scan(inside, depth + 1);
         if (typeof list === 'string') return list;
-        // Without a query in it no word is a verb, as in the column [Last Update (UTC)].
-        if (!list.some((t) => t.kind === 'word' && ['SELECT', 'FROM', 'WITH', 'TABLE'].includes(t.text))) for (const t of list) if (t.kind === 'word') t.kind = 'ident';
+        if (!list.some((t) => t.kind === 'word' && t.text === 'SELECT')) for (const t of list) if (CHANGES.has(t.text)) t.kind = 'ident';
         tokens.push({ kind: 'punct', text: '[', depth }, ...list, { kind: 'punct', text: ']', depth });
       }
       i = end + 1;
@@ -88,7 +89,7 @@ function scan(text: string, base: number): SqlToken[] | string {
       const inside = text.slice(i + 2, end);
       // Up to the star of its end: in `/* /*/` that star opens another one first.
       if (end < 0 || text.slice(i + 2, end + 1).includes('/*')) return differs('a comment that is not closed or that holds another');
-      if (/^M!/i.test(inside) || !(COMMENT_START.test(inside) || PLAIN_HINT.test(inside))) return differs('a comment that some databases run');
+      if (/^[a-z]!/i.test(inside) || !(COMMENT_START.test(inside) || PLAIN_HINT.test(inside))) return differs('a comment that some databases run');
       i = end + 2;
     } else if (ch === '/' && next === '/') {
       return differs('a //');

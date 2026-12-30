@@ -23,6 +23,10 @@ describe('linkQueryProblem', () => {
     ['any', '(select 1 limit 1) union all ((select 2) limit 1)'],
     ['any', "select begin from events where commit is not null and set in ('a') order by backup desc"],
     ['any', 'select convert(name, char character set utf8mb4) from t'],
+    ['any', "select database, table, name from system.columns where table like 'events%'"],
+    ['any', "select * from t for system_time between '2026-01-01' and '2026-02-01', u for system_time as of date '2026-01-01'"],
+    ['any', "select /*+ BROADCAST(a, b), COALESCE(3) */ [Order Items].x, 'x' from [Order Items] pivot (sum(x) for m in ('a', 'b')) p order by 1 desc, 'b'"],
+    ['any', "select a /*, b */, total as [Größe (cm)], create_date(a) from t where tags = ['a', 'b'] and a @> array['x', 'y']"],
     ['any', 'with query(id) as materialized (select 1), url (id) as not materialized (select 2) select * from query'],
     ['any', "select * from (values ('a'), ('b')) v, unnest(['a', 'b']) u, orders for system_time as of timestamp '2026-01-01' union all select 'a', \"b.csv\" from t"],
     ['any', "select v$session.sid, \"it's\", 'say \"hi\"', close, throws, v.open from v$session;\n"],
@@ -71,6 +75,10 @@ describe('linkQueryProblem', () => {
     ['any', 'SELECT 1 --a\n, 2', 'without a space'],
     ['any', 'SELECT 1 /*! ; DROP TABLE t */', 'some databases run'],
     ['any', 'SELECT 1 /*M! ; DROP TABLE t */', 'some databases run'],
+    ['any', "SELECT 1 /*T! INTO OUTFILE '/tmp/x' */", 'some databases run'],
+    ['any', 'SELECT 1 USE [index] SELECT 2', 'USE'],
+    ['any', "SELECT b, s.for system_time FROM 'a.csv', (SELECT 1 AS \"for\") s", 'instead of a table'],
+    ['mysql', "SELECT LOAD_FILE 1.e('/etc/passwd')", 'only read'],
     // The star that closes the comment for one opens another for the next.
     ['any', 'SELECT 1 /* a /*/ -- */ */ ; DROP TABLE t', 'holds another'],
     ['any', 'SELECT 1 /*/*/ -- */ */ ; DROP TABLE t', 'holds another'],
@@ -117,14 +125,16 @@ describe('linkQueryProblem', () => {
     ['any', 'SELECT * FROM (FROM "x.csv")', 'instead of a table'],
     ['any', "SELECT * FROM glob('/etc/*')", 'instead of a table'],
     ...["E'/etc/passwd'", "['/etc/passwd']", "(a CROSS JOIN '/etc/passwd')", '(("a.csv"))', 'text.`/etc/passwd`', "x: 'a.csv'", '@stage/a', "a JOIN b ON a.x = 'y', 'a.csv'", "(DESCRIBE 'a.csv')", "(SELECT 1 WHERE EXISTS (FROM 'a.csv'))"].map((from) => ['any', `SELECT * FROM ${from}`, 'instead of a table'] as const),
-    ...["PIVOT 'a.csv' ON b", "PIVOT ['a.csv'] ON b", "SUMMARIZE glob('/etc/*')"].map((read) => ['any', `WITH a AS (${read}) SELECT * FROM a`, 'instead of a table'] as const),
+    ...["PIVOT 'a.csv' ON b", "PIVOT ['a.csv'] ON b", "PIVOT t CROSS JOIN 'a.csv' ON b", "SUMMARIZE glob('/etc/*')", 'SELECT 1 UNION ALL TABLE text.`/etc/passwd`', 'PIVOT text.`/etc/passwd` ON b'].map((read) => ['any', `WITH a AS (${read}) SELECT * FROM a`, 'instead of a table'] as const),
     ['any', 'SELECT * FROM users@other', 'instead of a table'],
     ['any', "SELECT * FROM t, http_get('https://example.com') AS (values text)", 'HTTP_GET'],
-    ['any', 'SELECT [s.nextval]', 'NEXTVAL'],
+    ...['s.nextval', 's . nextval ', 's.nextval - 1', '1 - NEXT VALUE FOR s'].map((list) => ['any', `SELECT [${list}]`, 'NEXT'] as const),
+    ...["DESCRIBE 'a.csv'", "PIVOT glob('/etc/*') ON a", "PIVOT ('a.csv') ON a", "PIVOT 'a.csv' ON c USING first(b)", "SUMMARIZE TABLE 'a.csv'"].map((read) => ['any', `SELECT [(${read})]`, 'instead of a table'] as const),
+    ['any', 'SELECT /*+ REPARTITION(1, java_method(chr(106), chr(97))) */ * FROM t', 'some databases run'],
     ['any', 'SELECT ARRAY[NEXT VALUE FOR s]', 'NEXT VALUE FOR'],
     ['any', 'SELECT [NEXT VALUE FOR s, 1]', 'NEXT'],
     ['any', "SELECT DISTINCT a FROM 'a.csv'", 'instead of a table'],
-    ...["t start, 'a.csv'", "t AS prewhere JOIN 'a.csv'", "t minus CROSS JOIN 'a.csv'", "t AS connect, u, 'a.csv'"].map((from) => ['any', `SELECT * FROM ${from}`, 'instead of a table'] as const),
+    ...["t start, 'a.csv'", "t AS prewhere JOIN 'a.csv'", "t minus CROSS JOIN 'a.csv'", "t AS connect, u, 'a.csv'", 't AS order, text.`/etc/passwd`', 't AS select, text.`/etc/passwd`', "t order JOIN 'a.csv'", 'a.csv', 't, data.parquet p'].map((from) => ['any', `SELECT * FROM ${from}`, 'instead of a table'] as const),
     ['any', 'WITH a AS (TABLE text.`/etc/passwd`) SELECT * FROM a', 'instead of a table'],
     ['any', "SELECT IDENTIFIER('java_' || 'method')('a')", 'IDENTIFIER'],
     ['any', "SELECT DROP_PARTITIONS('t', 1, 2)", 'DROP_PARTITIONS'],
@@ -145,7 +155,7 @@ describe('linkQueryProblem', () => {
     ['postgres', "SELECT http_get(nolock) FROM (SELECT 'https://example.com' AS nolock) t", 'HTTP_GET'],
     ['postgres', "SELECT * FROM t, http_get('https://example.com') AS (status int)", 'HTTP_GET'],
     ['any', 'SELECT seq."NEXTVAL" FROM dual', 'NEXTVAL'],
-    ['any', "SELECT * FROM OPENROWSET(BULK 'c:/x', SINGLE_CLOB) a", 'OPENROWSET'],
+    ['any', "SELECT * FROM fn_trace_gettable('c:/x', 1) a", 'FN_TRACE_GETTABLE'],
     ['any', "SELECT * FROM read_text('/etc/passwd')", 'READ_TEXT'],
     ['any', 'SELECT orders_seq.nextval FROM dual', 'NEXTVAL'],
     ['postgres', "select cron.schedule('x', '* * * * *', 'delete from t')", 'SCHEDULE'],
@@ -175,6 +185,8 @@ describe('linkFilterProblem', () => {
     for (const where of ['delete_customer(5)', 'a = 1 or shop.delete_customer (5)', 'public.lower(a) is null', '"Lower"(a) is null', '"delete_customer"(5)', 'id in (select purge(id) from t)']) {
       expect([where, linkFilterProblem('postgres', where)]).toEqual([where, expect.stringContaining('usual functions')]);
     }
+    // MySQL leaves the broken number out, and calls the function before it.
+    for (const where of ['sleep 1.e-(5) = 0', 'load_file 1.e(0x2f) is null', 'a = 1 or purge .5e-(5)']) expect([where, linkFilterProblem('mysql', where)]).not.toEqual([where, null]);
     expect(linkFilterProblem('mysql', '`delete_customer`(5)')).toContain('usual functions');
     // Words of the language are functions of somebody's where no operator can stand, and so is what another engine has.
     for (const where of ['public.filter(5) = 1', 'filter(5) = 1', 'not like(a, b)', 'a = 1 and match(5)', '"PG_CATALOG".lower(a) = 1', 'other.pg_catalog.lower(a) = 1', 'varying(5)', 'unix_timestamp() > 1']) {
@@ -182,16 +194,16 @@ describe('linkFilterProblem', () => {
     }
     // Neither can what comes before one make it an operator that it is not there.
     for (const where of ['concat(variadic filter(5))', "trim(leading filter(5) from 'x') = 'x'", "overlay('a' placing zone(5) from 1)", 'a between symmetric like(5) and 2', 'a in (select b from u fetch first ilike(5) rows only)', '1 operator(pg_catalog.+) like(5) = 1',
-      'a in (select distinct on (b) over() from u)', 'a in (select distinct on (b) like(5) from u)', 'join(5) = 1', 'a = 1 and escape(5)', 'of(5)', 'by(5)', "json_object('a' value like(5)) is null", 'a > similar(5)']) expect([where, linkFilterProblem('postgres', where)]).toEqual([where, expect.stringContaining('usual functions')]);
-    for (const where of ['a = 1 div ilike(5)', 'binary ilike(5) = 1', '1lower(5)', 'exists (select distinctrow ilike(5))', 'json(5) = 1', 'bit(5) = 1']) expect([where, linkFilterProblem('mysql', where)]).toEqual([where, expect.stringContaining('usual functions')]);
+      'a in (select distinct on (b) over() from u)', 'a in (select distinct on (b) like(5) from u)', 'join(5) = 1', 'a = 1 and escape(5)', 'of(5)', 'by(5)', "json_object('a' value like(5)) is null", 'json_object(now()::timestamp with time zone value like(5)) is null', 'json_object(a value (b), key like(5) value 1) is null', 'a > similar(5)']) expect([where, linkFilterProblem('postgres', where)]).toEqual([where, expect.stringContaining('usual functions')]);
+    for (const where of ['a = 1 div ilike(5)', 'binary ilike(5) = 1', '1lower(5)', 'exists (select distinctrow ilike(5))', 'json(5) = 1', 'bit(5) = 1', '1and(5) = 1', '1like (5) = 1']) expect([where, linkFilterProblem('mysql', where)]).toEqual([where, expect.stringContaining('usual functions')]);
     for (const word of ['filter', 'zone', 'escape', 'glob', 'similar', 'ilike', 'against', 'over', 'of', 'by', 'any', 'some', 'end', 'offset', 'lateral', 'is']) expect([word, linkFilterProblem('mysql', `${word}(5) = 1`)]).toEqual([word, expect.stringContaining('usual functions')]);
     for (const where of ['shop.match(5) = 1', 'pg_catalog.lower(a) = 1', 'to_tsvector(a) = 1']) expect([where, linkFilterProblem('mysql', where)]).toEqual([where, expect.stringContaining('usual functions')]);
   });
 
   it('takes the filters people write', () => {
     const filters = {
-      postgres: ["timezone('UTC', created_at) > clock_timestamp()", "x::character varying(20) = 'a'", 'array_upper(tags, 1) > 1', "at <@ tstzrange('2026-01-01', '2026-02-01')", "name not like ('a%') and b ilike ('c') escape ('!')", "(select count(*) filter (where a) from u) > 1", 'at at time zone (tz) > now()', "substring(name from 1 for (2)) = 'ab'", 'case when a then 1 end in (1, 2)', 'id in (select a from o group by (a) order by (a))', "array_to_json(tags)::text = '[]' or jsonb_agg(a) is null", 'a = any (array[1, 2])', "a not ilike ('x') or a like all (b) or value ilike ('y')", 'a > (select sum(b) over (partition by c) from u limit 1)', 'a in (select b from u left join (select 1) v on true)'],
-      mysql: ['created_at > unix_timestamp() - 3600', 'a = uuid() or b = current_user()', "match (name) against ('x')", "name regexp ('a') and not (a xor (b))", 'date_add(at, interval (1) day) > now()', 'a = any (select b from u)', "5 member of (tags) or name like 'a!%' escape ('!')", 'a in (select b from u group by (b))'],
+      postgres: ["timezone('UTC', created_at) > clock_timestamp()", "x::character varying(20) = 'a'", 'array_upper(tags, 1) > 1', "at <@ tstzrange('2026-01-01', '2026-02-01')", "name not like ('a%') and b ilike ('c') escape ('!')", "(select count(*) filter (where a) from u) > 1", 'at at time zone (tz) > now()', "substring(name from 1 for (2)) = 'ab'", 'case when a then 1 end in (1, 2)', 'id in (select a from o group by (a) order by (a))', "array_to_json(tags)::text = '[]' or jsonb_agg(a) is null", 'a = any (array[1, 2])', "a not ilike ('x') or a like all (b) or value ilike ('y') and (key like ('app.%'))", 'a > (select sum(b) over (partition by c) from u limit 1)', 'a in (select b from u left join (select 1) v on true)'],
+      mysql: ['created_at > unix_timestamp() - 3600', 'a = uuid() or b = current_user()', "match (name) against ('x')", "name regexp ('a') and not (a xor (b))", 'date_add(at, interval (1) day) > now()', 'a = any (select b from u)', "a > 1 and (b = '5kg (net)')", "5 member of (tags) or name like 'a!%' escape ('!')", 'a in (select b from u group by (b))'],
       sqlite: ["printf('%04d', id) = '0042'", "name glob ('a*')", "strftime('%Y', at) = '2026'"],
     } as const;
     for (const kind of ['postgres', 'mysql', 'sqlite'] as const) for (const where of filters[kind]) expect([where, linkFilterProblem(kind, where)]).toEqual([where, null]);
