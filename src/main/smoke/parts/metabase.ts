@@ -224,6 +224,8 @@ export default definePart({
       const read = await rpc('tools/call', { name: 'metabase_query_run', arguments: { ...on, databaseId: 1, sql: 'SELECT * FROM orders' } });
       const gated: [string, unknown][] = [
         ['metabase.query.run', { ...on, databaseId: 1, sql: "INSERT INTO orders VALUES (4, 'Eve', 1)" }],
+        ['metabase.query.run', { ...on, databaseId: 1, sql: 'SELECT 1 DROP TABLE orders' }],
+        ['metabase.export', { ...on, format: 'csv', databaseId: 1, sql: 'SELECT 1 DROP TABLE orders' }],
         ['metabase.export', { ...on, format: 'csv', cardId: 1, path: 'agent.csv' }],
         ['metabase.apikey.set', setKey({ apiKey: 'mb-agent-key' })],
         ['metabase.apikey.clear', { connectionId: keyed.id }],

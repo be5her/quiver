@@ -7,6 +7,7 @@ import {
   classifyStatement,
   coerceCellInput,
   isSelectLike,
+  metabaseSqlIsReadOnly,
   parseRedisCommands,
   redisCommandAction,
   redisCommandIsReadOnly,
@@ -505,6 +506,29 @@ describe('the table browser filter', () => {
     expect(tokenizeSql('SELECT 1--1', LEXINGS[0]).map((t) => t.text)).toEqual(['SELECT', '0', '-', '-', '0']);
     expect(tokenizeSql('SELECT 1--1', LEXINGS[2]).map((t) => t.text)).toEqual(['SELECT', '0']);
     expect(tableFilterProblem('mysql', 'a = 1 /*!50000 OR 1 = 1 */')).not.toBeNull();
+  });
+
+  it('ends a PostgreSQL comment at a carriage return, as the server does', () => {
+    expect(scriptAction('SELECT 1 -- x\r; DROP TABLE t')).toBe('ddl');
+    expect(scriptAction('SELECT 1 -- x\r\n FROM t -- y')).toBe('select');
+    expect(tokenizeSql('SELECT 1 -- x\r, 2', LEXINGS[2]).map((t) => t.text)).toEqual(['SELECT', '0', ',', '0']);
+    expect(tokenizeSql('SELECT 1 -- x\r, 2', LEXINGS[0]).map((t) => t.text)).toEqual(['SELECT', '0']);
+  });
+
+  it('goes on after the sign of a number MySQL gives up on, so 1.e-- starts no comment', () => {
+    for (const number of ['1.e', '1.5E', '.5e']) expect([number, scriptAction(`SELECT ${number}-- 1 INTO OUTFILE '/tmp/x'`)]).toEqual([number, 'other']);
+    for (const sql of ['SELECT 1.5e-3 -- INTO x', 'SELECT t.1e-- INTO x', 'SELECT 1e-- INTO x', 'SELECT 1.e--- INTO x']) expect([sql, tokenizeSql(sql, LEXINGS[0]).some((t) => t.text === 'INTO')]).toEqual([sql, false]);
+  });
+
+  it('reads SQL for Metabase as SQL Server does too', () => {
+    for (const sql of ['SELECT 1 DROP TABLE t', "SELECT 1 EXEC ('drop table t')", 'SELECT 1 GOTO x', 'EXPLAIN DELETE FROM t', 'SHOW CREATE USER x', 'SHOW CREATE TABLE t (a int)', 'SHOW TABLES DROP TABLE t', 'USE master DROP DATABASE x',
+      "SELECT [a'] DROP TABLE t --']", "/* /* */ ' */ DROP TABLE [a'b] --'", 'SELECT 1 AS [a; SELECT `] DROP TABLE t --`]', 'SELECT 1 /* /* */ ; SELECT ` */ */ DROP TABLE t --`', 'SELECT 1 -- x\r DROP TABLE t', "SELECT * FROM OPENQUERY(other, 'DELETE t')", 'UPDATE t SET a = 1']) {
+      expect([sql, metabaseSqlIsReadOnly(sql)]).toEqual([sql, false]);
+    }
+    for (const sql of ['SELECT * FROM [dbo].[Order set] WITH (NOLOCK)', 'SHOW TABLES', 'SHOW CREATE TABLE `a`.`t`', 'SHOW CREATE TABLE a.t', 'EXPLAIN SELECT * FROM t', 'DESCRIBE t', 'SELECT `drop`, `a--b` FROM `p.d.t`', "SELECT 'drop table t', t.set, a AS use FROM t USE INDEX (i)",
+      'WITH a AS (SELECT 1) SELECT CASE WHEN x = 1 THEN 2 END FROM a; SELECT 2;', "SELECT * FROM t WHERE a LIKE '%\\_%' -- it's"]) {
+      expect([sql, metabaseSqlIsReadOnly(sql)]).toEqual([sql, true]);
+    }
   });
 
   it('keeps a plain EXPLAIN a read, whatever it explains, and judges an EXPLAIN ANALYZE by what it runs', () => {
