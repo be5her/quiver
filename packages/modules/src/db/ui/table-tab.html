@@ -20,7 +20,7 @@
 @if (held()) {
   <q-held-notice [tab]="tab()" [scope]="scope()">
     Opened from a link. Quiver has not connected to {{ connection()?.name ?? 'the database' }} yet.
-    Load shows the {{ view() === 'structure' ? 'structure' : 'rows' }} of <span class="font-mono text-fg break-all">{{ table() }}</span>
+    Load shows the {{ view() === 'structure' ? 'structure' : 'rows' }} of <span class="font-mono text-fg break-all">{{ database() ? database() + '.' : '' }}{{ table() }}</span>
     @if (view() !== 'structure') {
       @if (where(); as filter) {
         where <span class="font-mono text-fg break-all">{{ filter }}</span>

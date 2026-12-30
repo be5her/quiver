@@ -284,7 +284,7 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
     for (const [rest, ids] of [
       [`db.query?connection=${items.db}&sql=select%202`, ['db-begin']],
       [`queues.destination/${items.queues}?destination=waiting&view=produce&partition=3`, ['queues-purge', 'queues-delete-destination']],
-      [`metabase.connection/${items.metabase}`, ['mb-new-query']],
+      [`metabase.connection/${items.metabase}`, ['mb-new-query', 'mb-signin', 'mb-test']],
     ] as const) {
       host.openLink(link(rest));
       const type = rest.split(/[/?]/)[0]!;
@@ -400,6 +400,8 @@ export async function linkUiChecks(t: SmokeContext, u: UiContext): Promise<void>
       [`metabase.query/${items.metabase}?sql=update%20orders%20set%20a%3D1`, 'may only read'],
       [`metabase.query/${items.metabase}?sql=select%201%20drop%20table%20orders`, 'drop'],
       [`metabase.query/${items.metabase}?sql=explain%20delete%20from%20orders`, 'has to be a select'],
+      [`metabase.query/${items.metabase}?sql=${encodeURIComponent("select '\\' ; drop table orders -- '")}`, 'a backslash'],
+      [`metabase.table/${items.metabase}?database=1&table=3&filters=${encodeURIComponent('[{"fieldId":4,"op":"=","value":"a\\u202eb"}]')}`, 'cannot be seen'],
       ['tools.tool/dns?options=types%3DBOGUS', 'bogus'],
       ['api.request?url=https%3A%2F%2Fexample.com&method=POST', 'get or head'],
       ['api.request?url=https%3A%2F%2Fexample.com%2F%7B%7Btoken%7D%7D', '{{variables}}'],

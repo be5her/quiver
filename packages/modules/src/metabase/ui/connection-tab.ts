@@ -61,9 +61,9 @@ import { connectionSessionText, mbSessionDot } from './metabase-format';
                 <span class="text-sm" data-testid="mb-session">{{ sessionText() }}</span>
                 <span class="flex-1"></span>
                 @if (c.session.state === 'signed-in') {
-                  <button qButton size="sm" variant="ghost" [icon]="icons.LogOut" data-testid="mb-signout" (click)="signOut(c)">Sign out</button>
+                  <button qButton size="sm" variant="ghost" [icon]="icons.LogOut" [disabled]="tab().held === true" data-testid="mb-signout" (click)="signOut(c)">Sign out</button>
                 } @else {
-                  <button qButton size="sm" variant="primary" [icon]="icons.LogIn" [loading]="c.session.state === 'signing-in' || signingIn()" [disabled]="!c.url" data-testid="mb-signin" (click)="signIn(c)">Sign in</button>
+                  <button qButton size="sm" variant="primary" [icon]="icons.LogIn" [loading]="c.session.state === 'signing-in' || signingIn()" [disabled]="!c.url || tab().held === true" data-testid="mb-signin" (click)="signIn(c)">Sign in</button>
                 }
               </div>
               @if (c.session.error) {
@@ -107,7 +107,7 @@ import { connectionSessionText, mbSessionDot } from './metabase-format';
             }
 
             <div class="flex items-center gap-2 flex-wrap">
-              <button qButton size="sm" variant="secondary" [icon]="icons.PlugZap" [loading]="testing()" [disabled]="!c.url" data-testid="mb-test" (click)="test(c)">Test</button>
+              <button qButton size="sm" variant="secondary" [icon]="icons.PlugZap" [loading]="testing()" [disabled]="!c.url || tab().held === true" data-testid="mb-test" (click)="test(c)">Test</button>
               @if (testResult(); as r) {
                 <span class="text-xs" [class]="r.ok ? 'text-success' : 'text-danger'" data-testid="mb-test-result" [attr.data-ok]="r.ok">{{ r.message }}</span>
               }
@@ -183,7 +183,7 @@ export class MetabaseConnectionTab implements TabComponent {
 
   protected pickAuth(auth: string): void {
     const parsed = MetabaseAuthSchema.safeParse(auth);
-    if (parsed.success) void this.save({ auth: parsed.data }).then(() => (this.tab().held ? undefined : this.checkSession(this.connectionId())));
+    if (parsed.success) void this.save({ auth: parsed.data }).then(() => this.checkSession(this.connectionId()));
   }
 
   protected async save(patch: MetabaseConnectionDraft): Promise<void> {
@@ -269,8 +269,9 @@ export class MetabaseConnectionTab implements TabComponent {
     }
   }
 
-  /** Ask the server whether this machine gets in; a change comes back as a session event, which reloads the summary. */
+  /** Ask the server whether this machine gets in; a change comes back as a session event, which reloads the summary. Not while the tab waits for Load. */
   private async checkSession(connectionId: string): Promise<void> {
+    if (this.tab().held) return;
     try {
       await this.host.invoke<MetabaseSession>('metabase.session', { connectionId });
     } catch {

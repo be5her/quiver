@@ -276,8 +276,6 @@ export interface SqlLexing {
   brackets: boolean;
   /** Dollar-quoted strings, nested block comments, and backslash escapes in E'…'. */
   postgres: boolean;
-  /** SQL Server: block comments nest, as PostgreSQL's do. */
-  nestedComments?: boolean;
   /** MySQL: `--` starts a comment only before whitespace or the end. */
   mysql: boolean;
   /**
@@ -300,9 +298,6 @@ export const LEXINGS: readonly SqlLexing[] = [
 
 /** The lexings the server of each kind may read a statement with (its settings decide which). */
 export const ENGINE_LEXINGS: Record<SqlKind, readonly SqlLexing[]> = { mysql: [LEXINGS[0], LEXINGS[1], LEXINGS[5], LEXINGS[6]], postgres: [LEXINGS[2], LEXINGS[3]], sqlite: [LEXINGS[4]] };
-
-/** How SQL Server reads a text. Quiver has no connections to one, but a Metabase may. */
-export const SQL_SERVER_LEXING: SqlLexing = { hashComments: false, backslashEscapes: false, backticks: false, brackets: true, postgres: false, nestedComments: true, mysql: false };
 
 /** How each server reads a statement out of the box: MySQL with backslash escapes, PostgreSQL with standard-conforming strings. */
 export const DEFAULT_LEXING: Record<SqlKind, SqlLexing> = { mysql: LEXINGS[0], postgres: LEXINGS[2], sqlite: LEXINGS[4] };
@@ -427,7 +422,7 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
         if (sql[j] === '*' && sql[j + 1] === '/') {
           nested--;
           j += 2;
-        } else if ((lex.postgres || lex.nestedComments) && sql[j] === '/' && sql[j + 1] === '*') {
+        } else if (lex.postgres && sql[j] === '/' && sql[j + 1] === '*') {
           nested++;
           j += 2;
         } else j++;
@@ -559,7 +554,7 @@ function writesInRead(tokens: SqlToken[]): boolean {
  * locks rows is `other`, and so is a CTE's change that also does. A plain EXPLAIN runs nothing, so what it explains
  * does not count; an EXPLAIN ANALYZE is judged by the statement it runs (`verbAction`).
  */
-function tokensAction(tokens: SqlToken[]): SqlAction {
+export function tokensAction(tokens: SqlToken[]): SqlAction {
   const action = verbAction(tokens);
   const verb = topLevel(tokens)[0]?.text;
   if (action === 'ddl' || action === 'other' || !verb || DML_ACTIONS[verb] || EXPLAIN_VERBS.has(verb)) return action;
@@ -629,6 +624,32 @@ export function scriptAction(sql: string, lexings: readonly SqlLexing[] = LEXING
     }
   }
   return worst;
+}
+
+// ---------- SQL Server, through Metabase ----------
+
+/**
+ * Words that start a statement on SQL Server, which needs no `;` before one: `SELECT 1 DROP TABLE t` is two. A word after
+ * the second is one only when that follows it.
+ */
+const SQL_SERVER_STATEMENT_WORDS = new Map<string, readonly string[] | null>([
+  ...['CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'GRANT', 'REVOKE', 'DENY', 'EXEC', 'EXECUTE', 'USE', 'SET', 'DECLARE', 'BACKUP', 'RESTORE', 'KILL', 'SHUTDOWN', 'DBCC', 'RECONFIGURE', 'WAITFOR'].map((w) => [w, null] as const),
+  ...['WHILE', 'CHECKPOINT', 'REVERT', 'SETUSER', 'WRITETEXT', 'UPDATETEXT', 'BEGIN', 'COMMIT', 'ROLLBACK', 'RECEIVE', 'RAISERROR', 'THROW', 'GOTO', 'DEALLOCATE'].map((w) => [w, null] as const),
+  ['DISABLE', ['TRIGGER']], ['ENABLE', ['TRIGGER']], ['SAVE', ['TRAN', 'TRANSACTION']], ['SEND', ['ON']], ['MOVE', ['CONVERSATION']], ['GET', ['CONVERSATION']], ['END', ['CONVERSATION']],
+  ['ADD', ['SIGNATURE', 'COUNTER', 'SENSITIVITY']], ['OPEN', ['SYMMETRIC', 'MASTER']], ['CLOSE', ['SYMMETRIC', 'MASTER', 'ALL']], ['BULK', ['INSERT']],
+]);
+
+/** The first word of a statement's tokens that starts another one on SQL Server, or null. */
+export function sqlServerStatementWord(tokens: SqlToken[]): string | null {
+  const isPunct = (at: number, text: string) => tokens[at]?.kind === 'punct' && tokens[at].text === text;
+  const found = tokens.find((t, i) => {
+    const follows = t.kind === 'word' ? SQL_SERVER_STATEMENT_WORDS.get(t.text) : undefined;
+    if (follows === undefined || (follows && !follows.includes(tokens[i + 1]?.text))) return false;
+    // A name: t.set, a AS set, set = 1, f(set), (set, b). And MySQL's TRUNCATE(x, 2).
+    if (isPunct(i - 1, '.') || (tokens[i - 1]?.kind === 'word' && tokens[i - 1].text === 'AS')) return false;
+    return !['=', '<', '>', '!', ',', ')'].some((c) => isPunct(i + 1, c)) && !(t.text === 'TRUNCATE' && isPunct(i + 1, '('));
+  });
+  return found?.text ?? null;
 }
 
 // ---------- the table browser's filter ----------

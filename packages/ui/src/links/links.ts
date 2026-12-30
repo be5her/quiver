@@ -1,5 +1,5 @@
 import { DestroyRef, Service, inject, signal, untracked, type Signal } from '@angular/core';
-import { DEEP_LINK_MAX_LENGTH, DEEP_LINK_RESERVED, QuiverError, brokenLinkParam, formatDeepLink, newId, parseDeepLink, readLinkValues, toErrorPayload } from '@quiver/core';
+import { DEEP_LINK_MAX_LENGTH, DEEP_LINK_RESERVED, QuiverError, REORDERING, brokenLinkParam, formatDeepLink, newId, parseDeepLink, readLinkValues, toErrorPayload } from '@quiver/core';
 import { z } from 'zod';
 import type { ContextMenuItem } from '../context-menu/context-menu';
 import { HostBridge } from '../host/host-bridge';
@@ -24,11 +24,20 @@ export const LinkValuesSchema = z.string().transform((text, ctx) => {
   return z.NEVER;
 });
 
-/** A list or an object of a link, written as JSON. */
+/** A list or an object of a link, written as JSON. An escape in it (`\u202e`) gets past the check of the link itself, so its texts are checked again. */
 export function linkJson<T>(schema: z.ZodType<T>) {
   return z.string().transform((text, ctx): T => {
     try {
-      const result = schema.safeParse(JSON.parse(text));
+      let hidden = false;
+      const value: unknown = JSON.parse(text, (key, item: unknown) => {
+        hidden ||= [key, item].some((part) => typeof part === 'string' && (/\p{Cc}/u.test(part) || REORDERING.test(part)));
+        return item;
+      });
+      const result = schema.safeParse(value);
+      if (hidden) {
+        ctx.addIssue({ code: 'custom', message: 'it holds characters that cannot be seen' });
+        return z.NEVER;
+      }
       if (result.success) return result.data;
     } catch {
       // Not JSON: the same answer.

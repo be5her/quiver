@@ -44,9 +44,11 @@ type View = (typeof VIEWS)[number];
         </q-segmented>
         @if (held()) {
           <q-held-notice [tab]="tab()" [scope]="scope()">
-            Opened from a link. Quiver has not contacted {{ c.name }} yet.
+            Opened from a link. Quiver has not contacted {{ c.name }} yet. Load asks it about <span class="font-mono text-fg break-all">{{ destination() }}</span>
             @if (view() === 'messages') {
-              {{ free() ? 'Load reads' : 'Load leaves reading to Peek:' }} the {{ peekFrom() === 'earliest' ? 'oldest' : 'newest' }} {{ peekLimit() }} messages{{ peekPartition() === undefined ? '' : ' of partition ' + peekPartition() }}.
+              and {{ free() ? 'reads' : 'leaves reading to Peek:' }} the {{ peekFrom() === 'earliest' ? 'oldest' : 'newest' }} {{ peekLimit() }} messages{{ peekPartition() === undefined ? '' : ' of partition ' + peekPartition() }}
+            } @else if (view() === 'groups') {
+              and the consumer groups that read it
             }
           </q-held-notice>
         } @else {
