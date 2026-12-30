@@ -517,11 +517,12 @@ describe('the table browser filter', () => {
 
   it('goes on after the sign of a number MySQL gives up on, so 1.e-- starts no comment', () => {
     for (const number of ['1.e', '1.5E', '.5e']) expect([number, scriptAction(`SELECT ${number}-- 1 INTO OUTFILE '/tmp/x'`)]).toEqual([number, 'other']);
-    for (const sql of ['SELECT 1.5e-3 -- INTO x', 'SELECT t.1e-- INTO x', 'SELECT 1e-- INTO x', 'SELECT 1.e--- INTO x']) expect([sql, tokenizeSql(sql, LEXINGS[0]).some((t) => t.text === 'INTO')]).toEqual([sql, false]);
+    for (const sql of ['SELECT 1.5e-3 -- INTO x', 'SELECT t.1e-- INTO x', 'SELECT 1e-- INTO x', 'SELECT 1.e--- INTO x', 'SELECT 1.e+-- INTO x']) expect([sql, tokenizeSql(sql, LEXINGS[0]).some((t) => t.text === 'INTO')]).toEqual([sql, false]);
   });
 
   it('reads SQL for Metabase as SQL Server does too', () => {
-    for (const sql of ['SELECT 1 DROP TABLE t', "SELECT 1 EXEC ('drop table t')", 'SELECT 1 GOTO x', '(SELECT 1) DROP TABLE t', 'SELECT 1 IF 1 = 1 COMMIT ELSE SELECT 2', 'EXPLAIN DELETE FROM t', 'SHOW CREATE USER x', 'SHOW CREATE TABLE t (a int)', 'SHOW TABLES DROP TABLE t', 'USE master DROP DATABASE x',
+    for (const sql of ['SELECT 1 DROP TABLE t', "SELECT 1 EXEC ('drop table t')", 'SELECT 1 AS [a]] `] DROP TABLE t', 'SELECT 1 AS [a]] (] DROP TABLE t', "SELECT 1 AS [a]] '] DELETE FROM t --'", "EXPLAIN SELECT * FROM OPENQUERY(other, 'DELETE t')", 'SHOW TABLES SELECT * INTO u FROM t',
+      'SELECT 1 GOTO x', '(SELECT 1) DROP TABLE t', 'SELECT 1 IF 1 = 1 COMMIT ELSE SELECT 2', 'EXPLAIN DELETE FROM t', 'SHOW CREATE USER x', 'SHOW CREATE TABLE t (a int)', 'SHOW TABLES DROP TABLE t', 'USE master DROP DATABASE x',
       "SELECT [a'] DROP TABLE t --']", "/* /* */ ' */ DROP TABLE [a'b] --'", 'SELECT 1 AS [a; SELECT `] DROP TABLE t --`]', 'SELECT 1 /* /* */ ; SELECT ` */ */ DROP TABLE t --`', 'SELECT 1 -- x\r DROP TABLE t', "SELECT * FROM OPENQUERY(other, 'DELETE t')", 'UPDATE t SET a = 1']) {
       expect([sql, metabaseSqlIsReadOnly(sql)]).toEqual([sql, false]);
     }

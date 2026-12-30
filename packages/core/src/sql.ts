@@ -213,7 +213,8 @@ export function metabaseSqlIsReadOnly(sql: string): boolean {
       if (words[0] === 'SELECT' || words[0] === 'WITH') return !sqlServerStatementWord(statement);
       // SHOW CREATE TABLE t: with nothing after the name it creates nothing.
       if (words[0] === 'SHOW' && words[1] === 'CREATE' && (words[2] === 'TABLE' || words[2] === 'VIEW') && statement.slice(3).every((t, i) => (i % 2 ? t.text === '.' : t.kind === 'word' || t.kind === 'ident'))) return true;
-      return !words.some((word) => NESTED_DML.has(word)) && !sqlServerStatementWord(statement.slice(1));
+      // What a read after that word would do counts too: EXPLAIN SELECT * INTO t2 FROM t.
+      return !words.some((word) => NESTED_DML.has(word) || word === 'INTO') && !writesInRead(statement) && !sqlServerStatementWord(statement.slice(1));
     });
   });
 }
@@ -300,6 +301,8 @@ export interface SqlLexing {
   backticks: boolean;
   /** Square brackets quote an identifier. */
   brackets: boolean;
+  /** SQL Server: `]]` is a bracket inside such a name, not its end. */
+  bracketsDoubled?: boolean;
   /** Dollar-quoted strings, nested block comments, `--` comments that a carriage return ends, and backslash escapes in E'…'. */
   postgres: boolean;
   /** Block comments nest, as PostgreSQL's do. */
@@ -330,7 +333,7 @@ export const LEXINGS: readonly SqlLexing[] = [
 export const ENGINE_LEXINGS: Record<SqlKind, readonly SqlLexing[]> = { mysql: [LEXINGS[0], LEXINGS[1], LEXINGS[5], LEXINGS[6]], postgres: [LEXINGS[2], LEXINGS[3]], sqlite: [LEXINGS[4]] };
 
 /** How SQL Server reads a text; whether a carriage return alone ends its comments is not documented, so both ways count. Quiver has no connections to one, but a Metabase may. */
-const SQL_SERVER_LEXING: SqlLexing = { hashComments: false, backslashEscapes: false, backticks: false, brackets: true, postgres: false, nestedComments: true, mysql: false };
+const SQL_SERVER_LEXING: SqlLexing = { hashComments: false, backslashEscapes: false, backticks: false, brackets: true, bracketsDoubled: true, postgres: false, nestedComments: true, mysql: false };
 const SQL_SERVER_LEXINGS: readonly SqlLexing[] = [SQL_SERVER_LEXING, { ...SQL_SERVER_LEXING, returnEndsComments: true }];
 
 /** How each server reads a statement out of the box: MySQL with backslash escapes, PostgreSQL with standard-conforming strings. */
@@ -479,7 +482,7 @@ export function tokenizeSql(sql: string, lex: SqlLexing, notes?: SqlTokenNotes):
       out.push(ident(i, end, '`', false));
       i = end;
     } else if (ch === '[' && lex.brackets) {
-      const end = quoted(i, ']', false, false);
+      const end = quoted(i, ']', false, Boolean(lex.bracketsDoubled));
       out.push(ident(i, end, ']', false));
       i = end;
     } else if (ch === '$' && lex.postgres && !WORD_CHAR.test(sql[i - 1] ?? '') && dollarTagAt(sql, i) !== null) {
